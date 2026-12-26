@@ -85,7 +85,8 @@ fun PhotoDetailScreen(
     highlightTerms: List<String> = emptyList(),
     onBack: () -> Unit,
     onToggleFavorite: (PhotoEntity) -> Unit,
-    onDeletedConfirmed: (Long) -> Unit
+    onDeletedConfirmed: (Long) -> Unit,
+    onShowMessage: (String) -> Unit = {}
 ) {
     if (photo == null) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -356,7 +357,10 @@ fun PhotoDetailScreen(
                 ) {
                     Text("圖內文字（OCR）", style = MaterialTheme.typography.titleSmall)
                     if (photo.ocrText.isNotBlank()) {
-                        TextButton(onClick = { clipboard.setText(AnnotatedString(photo.ocrText)) }) {
+                        TextButton(onClick = {
+                            clipboard.setText(AnnotatedString(photo.ocrText))
+                            onShowMessage("已複製圖內文字")
+                        }) {
                             Icon(Icons.Default.ContentCopy, contentDescription = null)
                             Text(" 複製")
                         }

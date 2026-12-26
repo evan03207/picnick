@@ -26,7 +26,12 @@ class KnowledgeSyncWorker(
         if (!prefs.autoUpdateKnowledgePacks) return Result.success()
 
         val result = container.knowledgePackManager.checkAndUpdate()
-        return if (result.isSuccess) Result.success() else Result.retry()
+        val err = result.exceptionOrNull()
+        return when {
+            result.isSuccess -> Result.success()
+            err is KnowledgePackManager.HttpStatusException && err.code in listOf(401, 403, 404) -> Result.failure()
+            else -> Result.retry()
+        }
     }
 
     companion object {

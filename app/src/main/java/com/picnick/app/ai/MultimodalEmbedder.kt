@@ -40,6 +40,7 @@ object DefaultCategories {
 interface MultimodalEmbedder {
     val isReady: Boolean
     val config: ModelConfig
+    val lastError: String?
     suspend fun ensureLoaded(): Boolean
     suspend fun encodeImage(bitmap: Bitmap): FloatArray?
     suspend fun encodeText(query: String): FloatArray?
@@ -68,6 +69,10 @@ class OnnxMultimodalEmbedder(
     override var config: ModelConfig = ModelConfig()
         private set
 
+    @Volatile
+    override var lastError: String? = null
+        private set
+
     override val isReady: Boolean
         get() = combinedSession != null || (visionSession != null && textSession != null)
 
@@ -92,11 +97,13 @@ class OnnxMultimodalEmbedder(
                 }
                 vocabMap = loadVocab()
                 categoryPrototypes = buildCategoryPrototypes()
+                lastError = null
                 true
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
                 combinedSession = null
                 visionSession = null
                 textSession = null
+                lastError = t.message ?: "模型載入失敗"
                 false
             }
         }
@@ -106,9 +113,10 @@ class OnnxMultimodalEmbedder(
         if (!ensureLoaded()) return@withContext null
         val cfg = config
 
-        val resized = Bitmap.createScaledBitmap(bitmap, cfg.imageSize, cfg.imageSize, true)
-        val inputBuffer = bitmapToChwFloatBuffer(resized, cfg)
-        if (resized !== bitmap) resized.recycle()
+        // 等比縮放後置中裁切（CenterCrop），避免長方形照片直接拉伸扭曲語意
+        val cropped = centerCropResize(bitmap, cfg.imageSize)
+        val inputBuffer = bitmapToChwFloatBuffer(cropped, cfg)
+        if (cropped !== bitmap) cropped.recycle()
 
         val combined = combinedSession
         if (combined != null) {
@@ -385,6 +393,19 @@ class OnnxMultimodalEmbedder(
         }
         buffer.rewind()
         return buffer
+    }
+
+    private fun centerCropResize(source: Bitmap, targetSize: Int): Bitmap {
+        val w = source.width
+        val h = source.height
+        val side = minOf(w, h)
+        val x = (w - side) / 2
+        val y = (h - side) / 2
+        val square = if (w == h) source else Bitmap.createBitmap(source, x, y, side, side)
+        if (side == targetSize) return square
+        val scaled = Bitmap.createScaledBitmap(square, targetSize, targetSize, true)
+        if (square !== source && square !== scaled) square.recycle()
+        return scaled
     }
 
     private fun extractFloatArray(value: Any?): FloatArray? = when (value) {

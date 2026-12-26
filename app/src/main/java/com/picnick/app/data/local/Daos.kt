@@ -24,6 +24,14 @@ data class IndexProgressStats(
     val embeddedCount: Int = 0
 )
 
+data class TimelinePhotoRow(
+    val mediaId: Long,
+    val contentUri: String,
+    val displayName: String,
+    val dateTakenMillis: Long,
+    val isFavorite: Boolean
+)
+
 data class PhotoEmbeddingRow(
     val mediaId: Long,
     val embedding: ByteArray
@@ -31,6 +39,15 @@ data class PhotoEmbeddingRow(
 
 @Dao
 interface PhotoDao {
+    @Query(
+        """
+        SELECT mediaId, contentUri, displayName, dateTakenMillis, isFavorite
+        FROM photos
+        ORDER BY dateTakenMillis DESC
+        """
+    )
+    fun observeTimelinePhotos(): Flow<List<TimelinePhotoRow>>
+
     @Query("SELECT * FROM photos ORDER BY dateTakenMillis DESC")
     fun observeAllPhotos(): Flow<List<PhotoEntity>>
 
@@ -45,6 +62,9 @@ interface PhotoDao {
 
     @Query("SELECT mediaId FROM photos")
     suspend fun getAllMediaIds(): List<Long>
+
+    @Query("SELECT COUNT(*) FROM photos WHERE indexedAtMillis = 0 AND indexErrorCount < 3")
+    suspend fun countUnindexed(): Int
 
     @Query(
         """
@@ -103,29 +123,6 @@ interface PhotoDao {
         fromMillis: Long? = null,
         toMillis: Long? = null
     ): List<PhotoEntity>
-
-    @Query(
-        """
-        SELECT photos.* FROM photos
-        JOIN photos_fts ON photos.rowid = photos_fts.rowid
-        WHERE photos_fts MATCH :ftsQuery
-        ORDER BY photos.dateTakenMillis DESC
-        LIMIT :limit
-        """
-    )
-    suspend fun searchByFts(ftsQuery: String, limit: Int = 200): List<PhotoEntity>
-
-    @Query(
-        """
-        SELECT * FROM photos
-        WHERE ocrText LIKE '%' || :keyword || '%'
-           OR displayName LIKE '%' || :keyword || '%'
-           OR cityName LIKE '%' || :keyword || '%'
-        ORDER BY dateTakenMillis DESC
-        LIMIT :limit
-        """
-    )
-    suspend fun searchBySubstring(keyword: String, limit: Int = 200): List<PhotoEntity>
 
     @Query(
         """

@@ -30,6 +30,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -38,6 +40,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,6 +60,7 @@ import com.picnick.app.ui.screens.PhotoDetailScreen
 import com.picnick.app.ui.screens.SearchScreen
 import com.picnick.app.ui.screens.TimelineScreen
 import com.picnick.app.ui.theme.PicnickTheme
+import kotlinx.coroutines.launch
 
 private enum class MainTab(val label: String, val icon: ImageVector) {
     SEARCH("搜尋", Icons.Default.Search),
@@ -82,7 +86,11 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
     val context = LocalContext.current
     val requiredPermissions = remember {
         buildList {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                add(Manifest.permission.READ_MEDIA_IMAGES)
+                add(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 add(Manifest.permission.READ_MEDIA_IMAGES)
                 add(Manifest.permission.POST_NOTIFICATIONS)
             } else {
@@ -93,12 +101,18 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
     }
 
     fun hasMediaAccess(): Boolean {
-        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            Manifest.permission.READ_MEDIA_IMAGES
-        } else {
-            Manifest.permission.READ_EXTERNAL_STORAGE
+        return when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> {
+                ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED ||
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
+            }
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> {
+                ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
+            }
+            else -> {
+                ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+            }
         }
-        return ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
     }
 
     var granted by remember { mutableStateOf(hasMediaAccess()) }
@@ -148,7 +162,7 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
     var showSettings by remember { mutableStateOf(false) }
 
     val searchState by vm.searchState.collectAsStateWithLifecycle()
-    val allPhotos by vm.allPhotos.collectAsStateWithLifecycle()
+    val timelinePhotos by vm.timelinePhotos.collectAsStateWithLifecycle()
     val indexStats by vm.indexStats.collectAsStateWithLifecycle()
     val categories by vm.categories.collectAsStateWithLifecycle()
     val buckets by vm.buckets.collectAsStateWithLifecycle()
@@ -159,6 +173,12 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
     val modelState by vm.modelDownloadState.collectAsStateWithLifecycle()
     val knowledgeSnapshot by vm.knowledgeSnapshot.collectAsStateWithLifecycle()
     val knowledgeSyncState by vm.knowledgeSyncState.collectAsStateWithLifecycle()
+
+    val snackbarHostState = remember { SnackbarHostState() }
+    val snackbarScope = rememberCoroutineScope()
+    fun showToast(msg: String) {
+        snackbarScope.launch { snackbarHostState.showSnackbar(msg) }
+    }
 
     // 多層系統返回鍵邏輯，避免直接退出 App
     BackHandler(
@@ -184,7 +204,8 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
             onToggleFavorite = vm::toggleFavorite,
             onDeletedConfirmed = { deletedId ->
                 vm.removeDeletedPhotoFromIndex(deletedId) { selectedPhotoId = null }
-            }
+            },
+            onShowMessage = ::showToast
         )
         return
     }
@@ -194,6 +215,7 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
     } else 1f
 
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = { Text("Picnick") },
@@ -257,6 +279,7 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                     onSaveCurrentAsSmartAlbum = { title ->
                         val f = searchState.filter
                         vm.createSmartAlbum(title, f.query, f.onlyScreenshots, f.onlyWithText, f.cityName)
+                        showToast("已建立智慧相簿「${title.trim()}」")
                     },
                     onClearRecent = vm::clearRecentSearches,
                     onOpenSettings = { showSettings = true },
@@ -284,7 +307,7 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                 )
 
                 MainTab.TIMELINE -> TimelineScreen(
-                    photos = allPhotos,
+                    photos = timelinePhotos,
                     onPhotoClick = { selectedPhotoId = it }
                 )
             }

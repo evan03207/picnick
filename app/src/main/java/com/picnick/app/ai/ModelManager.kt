@@ -131,7 +131,7 @@ class ModelManager(private val context: Context) {
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
                 if (response.code == 404) {
-                    error("尚未上傳端側 ONNX 模型至 GitHub Releases（models-v1）；目前可先使用離線 OCR、節日與地標搜尋")
+                    error("找不到遠端模型檔（HTTP 404），請確認 HuggingFace 下載路徑是否可用")
                 }
                 error("下載 ${spec.fileName} 失敗（HTTP ${response.code}）")
             }

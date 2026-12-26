@@ -47,7 +47,7 @@ class PhotoIndexWorker(
         val modelReady = container.embedder.ensureLoaded()
         val modelVersion = if (modelReady) container.embedder.config.version else 0
 
-        val totalPending = container.photoDao.getUnindexedRecent(Int.MAX_VALUE).size
+        val totalPending = container.photoDao.countUnindexed()
         var processed = 0
         // 階段 A：針對尚未做過 OCR/EXIF 的照片執行完整索引（預設連續索引全部）
         while (processed < maxCount && !isStopped) {

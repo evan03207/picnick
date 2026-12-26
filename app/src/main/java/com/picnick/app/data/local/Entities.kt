@@ -1,7 +1,6 @@
 package com.picnick.app.data.local
 
 import androidx.room.Entity
-import androidx.room.Fts4
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
@@ -61,15 +60,6 @@ data class PhotoEntity(
 
     override fun hashCode(): Int = mediaId.hashCode()
 }
-
-@Fts4(contentEntity = PhotoEntity::class)
-@Entity(tableName = "photos_fts")
-data class PhotoFtsEntity(
-    val displayName: String,
-    val bucketName: String,
-    val cityName: String?,
-    val ocrSearchTokens: String
-)
 
 @Entity(tableName = "smart_albums")
 data class SmartAlbumEntity(

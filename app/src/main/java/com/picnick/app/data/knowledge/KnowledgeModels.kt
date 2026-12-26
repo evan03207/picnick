@@ -71,5 +71,5 @@ sealed interface KnowledgeSyncState {
     data object Idle : KnowledgeSyncState
     data object Checking : KnowledgeSyncState
     data class Updated(val updatedCount: Int) : KnowledgeSyncState
-    data class Error(val message: String) : KnowledgeSyncState
+    data class Error(val message: String, val isPermanentHttpError: Boolean = false) : KnowledgeSyncState
 }

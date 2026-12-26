@@ -31,6 +31,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -47,22 +48,22 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
-import com.picnick.app.data.local.PhotoEntity
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import com.picnick.app.data.local.TimelinePhotoRow
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.util.Calendar
+
+private const val UNIFIED_THUMB_PX = 256
 
 enum class TimelineScale(
     val columns: Int,
-    val label: String,
-    val datePattern: String,
-    val thumbPx: Int
+    val label: String
 ) {
-    DETAIL(1, "大圖", "yyyy 年 M 月 d 日", 480),
-    DAY(2, "日", "yyyy 年 M 月 d 日", 320),
-    MONTH(3, "月", "yyyy 年 M 月", 240),
-    COMPACT_MONTH(4, "密月", "yyyy 年 M 月", 192),
-    YEAR(6, "年", "yyyy 年", 144);
+    DETAIL(1, "大圖"),
+    DAY(2, "日"),
+    MONTH(3, "月"),
+    COMPACT_MONTH(4, "密月"),
+    YEAR(6, "年");
 
     fun zoomIn(): TimelineScale = when (this) {
         YEAR -> COMPACT_MONTH
@@ -92,7 +93,7 @@ enum class TimelineScale(
 private sealed interface TimelineGridItem {
     val key: String
     data class Header(override val key: String, val title: String) : TimelineGridItem
-    data class Photo(override val key: String, val entity: PhotoEntity) : TimelineGridItem
+    data class Photo(override val key: String, val row: TimelinePhotoRow) : TimelineGridItem
 }
 
 private data class PendingAnchor(
@@ -102,7 +103,7 @@ private data class PendingAnchor(
 
 @Composable
 fun TimelineScreen(
-    photos: List<PhotoEntity>,
+    photos: List<TimelinePhotoRow>,
     onPhotoClick: (Long) -> Unit
 ) {
     if (photos.isEmpty()) {
@@ -128,21 +129,10 @@ fun TimelineScreen(
         label = "timeline_zoom_reset"
     )
 
-    val gridItems = remember(photos, scale) {
-        val fmt = SimpleDateFormat(scale.datePattern, Locale.TRADITIONAL_CHINESE)
-        val grouped = photos.groupBy { fmt.format(Date(it.dateTakenMillis)) }
-        buildList<TimelineGridItem> {
-            grouped.forEach { (label, groupPhotos) ->
-                add(
-                    TimelineGridItem.Header(
-                        key = "header_${scale.name}_$label",
-                        title = "$label（${groupPhotos.size}）"
-                    )
-                )
-                groupPhotos.forEach { p ->
-                    add(TimelineGridItem.Photo(key = "photo_${p.mediaId}", entity = p))
-                }
-            }
+    // 於背景執行緒使用純整數年月日分組，避免主執行緒 SimpleDateFormat 造成掉幀
+    val gridItems by produceState<List<TimelineGridItem>>(initialValue = emptyList(), key1 = photos, key2 = scale) {
+        value = withContext(Dispatchers.Default) {
+            buildGroupedItems(photos, scale)
         }
     }
 
@@ -151,15 +141,15 @@ fun TimelineScreen(
     val latestContainerSize by rememberUpdatedState(containerSize)
 
     // 切換尺度後，將原本雙指中心那張照片精準鎖回原本的螢幕垂直位置
-    LaunchedEffect(scale, pendingAnchor) {
+    LaunchedEffect(gridItems, pendingAnchor) {
         val anchor = pendingAnchor ?: return@LaunchedEffect
         val targetKey = "photo_${anchor.mediaId}"
-        val targetIdx = latestItems.indexOfFirst { it.key == targetKey }
+        val targetIdx = gridItems.indexOfFirst { it.key == targetKey }
         if (targetIdx >= 0) {
             gridState.scrollToItem(index = targetIdx, scrollOffset = -anchor.screenOffsetY)
+            pendingAnchor = null
+            liveZoom = 1f
         }
-        pendingAnchor = null
-        liveZoom = 1f
     }
 
     Box(
@@ -208,8 +198,8 @@ fun TimelineScreen(
 
                             val cur = latestScale
                             val nextScale = when {
-                                cumulativeZoom >= 1.20f -> cur.zoomIn()
-                                cumulativeZoom <= 0.83f -> cur.zoomOut()
+                                cumulativeZoom >= 1.22f -> cur.zoomIn()
+                                cumulativeZoom <= 0.82f -> cur.zoomOut()
                                 else -> cur
                             }
                             if (nextScale != cur) {
@@ -270,11 +260,12 @@ fun TimelineScreen(
                         )
                     }
                     is TimelineGridItem.Photo -> {
-                        val photo = item.entity
-                        val request = remember(photo.contentUri, scale.thumbPx) {
+                        val photo = item.row
+                        // 全尺度統一固定 256px 縮圖鍵值，切欄數 100% 命中同一份記憶體快取
+                        val request = remember(photo.contentUri) {
                             ImageRequest.Builder(context)
                                 .data(photo.contentUri)
-                                .size(scale.thumbPx)
+                                .size(UNIFIED_THUMB_PX)
                                 .crossfade(false)
                                 .build()
                         }
@@ -323,4 +314,49 @@ fun TimelineScreen(
             )
         }
     }
+}
+
+private fun buildGroupedItems(
+    photos: List<TimelinePhotoRow>,
+    scale: TimelineScale
+): List<TimelineGridItem> {
+    if (photos.isEmpty()) return emptyList()
+    val cal = Calendar.getInstance()
+    val buckets = LinkedHashMap<Int, MutableList<TimelinePhotoRow>>()
+
+    for (p in photos) {
+        cal.timeInMillis = p.dateTakenMillis
+        val year = cal.get(Calendar.YEAR)
+        val month = cal.get(Calendar.MONTH) + 1
+        val day = cal.get(Calendar.DAY_OF_MONTH)
+        val bucketKey = when (scale) {
+            TimelineScale.DETAIL, TimelineScale.DAY -> year * 10000 + month * 100 + day
+            TimelineScale.MONTH, TimelineScale.COMPACT_MONTH -> year * 100 + month
+            TimelineScale.YEAR -> year
+        }
+        buckets.getOrPut(bucketKey) { mutableListOf() }.add(p)
+    }
+
+    val out = ArrayList<TimelineGridItem>(photos.size + buckets.size)
+    for ((k, list) in buckets) {
+        val title = when (scale) {
+            TimelineScale.DETAIL, TimelineScale.DAY -> {
+                val y = k / 10000
+                val m = (k / 100) % 100
+                val d = k % 100
+                "$y 年 $m 月 $d 日（${list.size}）"
+            }
+            TimelineScale.MONTH, TimelineScale.COMPACT_MONTH -> {
+                val y = k / 100
+                val m = k % 100
+                "$y 年 $m 月（${list.size}）"
+            }
+            TimelineScale.YEAR -> "$k 年（${list.size}）"
+        }
+        out.add(TimelineGridItem.Header(key = "header_${scale.name}_$k", title = title))
+        for (p in list) {
+            out.add(TimelineGridItem.Photo(key = "photo_${p.mediaId}", row = p))
+        }
+    }
+    return out
 }

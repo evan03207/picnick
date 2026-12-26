@@ -39,9 +39,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.picnick.app.ai.DefaultCategories
 import com.picnick.app.data.local.BucketCount
 import com.picnick.app.data.local.CategoryCount
@@ -199,9 +201,17 @@ private fun AlbumCoverCard(
             .clickable(onClick = onClick),
         shape = RoundedCornerShape(14.dp)
     ) {
+        val context = LocalContext.current
+        val req = remember(coverUri) {
+            ImageRequest.Builder(context)
+                .data(coverUri)
+                .size(256)
+                .crossfade(false)
+                .build()
+        }
         Column {
             AsyncImage(
-                model = coverUri,
+                model = req,
                 contentDescription = title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier

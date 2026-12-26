@@ -68,6 +68,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -75,6 +76,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.picnick.app.ai.ModelDownloadState
 import com.picnick.app.data.local.BucketCount
 import com.picnick.app.data.local.RecentSearchEntity
@@ -113,6 +115,7 @@ fun SearchScreen(
     onOpenSettings: () -> Unit,
     onPhotoClick: (Long) -> Unit
 ) {
+    val context = LocalContext.current
     var showTimeMenu by remember { mutableStateOf(false) }
     var showCityMenu by remember { mutableStateOf(false) }
     var showBucketMenu by remember { mutableStateOf(false) }
@@ -409,7 +412,7 @@ fun SearchScreen(
                             )
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                text = "目前可直接使用精準離線 OCR、節日／地標與日期區間篩選；模型上傳後即可開啟自然語言語意找圖。",
+                                text = "目前可直接使用精準離線 OCR、節日／地標與日期區間篩選；下載端側模型後即可開啟自然語言語意找圖。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer
                             )
@@ -498,6 +501,13 @@ fun SearchScreen(
                     modifier = Modifier.fillMaxSize()
                 ) {
                     items(state.results, key = { it.photo.mediaId }) { item ->
+                        val thumbReq = remember(item.photo.contentUri) {
+                            ImageRequest.Builder(context)
+                                .data(item.photo.contentUri)
+                                .size(256)
+                                .crossfade(false)
+                                .build()
+                        }
                         Box(
                             modifier = Modifier
                                 .aspectRatio(1f)
@@ -505,7 +515,7 @@ fun SearchScreen(
                                 .clickable { onPhotoClick(item.photo.mediaId) }
                         ) {
                             AsyncImage(
-                                model = item.photo.contentUri,
+                                model = thumbReq,
                                 contentDescription = item.photo.displayName,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize()
@@ -575,6 +585,7 @@ fun SearchScreen(
             },
             confirmButton = {
                 TextButton(
+                    enabled = albumTitleInput.isNotBlank(),
                     onClick = {
                         onSaveCurrentAsSmartAlbum(albumTitleInput)
                         showSaveDialog = false

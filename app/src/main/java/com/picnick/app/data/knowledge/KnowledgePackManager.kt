@@ -69,9 +69,17 @@ class KnowledgePackManager(
                 _snapshot.value = loadSnapshotFromDisk()
                 _syncState.value = KnowledgeSyncState.Updated(updated)
                 Result.success(updated)
+            } catch (e: HttpStatusException) {
+                val msg = if (e.code == 401 || e.code == 403 || e.code == 404) {
+                    "遠端知識包目前尚未公開，已使用內建離線種子包"
+                } else {
+                    "檢查知識包失敗（HTTP ${e.code}）"
+                }
+                _syncState.value = KnowledgeSyncState.Error(msg, isPermanentHttpError = e.code in listOf(401, 403, 404))
+                Result.failure(e)
             } catch (e: Exception) {
                 val msg = e.message ?: "檢查知識包更新失敗"
-                _syncState.value = KnowledgeSyncState.Error(msg)
+                _syncState.value = KnowledgeSyncState.Error(msg, isPermanentHttpError = false)
                 Result.failure(e)
             }
         }
@@ -236,10 +244,12 @@ class KnowledgePackManager(
 
     private fun fetchString(url: String): String = String(fetchBytes(url), Charsets.UTF_8)
 
+    class HttpStatusException(val code: Int, message: String) : RuntimeException(message)
+
     private fun fetchBytes(url: String): ByteArray {
         val req = Request.Builder().url(url).build()
         client.newCall(req).execute().use { res ->
-            if (!res.isSuccessful) error("下載失敗（HTTP ${res.code}）")
+            if (!res.isSuccessful) throw HttpStatusException(res.code, "HTTP ${res.code}")
             return res.body?.bytes() ?: error("伺服器回傳空白內容")
         }
     }

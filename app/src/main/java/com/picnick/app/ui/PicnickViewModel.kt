@@ -15,6 +15,7 @@ import com.picnick.app.data.local.IndexProgressStats
 import com.picnick.app.data.local.PhotoEntity
 import com.picnick.app.data.local.RecentSearchEntity
 import com.picnick.app.data.local.SmartAlbumEntity
+import com.picnick.app.data.local.TimelinePhotoRow
 import com.picnick.app.data.settings.IndexingPreferences
 import com.picnick.app.domain.InferredChip
 import com.picnick.app.domain.SearchFilter
@@ -28,6 +29,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -46,7 +48,8 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     private val container = (application as PicnickApp).container
     private val appContext = application.applicationContext
 
-    val allPhotos: StateFlow<List<PhotoEntity>> = container.photoDao.observeAllPhotos()
+    val timelinePhotos: StateFlow<List<TimelinePhotoRow>> = container.photoDao.observeTimelinePhotos()
+        .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val indexStats: StateFlow<IndexProgressStats> = container.photoDao.observeIndexStats()

@@ -250,13 +250,13 @@ class HybridSearchEngine(
         if (effectiveScope == SearchScope.ALL || effectiveScope == SearchScope.CONTENT) {
             val semanticTarget = if (parsed.hasInferences) parsed.residualQuery else residualText
             if (semanticTarget.isNotBlank()) {
-                // 先比對已歸類主題顯示名稱（即使尚未下載模型也能搜「美食」「截圖」「文件」）
+                // 先比對已歸類主題顯示名稱（獨立欄位 categoryScore，不再硬塞 42% 假語意分數）
                 for (photo in candidates) {
                     val catKey = photo.categoryKey ?: continue
                     val catLabel = DefaultCategories.displayNameFor(catKey)
                     if (queryTerms.any { catLabel.contains(it, ignoreCase = true) || catKey.equals(it, ignoreCase = true) }) {
                         val entry = scored.getOrPut(photo.mediaId) { MutableScore() }
-                        entry.semanticScore = maxOf(entry.semanticScore, 0.42f)
+                        entry.categoryScore = maxOf(entry.categoryScore, 0.38f)
                     }
                 }
 
@@ -290,7 +290,7 @@ class HybridSearchEngine(
         val results = scored.entries
             .mapNotNull { (id, s) ->
                 val photo = candidateMap[id] ?: return@mapNotNull null
-                val total = s.ocrScore + s.semanticScore + s.timeScore + s.locationScore
+                val total = s.ocrScore + s.semanticScore + s.categoryScore + s.timeScore + s.locationScore
                 SearchResultItem(
                     photo = photo,
                     score = total,
@@ -349,7 +349,15 @@ class HybridSearchEngine(
                 if (s.locationScore > 0f) add("地點相符")
             }
             if (s.ocrScore > 0f) add("文字命中")
-            if (s.semanticScore > 0f) add("語意 ${(s.semanticScore * 100).toInt()}%")
+            if (s.categoryScore > 0f) add("主題相符")
+            if (s.semanticScore > 0f) {
+                val label = when {
+                    s.semanticScore >= 0.34f -> "高度相符"
+                    s.semanticScore >= 0.29f -> "內容相符"
+                    else -> "內容相關"
+                }
+                add(label)
+            }
         }
         return parts.take(2).joinToString("·")
     }
@@ -462,6 +470,7 @@ class HybridSearchEngine(
     private data class MutableScore(
         var ocrScore: Float = 0f,
         var semanticScore: Float = 0f,
+        var categoryScore: Float = 0f,
         var timeScore: Float = 0f,
         var locationScore: Float = 0f,
         var snippet: String = ""
