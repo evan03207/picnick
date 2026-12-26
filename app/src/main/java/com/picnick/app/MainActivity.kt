@@ -218,7 +218,13 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                 MainTab.entries.forEach { tab ->
                     NavigationBarItem(
                         selected = selectedTab == tab,
-                        onClick = { selectedTab = tab },
+                        onClick = {
+                            if (tab == MainTab.SEARCH && selectedTab == MainTab.SEARCH) {
+                                vm.clearSearch()
+                            } else {
+                                selectedTab = tab
+                            }
+                        },
                         icon = { Icon(tab.icon, contentDescription = tab.label) },
                         label = { Text(tab.label) }
                     )

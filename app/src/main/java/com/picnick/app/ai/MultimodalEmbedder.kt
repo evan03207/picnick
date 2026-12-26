@@ -55,7 +55,9 @@ class OnnxMultimodalEmbedder(
 ) : MultimodalEmbedder {
 
     private val loadMutex = Mutex()
+    private val runMutex = Mutex()
     private val env: OrtEnvironment by lazy { OrtEnvironment.getEnvironment() }
+    private var combinedSession: OrtSession? = null
     private var visionSession: OrtSession? = null
     private var textSession: OrtSession? = null
     private var vocabMap: Map<String, Long> = emptyMap()
@@ -67,7 +69,7 @@ class OnnxMultimodalEmbedder(
         private set
 
     override val isReady: Boolean
-        get() = visionSession != null && textSession != null
+        get() = combinedSession != null || (visionSession != null && textSession != null)
 
     override suspend fun ensureLoaded(): Boolean = withContext(Dispatchers.IO) {
         if (isReady) return@withContext true
@@ -81,14 +83,18 @@ class OnnxMultimodalEmbedder(
                 val options = OrtSession.SessionOptions().apply {
                     setIntraOpNumThreads(4)
                     setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                    runCatching { addNnapi() }
                 }
-                visionSession = env.createSession(modelManager.visionModelFile.absolutePath, options)
-                textSession = env.createSession(modelManager.textModelFile.absolutePath, options)
+                if (modelManager.combinedModelFile.exists() && modelManager.combinedModelFile.length() > 0L) {
+                    combinedSession = env.createSession(modelManager.combinedModelFile.absolutePath, options)
+                } else {
+                    visionSession = env.createSession(modelManager.visionModelFile.absolutePath, options)
+                    textSession = env.createSession(modelManager.textModelFile.absolutePath, options)
+                }
                 vocabMap = loadVocab()
                 categoryPrototypes = buildCategoryPrototypes()
                 true
             } catch (_: Throwable) {
+                combinedSession = null
                 visionSession = null
                 textSession = null
                 false
@@ -98,54 +104,149 @@ class OnnxMultimodalEmbedder(
 
     override suspend fun encodeImage(bitmap: Bitmap): FloatArray? = withContext(Dispatchers.Default) {
         if (!ensureLoaded()) return@withContext null
-        val session = visionSession ?: return@withContext null
         val cfg = config
 
         val resized = Bitmap.createScaledBitmap(bitmap, cfg.imageSize, cfg.imageSize, true)
         val inputBuffer = bitmapToChwFloatBuffer(resized, cfg)
         if (resized !== bitmap) resized.recycle()
 
+        val combined = combinedSession
+        if (combined != null) {
+            return@withContext runCombinedImage(combined, inputBuffer, cfg)
+        }
+
+        val session = visionSession ?: return@withContext null
         val inputName = session.inputNames.first()
         val shape = longArrayOf(1, 3, cfg.imageSize.toLong(), cfg.imageSize.toLong())
-        OnnxTensor.createTensor(env, inputBuffer, shape).use { tensor ->
-            session.run(mapOf(inputName to tensor)).use { result ->
-                val raw = extractFloatArray(result[0].value) ?: return@withContext null
-                EmbeddingCodec.normalize(raw)
+        runMutex.withLock {
+            OnnxTensor.createTensor(env, inputBuffer, shape).use { tensor ->
+                session.run(mapOf(inputName to tensor)).use { result ->
+                    val raw = extractFloatArray(result[0].value) ?: return@withLock null
+                    EmbeddingCodec.normalize(raw)
+                }
             }
         }
     }
 
     override suspend fun encodeText(query: String): FloatArray? = withContext(Dispatchers.Default) {
         if (query.isBlank() || !ensureLoaded()) return@withContext null
-        val session = textSession ?: return@withContext null
         val cfg = config
         val preparedText = if (cfg.convertTraditionalToSimplified) t2sConverter.convert(query) else query
-
         val (ids, mask) = tokenize(preparedText, cfg.maxTextTokens)
+
+        val combined = combinedSession
+        if (combined != null) {
+            return@withContext runCombinedText(combined, ids, mask, cfg)
+        }
+
+        val session = textSession ?: return@withContext null
         val inputNames = session.inputNames.toList()
         val shape = longArrayOf(1, cfg.maxTextTokens.toLong())
 
-        val idTensor = OnnxTensor.createTensor(env, LongBuffer.wrap(ids), shape)
-        val maskTensor = if (inputNames.size >= 2) {
-            OnnxTensor.createTensor(env, LongBuffer.wrap(mask), shape)
-        } else {
-            null
+        runMutex.withLock {
+            val idTensor = OnnxTensor.createTensor(env, LongBuffer.wrap(ids), shape)
+            val maskTensor = if (inputNames.size >= 2) {
+                OnnxTensor.createTensor(env, LongBuffer.wrap(mask), shape)
+            } else {
+                null
+            }
+            try {
+                val inputs = buildMap<String, OnnxTensor> {
+                    put(inputNames[0], idTensor)
+                    if (maskTensor != null) put(inputNames[1], maskTensor)
+                }
+                session.run(inputs).use { result ->
+                    val raw = extractFloatArray(result[0].value) ?: return@withLock null
+                    EmbeddingCodec.normalize(raw)
+                }
+            } finally {
+                idTensor.close()
+                maskTensor?.close()
+            }
         }
+    }
 
+    private suspend fun runCombinedImage(
+        session: OrtSession,
+        pixelBuffer: FloatBuffer,
+        cfg: ModelConfig
+    ): FloatArray? = runMutex.withLock {
+        val names = session.inputNames
+        val imgShape = longArrayOf(1, 3, cfg.imageSize.toLong(), cfg.imageSize.toLong())
+        val dummyShape = longArrayOf(1, 2)
+        val dummyIds = longArrayOf(101L, 102L)
+        val dummyMask = longArrayOf(1L, 1L)
+        val dummyTypeIds = longArrayOf(0L, 0L)
+
+        val toClose = mutableListOf<OnnxTensor>()
         try {
             val inputs = buildMap<String, OnnxTensor> {
-                put(inputNames[0], idTensor)
-                if (maskTensor != null) {
-                    put(inputNames[1], maskTensor)
+                if ("pixel_values" in names) {
+                    put("pixel_values", OnnxTensor.createTensor(env, pixelBuffer, imgShape).also(toClose::add))
+                }
+                if ("input_ids" in names) {
+                    put("input_ids", OnnxTensor.createTensor(env, LongBuffer.wrap(dummyIds), dummyShape).also(toClose::add))
+                }
+                if ("attention_mask" in names) {
+                    put("attention_mask", OnnxTensor.createTensor(env, LongBuffer.wrap(dummyMask), dummyShape).also(toClose::add))
+                }
+                if ("token_type_ids" in names) {
+                    put("token_type_ids", OnnxTensor.createTensor(env, LongBuffer.wrap(dummyTypeIds), dummyShape).also(toClose::add))
                 }
             }
-            session.run(inputs).use { result ->
-                val raw = extractFloatArray(result[0].value) ?: return@withContext null
+            val outputName = session.outputNames.firstOrNull { it.contains("image_embed") }
+                ?: session.outputNames.first()
+            session.run(inputs, setOf(outputName)).use { result ->
+                val raw = extractFloatArray(result.get(outputName).orElse(null)?.value ?: result[0].value)
+                    ?: return@withLock null
                 EmbeddingCodec.normalize(raw)
             }
+        } catch (_: Throwable) {
+            null
         } finally {
-            idTensor.close()
-            maskTensor?.close()
+            toClose.forEach { it.close() }
+        }
+    }
+
+    private suspend fun runCombinedText(
+        session: OrtSession,
+        ids: LongArray,
+        mask: LongArray,
+        cfg: ModelConfig
+    ): FloatArray? = runMutex.withLock {
+        val names = session.inputNames
+        val textShape = longArrayOf(1, cfg.maxTextTokens.toLong())
+        val typeIds = LongArray(cfg.maxTextTokens) { 0L }
+        val dummyPixels = FloatBuffer.allocate(3 * cfg.imageSize * cfg.imageSize)
+        val imgShape = longArrayOf(1, 3, cfg.imageSize.toLong(), cfg.imageSize.toLong())
+
+        val toClose = mutableListOf<OnnxTensor>()
+        try {
+            val inputs = buildMap<String, OnnxTensor> {
+                if ("input_ids" in names) {
+                    put("input_ids", OnnxTensor.createTensor(env, LongBuffer.wrap(ids), textShape).also(toClose::add))
+                }
+                if ("attention_mask" in names) {
+                    put("attention_mask", OnnxTensor.createTensor(env, LongBuffer.wrap(mask), textShape).also(toClose::add))
+                }
+                if ("token_type_ids" in names) {
+                    put("token_type_ids", OnnxTensor.createTensor(env, LongBuffer.wrap(typeIds), textShape).also(toClose::add))
+                }
+                if ("pixel_values" in names) {
+                    put("pixel_values", OnnxTensor.createTensor(env, dummyPixels, imgShape).also(toClose::add))
+                }
+            }
+            val outputName = session.outputNames.firstOrNull { it.contains("text_embed") }
+                ?: session.outputNames.first()
+            session.run(inputs, setOf(outputName)).use { result ->
+                val raw = extractFloatArray(result.get(outputName).orElse(null)?.value ?: result[0].value)
+                    ?: return@withLock null
+                EmbeddingCodec.normalize(raw)
+            }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            toClose.forEach { it.close() }
         }
     }
 

@@ -14,6 +14,7 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -62,9 +63,11 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.picnick.app.ai.DefaultCategories
@@ -93,10 +96,23 @@ fun PhotoDetailScreen(
 
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
-    var scale by remember { mutableFloatStateOf(1f) }
-    var offset by remember { mutableStateOf(Offset.Zero) }
+    var scale by remember(photo.mediaId) { mutableFloatStateOf(1f) }
+    var offset by remember(photo.mediaId) { mutableStateOf(Offset.Zero) }
+    var viewportSize by remember { mutableStateOf(IntSize.Zero) }
     var showInfoSheet by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+
+    fun clampOffset(raw: Offset, currentScale: Float): Offset {
+        if (currentScale <= 1f || viewportSize.width == 0 || viewportSize.height == 0) {
+            return Offset.Zero
+        }
+        val maxX = (viewportSize.width * (currentScale - 1f)) / 2f
+        val maxY = (viewportSize.height * (currentScale - 1f)) / 2f
+        return Offset(
+            x = raw.x.coerceIn(-maxX, maxX),
+            y = raw.y.coerceIn(-maxY, maxY)
+        )
+    }
 
     // 解析命中關鍵字的 OCR 行座標，並播放由左向右劃過的螢光筆動畫
     val matchedBoxes = remember(photo.ocrBoxesJson, highlightTerms) {
@@ -202,11 +218,33 @@ fun PhotoDetailScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .pointerInput(Unit) {
+                .onSizeChanged { viewportSize = it }
+                .pointerInput(photo.mediaId) {
+                    detectTapGestures(
+                        onDoubleTap = { tapOffset ->
+                            if (scale > 1.2f) {
+                                scale = 1f
+                                offset = Offset.Zero
+                            } else {
+                                val targetScale = 2.5f
+                                val center = Offset(viewportSize.width / 2f, viewportSize.height / 2f)
+                                val rawOffset = (center - tapOffset) * (targetScale - 1f)
+                                scale = targetScale
+                                offset = clampOffset(rawOffset, targetScale)
+                            }
+                        }
+                    )
+                }
+                .pointerInput(photo.mediaId) {
                     detectTransformGestures { _, pan, zoom, _ ->
-                        val nextScale = (scale * zoom).coerceIn(1f, 4f)
+                        val nextScale = (scale * zoom).coerceIn(1f, 5f)
+                        val nextOffset = if (nextScale > 1f) {
+                            clampOffset(offset + pan, nextScale)
+                        } else {
+                            Offset.Zero
+                        }
                         scale = nextScale
-                        offset = if (nextScale > 1f) offset + pan else Offset.Zero
+                        offset = nextOffset
                     }
                 },
             contentAlignment = Alignment.Center

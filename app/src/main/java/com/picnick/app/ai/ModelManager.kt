@@ -42,25 +42,19 @@ class ModelManager(private val context: Context) {
     val modelDir: File = File(context.filesDir, "models/multimodal_v1").apply { mkdirs() }
 
     /**
-     * 預設模型規格（待實機評測 Multilingual SigLIP / CN-CLIP 量化版後填入實際 Release URL 與 SHA-256）。
+     * 預設使用 HuggingFace 公開託管的 Chinese-CLIP ViT-B/16 量化 ONNX 模型（中英雙語、免公開主專案 repo）。
      */
     val specs: List<ModelArtifactSpec> = listOf(
         ModelArtifactSpec(
-            id = "vision",
-            fileName = "vision_encoder_int8.onnx",
-            downloadUrl = "https://github.com/evan03207/picnick/releases/download/models-v1/vision_encoder_int8.onnx",
-            approxSizeMb = 95
-        ),
-        ModelArtifactSpec(
-            id = "text",
-            fileName = "text_encoder_int8.onnx",
-            downloadUrl = "https://github.com/evan03207/picnick/releases/download/models-v1/text_encoder_int8.onnx",
-            approxSizeMb = 85
+            id = "combined",
+            fileName = "model_quantized.onnx",
+            downloadUrl = "https://huggingface.co/Xenova/chinese-clip-vit-base-patch16/resolve/main/onnx/model_quantized.onnx",
+            approxSizeMb = 182
         ),
         ModelArtifactSpec(
             id = "vocab",
             fileName = "vocab.txt",
-            downloadUrl = "https://github.com/evan03207/picnick/releases/download/models-v1/vocab.txt",
+            downloadUrl = "https://huggingface.co/Xenova/chinese-clip-vit-base-patch16/resolve/main/vocab.txt",
             approxSizeMb = 1
         )
     )
@@ -68,6 +62,7 @@ class ModelManager(private val context: Context) {
     private val _state = MutableStateFlow(checkCurrentState())
     val state: StateFlow<ModelDownloadState> = _state.asStateFlow()
 
+    val combinedModelFile: File get() = File(modelDir, "model_quantized.onnx")
     val visionModelFile: File get() = File(modelDir, "vision_encoder_int8.onnx")
     val textModelFile: File get() = File(modelDir, "text_encoder_int8.onnx")
     val vocabFile: File get() = File(modelDir, "vocab.txt")
@@ -76,10 +71,13 @@ class ModelManager(private val context: Context) {
 
     fun loadModelConfig(): ModelConfig = ModelConfig.loadOrDefault(configFile)
 
-    fun isModelReady(): Boolean =
-        visionModelFile.exists() && visionModelFile.length() > 0L &&
-            textModelFile.exists() && textModelFile.length() > 0L &&
-            vocabFile.exists() && vocabFile.length() > 0L
+    fun isModelReady(): Boolean {
+        val hasVocab = vocabFile.exists() && vocabFile.length() > 0L
+        val hasCombined = combinedModelFile.exists() && combinedModelFile.length() > 0L
+        val hasSplit = visionModelFile.exists() && visionModelFile.length() > 0L &&
+            textModelFile.exists() && textModelFile.length() > 0L
+        return hasVocab && (hasCombined || hasSplit)
+    }
 
     fun totalApproxSizeMb(): Int = specs.sumOf { it.approxSizeMb }
 
