@@ -1,6 +1,7 @@
 package com.picnick.app.domain
 
 import com.picnick.app.ai.MultimodalEmbedder
+import com.picnick.app.data.knowledge.KnowledgePackManager
 import com.picnick.app.data.local.CjkTextTokenizer
 import com.picnick.app.data.local.EmbeddingCodec
 import com.picnick.app.data.local.PhotoDao
@@ -54,7 +55,8 @@ data class SearchFilter(
     val bucketName: String? = null,
     val categoryKey: String? = null,
     val timeRange: TimeRangeFilter = TimeRangeFilter.ALL,
-    val minSimilarity: Float = 0.20f
+    val minSimilarity: Float = 0.20f,
+    val dismissedInferenceKeys: Set<String> = emptySet()
 ) {
     val hasActiveConstraints: Boolean
         get() = query.isNotBlank() ||
@@ -66,6 +68,11 @@ data class SearchFilter(
             timeRange != TimeRangeFilter.ALL
 }
 
+data class SearchResponse(
+    val items: List<SearchResultItem>,
+    val parsedQuery: ParsedQuery
+)
+
 data class SearchResultItem(
     val photo: PhotoEntity,
     val score: Float,
@@ -73,13 +80,14 @@ data class SearchResultItem(
 )
 
 /**
- * 混合檢索引擎：結合「端側多模態語意向量」＋「中英 OCR 全文檢索」＋「EXIF 複合篩選」。
+ * 混合檢索引擎：結合「單向離線知識包意圖推斷」＋「端側多模態語意向量」＋「中英 OCR 全文檢索」＋「EXIF 複合篩選」。
  */
 class HybridSearchEngine(
     private val photoDao: PhotoDao,
-    private val embedder: MultimodalEmbedder
+    private val embedder: MultimodalEmbedder,
+    private val knowledgePackManager: KnowledgePackManager
 ) {
-    suspend fun search(filter: SearchFilter): List<SearchResultItem> = withContext(Dispatchers.Default) {
+    suspend fun search(filter: SearchFilter): SearchResponse = withContext(Dispatchers.Default) {
         val (fromMillis, toMillis) = filter.timeRange.toMillisRange()
         val candidates = photoDao.filterPhotos(
             onlyScreenshots = filter.onlyScreenshots,
@@ -92,18 +100,63 @@ class HybridSearchEngine(
         )
 
         val query = filter.query.trim()
+        val parsed = OfflineQueryParser.parse(
+            rawQuery = query,
+            snapshot = knowledgePackManager.snapshot.value,
+            dismissedKeys = filter.dismissedInferenceKeys
+        )
+
         if (query.isBlank()) {
-            return@withContext candidates.map {
-                SearchResultItem(photo = it, score = 1f, matchReason = "")
-            }
+            return@withContext SearchResponse(
+                items = candidates.map { SearchResultItem(photo = it, score = 1f, matchReason = "") },
+                parsedQuery = parsed
+            )
         }
 
         val candidateMap = candidates.associateBy { it.mediaId }
         val scored = HashMap<Long, MutableScore>()
 
-        // 1. OCR 與基本欄位（子字串＋FTS）檢索
-        val normalizedQuery = query.lowercase()
-        val substringHits = photoDao.searchBySubstring(query, limit = 300)
+        // 1. 知識包推斷加權（時間區間 / 常駐月份 / 場館座標半徑，採 Soft Boost 避免漏掉無 GPS 的圖片）
+        if (parsed.hasInferences) {
+            val cal = Calendar.getInstance()
+            for (photo in candidates) {
+                var timeBoost = 0f
+                var locBoost = 0f
+
+                if (parsed.dateRanges.any { photo.dateTakenMillis in it.startMillis..it.endMillis }) {
+                    timeBoost = 0.55f
+                } else if (parsed.monthRules.isNotEmpty()) {
+                    cal.timeInMillis = photo.dateTakenMillis
+                    val month = cal.get(Calendar.MONTH) + 1
+                    if (parsed.monthRules.any { month in it.months }) {
+                        timeBoost = 0.30f
+                    }
+                }
+
+                if (photo.latitude != null && photo.longitude != null && parsed.locations.isNotEmpty()) {
+                    val nearAny = parsed.locations.any { loc ->
+                        OfflineQueryParser.distanceMeters(
+                            photo.latitude,
+                            photo.longitude,
+                            loc.lat,
+                            loc.lon
+                        ) <= loc.radiusMeters
+                    }
+                    if (nearAny) locBoost = 0.55f
+                }
+
+                if (timeBoost > 0f || locBoost > 0f) {
+                    val entry = scored.getOrPut(photo.mediaId) { MutableScore() }
+                    entry.timeScore = timeBoost
+                    entry.locationScore = locBoost
+                }
+            }
+        }
+
+        // 2. OCR 與基本欄位（子字串＋FTS）檢索
+        val textQuery = parsed.residualQuery.ifBlank { query }
+        val normalizedQuery = textQuery.lowercase()
+        val substringHits = photoDao.searchBySubstring(textQuery, limit = 300)
         for (hit in substringHits) {
             if (hit.mediaId !in candidateMap) continue
             val inOcr = hit.ocrText.contains(normalizedQuery, ignoreCase = true)
@@ -112,7 +165,7 @@ class HybridSearchEngine(
             entry.ocrScore = maxOf(entry.ocrScore, bonus)
         }
 
-        val ftsQuery = buildSafeFtsQuery(query)
+        val ftsQuery = buildSafeFtsQuery(textQuery)
         if (ftsQuery.isNotBlank()) {
             val ftsHits = runCatching { photoDao.searchByFts(ftsQuery, limit = 300) }.getOrDefault(emptyList())
             for (hit in ftsHits) {
@@ -122,37 +175,38 @@ class HybridSearchEngine(
             }
         }
 
-        // 2. 端側多模態語意向量檢索
-        val queryVector = embedder.encodeText(query)
-        if (queryVector != null) {
-            for (photo in candidates) {
-                val bytes = photo.embedding ?: continue
-                val sim = EmbeddingCodec.cosineSimilarity(queryVector, bytes)
-                if (sim >= filter.minSimilarity) {
-                    val entry = scored.getOrPut(photo.mediaId) { MutableScore() }
-                    entry.semanticScore = sim
+        // 3. 端側多模態語意向量檢索（若有剩餘語意詞，或未命中任何知識推斷時使用全文）
+        val semanticTarget = if (parsed.hasInferences) parsed.residualQuery else query
+        if (semanticTarget.isNotBlank()) {
+            val queryVector = embedder.encodeText(semanticTarget)
+            if (queryVector != null) {
+                for (photo in candidates) {
+                    val bytes = photo.embedding ?: continue
+                    val sim = EmbeddingCodec.cosineSimilarity(queryVector, bytes)
+                    if (sim >= filter.minSimilarity) {
+                        val entry = scored.getOrPut(photo.mediaId) { MutableScore() }
+                        entry.semanticScore = sim
+                    }
                 }
             }
         }
 
-        scored.entries
+        val results = scored.entries
             .mapNotNull { (id, s) ->
                 val photo = candidateMap[id] ?: return@mapNotNull null
-                val total = s.ocrScore + s.semanticScore
-                val reason = when {
-                    s.ocrScore > 0f && s.semanticScore > 0f -> "文字＋語意"
-                    s.ocrScore > 0f -> "圖內文字"
-                    else -> "語意相符 ${(s.semanticScore * 100).toInt()}%"
-                }
+                val total = s.ocrScore + s.semanticScore + s.timeScore + s.locationScore
+                val reason = buildMatchReason(s)
                 SearchResultItem(photo = photo, score = total, matchReason = reason)
             }
             .sortedWith(
                 compareByDescending<SearchResultItem> { it.score }
                     .thenByDescending { it.photo.dateTakenMillis }
             )
+
+        SearchResponse(items = results, parsedQuery = parsed)
     }
 
-    suspend fun evaluateSmartAlbum(album: SmartAlbumEntity): List<SearchResultItem> {
+    suspend fun evaluateSmartAlbum(album: SmartAlbumEntity): SearchResponse {
         return search(
             SearchFilter(
                 query = album.queryText,
@@ -162,6 +216,20 @@ class HybridSearchEngine(
                 minSimilarity = album.minSimilarity
             )
         )
+    }
+
+    private fun buildMatchReason(s: MutableScore): String {
+        val parts = buildList {
+            if (s.timeScore > 0f && s.locationScore > 0f) {
+                add("時間＋地點")
+            } else {
+                if (s.timeScore > 0f) add("活動時間")
+                if (s.locationScore > 0f) add("地點相符")
+            }
+            if (s.ocrScore > 0f) add("圖內文字")
+            if (s.semanticScore > 0f) add("語意 ${(s.semanticScore * 100).toInt()}%")
+        }
+        return parts.take(2).joinToString("·")
     }
 
     private fun buildSafeFtsQuery(raw: String): String {
@@ -176,6 +244,8 @@ class HybridSearchEngine(
 
     private data class MutableScore(
         var ocrScore: Float = 0f,
-        var semanticScore: Float = 0f
+        var semanticScore: Float = 0f,
+        var timeScore: Float = 0f,
+        var locationScore: Float = 0f
     )
 }

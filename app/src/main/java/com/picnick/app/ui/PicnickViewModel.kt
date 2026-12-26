@@ -6,6 +6,9 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.picnick.app.PicnickApp
 import com.picnick.app.ai.ModelDownloadState
+import com.picnick.app.data.knowledge.KnowledgeSnapshot
+import com.picnick.app.data.knowledge.KnowledgeSyncState
+import com.picnick.app.data.knowledge.KnowledgeSyncWorker
 import com.picnick.app.data.local.BucketCount
 import com.picnick.app.data.local.CategoryCount
 import com.picnick.app.data.local.IndexProgressStats
@@ -13,6 +16,7 @@ import com.picnick.app.data.local.PhotoEntity
 import com.picnick.app.data.local.RecentSearchEntity
 import com.picnick.app.data.local.SmartAlbumEntity
 import com.picnick.app.data.settings.IndexingPreferences
+import com.picnick.app.domain.InferredChip
 import com.picnick.app.domain.SearchFilter
 import com.picnick.app.domain.SearchResultItem
 import com.picnick.app.domain.TimeRangeFilter
@@ -31,6 +35,7 @@ import kotlinx.coroutines.launch
 data class SearchUiState(
     val filter: SearchFilter = SearchFilter(),
     val results: List<SearchResultItem> = emptyList(),
+    val inferredChips: List<InferredChip> = emptyList(),
     val isSearching: Boolean = false,
     val activeHeaderTitle: String? = null
 )
@@ -65,6 +70,10 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
 
     val modelDownloadState: StateFlow<ModelDownloadState> = container.modelManager.state
 
+    val knowledgeSyncState: StateFlow<KnowledgeSyncState> = container.knowledgePackManager.syncState
+
+    val knowledgeSnapshot: StateFlow<KnowledgeSnapshot> = container.knowledgePackManager.snapshot
+
     val modelApproxSizeMb: Int get() = container.modelManager.totalApproxSizeMb()
 
     private val _searchState = MutableStateFlow(SearchUiState())
@@ -76,6 +85,9 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             container.mediaStoreScanner.syncMediaStore()
             val prefs = container.preferences.preferences.first()
+            if (prefs.autoUpdateKnowledgePacks) {
+                KnowledgeSyncWorker.scheduleWeekly(appContext, wifiOnly = true)
+            }
             if (!prefs.isIndexingPaused) {
                 if (!prefs.quickStartCompleted) {
                     IndexCoordinator.enqueueQuickStart(appContext, limit = 500)
@@ -90,8 +102,24 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun updateQuery(query: String) {
-        _searchState.update { it.copy(filter = it.filter.copy(query = query), activeHeaderTitle = null) }
+        _searchState.update {
+            it.copy(
+                filter = it.filter.copy(query = query, dismissedInferenceKeys = emptySet()),
+                activeHeaderTitle = null
+            )
+        }
         triggerSearch(debounceMs = 220L)
+    }
+
+    fun dismissInferenceChip(key: String) {
+        _searchState.update {
+            it.copy(
+                filter = it.filter.copy(
+                    dismissedInferenceKeys = it.filter.dismissedInferenceKeys + key
+                )
+            )
+        }
+        triggerSearch(debounceMs = 0L)
     }
 
     fun submitSearch(query: String) {
@@ -256,18 +284,41 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
         container.modelManager.deleteModels()
     }
 
+    fun setAutoUpdateKnowledgePacks(enabled: Boolean) {
+        viewModelScope.launch {
+            container.preferences.setAutoUpdateKnowledgePacks(enabled)
+            if (enabled) {
+                KnowledgeSyncWorker.scheduleWeekly(appContext, wifiOnly = true)
+            } else {
+                KnowledgeSyncWorker.cancel(appContext)
+            }
+        }
+    }
+
+    fun checkKnowledgePackUpdateNow() {
+        viewModelScope.launch {
+            container.knowledgePackManager.checkAndUpdate()
+        }
+    }
+
     private fun triggerSearch(debounceMs: Long) {
         searchJob?.cancel()
         val filter = _searchState.value.filter
         if (!filter.hasActiveConstraints) {
-            _searchState.update { it.copy(results = emptyList(), isSearching = false) }
+            _searchState.update { it.copy(results = emptyList(), inferredChips = emptyList(), isSearching = false) }
             return
         }
         searchJob = viewModelScope.launch {
             if (debounceMs > 0L) delay(debounceMs)
             _searchState.update { it.copy(isSearching = true) }
-            val items = container.searchEngine.search(filter)
-            _searchState.update { it.copy(results = items, isSearching = false) }
+            val response = container.searchEngine.search(filter)
+            _searchState.update {
+                it.copy(
+                    results = response.items,
+                    inferredChips = response.parsedQuery.chips,
+                    isSearching = false
+                )
+            }
         }
     }
 }

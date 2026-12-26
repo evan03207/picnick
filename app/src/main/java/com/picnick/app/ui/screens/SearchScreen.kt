@@ -36,6 +36,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.InputChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -72,6 +73,7 @@ fun SearchScreen(
     onQueryChange: (String) -> Unit,
     onSubmitSearch: (String) -> Unit,
     onClearSearch: () -> Unit,
+    onDismissInference: (String) -> Unit,
     onToggleScreenshots: () -> Unit,
     onToggleWithText: () -> Unit,
     onSelectTimeRange: (TimeRangeFilter) -> Unit,
@@ -174,6 +176,37 @@ fun SearchScreen(
                             )
                         }
                     }
+                }
+            }
+        }
+
+        if (state.inferredChips.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "推斷：",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                state.inferredChips.forEach { chip ->
+                    InputChip(
+                        selected = true,
+                        onClick = { onDismissInference(chip.key) },
+                        label = { Text(chip.label) },
+                        trailingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.Clear,
+                                contentDescription = "取消此推斷",
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                    )
                 }
             }
         }

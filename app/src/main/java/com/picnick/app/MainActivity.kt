@@ -141,6 +141,8 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
     val recentSearches by vm.recentSearches.collectAsStateWithLifecycle()
     val prefs by vm.indexingPrefs.collectAsStateWithLifecycle()
     val modelState by vm.modelDownloadState.collectAsStateWithLifecycle()
+    val knowledgeSnapshot by vm.knowledgeSnapshot.collectAsStateWithLifecycle()
+    val knowledgeSyncState by vm.knowledgeSyncState.collectAsStateWithLifecycle()
 
     if (selectedPhotoId != null) {
         val photo by vm.observePhoto(selectedPhotoId!!).collectAsStateWithLifecycle(initialValue = null)
@@ -201,6 +203,7 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                     onQueryChange = vm::updateQuery,
                     onSubmitSearch = vm::submitSearch,
                     onClearSearch = vm::clearSearch,
+                    onDismissInference = vm::dismissInferenceChip,
                     onToggleScreenshots = vm::toggleScreenshotsFilter,
                     onToggleWithText = vm::toggleWithTextFilter,
                     onSelectTimeRange = vm::setTimeRange,
@@ -249,12 +252,16 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
             prefs = prefs,
             modelState = modelState,
             modelSizeMb = vm.modelApproxSizeMb,
+            knowledgeSnapshot = knowledgeSnapshot,
+            knowledgeSyncState = knowledgeSyncState,
             onDismiss = { showSettings = false },
             onTogglePause = vm::togglePauseIndexing,
             onQuickIndexNow = vm::triggerQuickIndexNow,
             onToggleChargingIdleOnly = vm::setBackgroundChargingIdleOnly,
             onDownloadModels = vm::downloadModels,
-            onDeleteModels = vm::deleteModels
+            onDeleteModels = vm::deleteModels,
+            onToggleAutoUpdateKnowledge = vm::setAutoUpdateKnowledgePacks,
+            onCheckKnowledgeUpdateNow = vm::checkKnowledgePackUpdateNow
         )
     }
 }

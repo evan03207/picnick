@@ -7,6 +7,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -21,6 +23,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.picnick.app.ai.ModelDownloadState
+import com.picnick.app.data.knowledge.KnowledgeSnapshot
+import com.picnick.app.data.knowledge.KnowledgeSyncState
 import com.picnick.app.data.local.IndexProgressStats
 import com.picnick.app.data.settings.IndexingPreferences
 
@@ -31,12 +35,16 @@ fun IndexSettingsSheet(
     prefs: IndexingPreferences,
     modelState: ModelDownloadState,
     modelSizeMb: Int,
+    knowledgeSnapshot: KnowledgeSnapshot,
+    knowledgeSyncState: KnowledgeSyncState,
     onDismiss: () -> Unit,
     onTogglePause: () -> Unit,
     onQuickIndexNow: () -> Unit,
     onToggleChargingIdleOnly: (Boolean) -> Unit,
     onDownloadModels: () -> Unit,
-    onDeleteModels: () -> Unit
+    onDeleteModels: () -> Unit,
+    onToggleAutoUpdateKnowledge: (Boolean) -> Unit,
+    onCheckKnowledgeUpdateNow: () -> Unit
 ) {
     val progress = if (stats.totalCount > 0) {
         stats.indexedCount.toFloat() / stats.totalCount.toFloat()
@@ -46,6 +54,7 @@ fun IndexSettingsSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
@@ -116,6 +125,50 @@ fun IndexSettingsSheet(
                     )
                     Button(onClick = onDownloadModels) { Text("重試下載") }
                 }
+            }
+
+            HorizontalDivider()
+
+            // 單向離線知識包管理（公開活動 / 場館 / 節日）
+            Text("公開活動與地標知識包（單向只讀）", style = MaterialTheme.typography.titleSmall)
+            Text(
+                text = "已載入：${knowledgeSnapshot.venues.size} 個場館地標 · ${knowledgeSnapshot.events.size} 筆公開活動 · ${knowledgeSnapshot.holidays.size} 個節日（絕不上傳任何照片或搜尋紀錄）",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("每週 Wi-Fi 自動檢查更新", style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        "有新版本才下載靜態知識包，無變動零流量",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = prefs.autoUpdateKnowledgePacks,
+                    onCheckedChange = onToggleAutoUpdateKnowledge
+                )
+            }
+            when (knowledgeSyncState) {
+                is KnowledgeSyncState.Checking -> LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                is KnowledgeSyncState.Updated -> Text(
+                    text = if (knowledgeSyncState.updatedCount > 0) "已更新 ${knowledgeSyncState.updatedCount} 個知識包" else "知識包已是最新版本",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                is KnowledgeSyncState.Error -> Text(
+                    text = "檢查失敗：${knowledgeSyncState.message}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+                KnowledgeSyncState.Idle -> Unit
+            }
+            OutlinedButton(onClick = onCheckKnowledgeUpdateNow) {
+                Text("立即檢查知識包更新")
             }
 
             Spacer(Modifier.height(20.dp))
