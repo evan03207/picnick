@@ -35,9 +35,16 @@ object OfflineGeoResolver {
     // 約 110 公尺網格快取，避免同地點批次查詢重複呼叫系統 Geocoder
     private val gridCache = ConcurrentHashMap<String, OfflinePlace>()
 
-    suspend fun resolvePrecise(context: Context, lat: Double, lon: Double): OfflinePlace? {
+    suspend fun resolvePrecise(
+        context: Context,
+        lat: Double,
+        lon: Double,
+        forceRefresh: Boolean = false
+    ): OfflinePlace? {
         val gridKey = "${(lat * 1000).roundToInt()},${(lon * 1000).roundToInt()}"
-        gridCache[gridKey]?.let { return it }
+        if (!forceRefresh) {
+            gridCache[gridKey]?.let { return it }
+        }
 
         val fromGeocoder = withContext(Dispatchers.IO) {
             runCatching { querySystemGeocoder(context, lat, lon) }.getOrNull()
@@ -47,6 +54,10 @@ object OfflineGeoResolver {
             return fromGeocoder
         }
         return resolve(lat, lon)
+    }
+
+    fun clearCache() {
+        gridCache.clear()
     }
 
     private suspend fun querySystemGeocoder(context: Context, lat: Double, lon: Double): OfflinePlace? {
@@ -66,30 +77,39 @@ object OfflineGeoResolver {
 
         if (address == null) return null
         val country = address.countryName?.trim().orEmpty()
-        val admin = address.adminArea?.trim().orEmpty()
+        val adminRaw = address.adminArea?.trim().orEmpty()
+        // 台灣非六都（雲林縣、彰化縣、嘉義縣等）adminArea 會回傳「臺灣省」，必須過濾以免誤判
+        val admin = if (isProvinceNoise(adminRaw)) "" else adminRaw
         val subAdmin = address.subAdminArea?.trim().orEmpty()
         val locality = address.locality?.trim().orEmpty()
         val subLocality = address.subLocality?.trim().orEmpty()
 
-        val primaryCity = when {
+        val countyOrCity = when {
             admin.isNotBlank() -> admin
-            locality.isNotBlank() -> locality
             subAdmin.isNotBlank() -> subAdmin
+            locality.isNotBlank() -> locality
             else -> return null
         }
         val district = when {
-            subLocality.isNotBlank() && subLocality != primaryCity -> subLocality
-            locality.isNotBlank() && locality != primaryCity -> locality
-            subAdmin.isNotBlank() && subAdmin != primaryCity -> subAdmin
+            subLocality.isNotBlank() && subLocality != countyOrCity -> subLocality
+            locality.isNotBlank() && locality != countyOrCity -> locality
+            subAdmin.isNotBlank() && subAdmin != countyOrCity -> subAdmin
             else -> ""
         }
-        val label = if (district.isNotBlank()) "$primaryCity $district" else primaryCity
+        // 使用「·」連接避免空白切斷搜尋語法 token（例：地點:雲林縣·斗六市）
+        val label = if (district.isNotBlank()) "$countyOrCity·$district" else countyOrCity
         return OfflinePlace(
             cityName = label,
             countryName = country,
             lat = lat,
             lon = lon
         )
+    }
+
+    private fun isProvinceNoise(value: String): Boolean {
+        val normalized = value.lowercase()
+        return normalized == "臺灣省" || normalized == "台灣省" || normalized == "福建省" ||
+            normalized.contains("taiwan province")
     }
 
     private val cities = listOf(

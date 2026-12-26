@@ -29,6 +29,7 @@ import com.picnick.app.data.knowledge.KnowledgeSnapshot
 import com.picnick.app.data.knowledge.KnowledgeSyncState
 import com.picnick.app.data.local.IndexProgressStats
 import com.picnick.app.data.settings.IndexingPreferences
+import com.picnick.app.ui.PlaceResolveState
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -39,6 +40,7 @@ fun IndexSettingsSheet(
     modelSizeMb: Int,
     knowledgeSnapshot: KnowledgeSnapshot,
     knowledgeSyncState: KnowledgeSyncState,
+    placeResolveState: PlaceResolveState,
     onDismiss: () -> Unit,
     onTogglePause: () -> Unit,
     onQuickIndexNow: () -> Unit,
@@ -186,12 +188,46 @@ fun IndexSettingsSheet(
                     )
                 }
             }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 32.dp),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                when (placeResolveState) {
+                    is PlaceResolveState.Running -> {
+                        val p = if (placeResolveState.total > 0) {
+                            placeResolveState.done.toFloat() / placeResolveState.total.toFloat()
+                        } else 0f
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = "正在精準解析地點：${placeResolveState.done} / ${placeResolveState.total} 張…",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            LinearProgressIndicator(progress = { p }, modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+                    is PlaceResolveState.Done -> Text(
+                        text = "地點解析完成：共更新 ${placeResolveState.updated} / ${placeResolveState.total} 張含 GPS 照片",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    PlaceResolveState.Idle -> Text(
+                        text = "可將既有 GPS 照片批次升級為精準縣市·鄉鎮區（免重跑 OCR 與向量）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = onCheckKnowledgeUpdateNow) {
                     Text("檢查知識包更新")
                 }
-                OutlinedButton(onClick = onReResolvePlaces) {
-                    Text("精準重解析地點")
+                OutlinedButton(
+                    enabled = placeResolveState !is PlaceResolveState.Running,
+                    onClick = onReResolvePlaces
+                ) {
+                    Text(if (placeResolveState is PlaceResolveState.Running) "解析中…" else "精準重解析地點")
                 }
             }
 

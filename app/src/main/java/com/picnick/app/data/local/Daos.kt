@@ -155,7 +155,7 @@ interface PhotoDao {
         SELECT * FROM photos
         WHERE (:onlyScreenshots = 0 OR isScreenshot = 1)
           AND (:onlyWithText = 0 OR length(trim(ocrText)) > 0)
-          AND (:cityName IS NULL OR cityName = :cityName)
+          AND (:cityName IS NULL OR cityName LIKE '%' || :cityName || '%' OR countryName LIKE '%' || :cityName || '%')
           AND (:bucketName IS NULL OR bucketName = :bucketName)
           AND (:categoryKey IS NULL OR categoryKey = :categoryKey)
           AND (:fromMillis IS NULL OR dateTakenMillis >= :fromMillis)

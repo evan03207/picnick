@@ -175,6 +175,7 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
     val knowledgeSyncState by vm.knowledgeSyncState.collectAsStateWithLifecycle()
     val eventCapsules by vm.eventCapsules.collectAsStateWithLifecycle()
     val pendingTimelineJumpId by vm.pendingTimelineJumpId.collectAsStateWithLifecycle()
+    val placeResolveState by vm.placeResolveState.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val snackbarScope = rememberCoroutineScope()
@@ -278,6 +279,7 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                     recentSearches = recentSearches,
                     smartAlbums = smartAlbums,
                     cities = cities,
+                    venues = remember(knowledgeSnapshot) { knowledgeSnapshot.venues.map { it.name } },
                     buckets = buckets,
                     modelState = modelState,
                     onQueryChange = vm::updateQuery,
@@ -370,6 +372,7 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
             modelSizeMb = vm.modelApproxSizeMb,
             knowledgeSnapshot = knowledgeSnapshot,
             knowledgeSyncState = knowledgeSyncState,
+            placeResolveState = placeResolveState,
             onDismiss = { showSettings = false },
             onTogglePause = vm::togglePauseIndexing,
             onQuickIndexNow = vm::triggerQuickIndexNow,
@@ -378,12 +381,7 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
             onDeleteModels = vm::deleteModels,
             onToggleAutoUpdateKnowledge = vm::setAutoUpdateKnowledgePacks,
             onCheckKnowledgeUpdateNow = vm::checkKnowledgePackUpdateNow,
-            onReResolvePlaces = {
-                showToast("正在重新精準解析照片地點…")
-                vm.reResolveAllPlaces { count ->
-                    showToast("地點更新完成（共更新 $count 張照片）")
-                }
-            }
+            onReResolvePlaces = vm::reResolveAllPlaces
         )
     }
 }

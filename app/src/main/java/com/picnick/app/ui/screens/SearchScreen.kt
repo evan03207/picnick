@@ -1,6 +1,5 @@
 package com.picnick.app.ui.screens
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -14,6 +13,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -32,8 +32,6 @@ import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Category
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.DateRange
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.ImageSearch
 import androidx.compose.material.icons.filled.LocationOn
@@ -75,9 +73,11 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
@@ -95,6 +95,20 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
+private data class ActivePrefixToken(
+    val prefixKey: String,
+    val partialValue: String,
+    val tokenStartIndex: Int
+)
+
+private data class AutocompleteOption(
+    val label: String,
+    val subtitle: String? = null,
+    val icon: ImageVector,
+    val insertText: String,
+    val openDatePicker: Boolean = false
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SearchScreen(
@@ -102,6 +116,7 @@ fun SearchScreen(
     recentSearches: List<RecentSearchEntity>,
     smartAlbums: List<SmartAlbumEntity>,
     cities: List<String>,
+    venues: List<String>,
     buckets: List<BucketCount>,
     modelState: ModelDownloadState,
     onQueryChange: (String) -> Unit,
@@ -129,9 +144,100 @@ fun SearchScreen(
     var showScopeMenu by remember { mutableStateOf(false) }
     var showDatePicker by remember { mutableStateOf(false) }
     var showSaveDialog by remember { mutableStateOf(false) }
-    var showSyntaxHelp by remember { mutableStateOf(false) }
     var albumTitleInput by remember { mutableStateOf("") }
     var isSearchFocused by remember { mutableStateOf(false) }
+    var datePickerWritesToken by remember { mutableStateOf(false) }
+
+    // 使用 TextFieldValue 管理游標，讓 Discord 式前綴補完後游標自動移至結尾
+    var fieldValue by remember {
+        mutableStateOf(TextFieldValue(state.filter.query, TextRange(state.filter.query.length)))
+    }
+    LaunchedEffect(state.filter.query) {
+        if (state.filter.query != fieldValue.text) {
+            fieldValue = TextFieldValue(state.filter.query, TextRange(state.filter.query.length))
+        }
+    }
+
+    fun applyQueryText(newText: String, submitImmediately: Boolean = false) {
+        fieldValue = TextFieldValue(newText, TextRange(newText.length))
+        if (submitImmediately) onSubmitSearch(newText) else onQueryChange(newText)
+    }
+
+    fun replaceLastToken(prefixToken: ActivePrefixToken?, replacement: String) {
+        val current = fieldValue.text
+        val next = if (prefixToken != null) {
+            current.substring(0, prefixToken.tokenStartIndex) + replacement
+        } else {
+            val sep = if (current.isBlank() || current.endsWith(' ')) "" else " "
+            current + sep + replacement
+        }
+        applyQueryText(next, submitImmediately = !replacement.endsWith(':'))
+    }
+
+    val activePrefix = remember(fieldValue.text) { parseActivePrefixToken(fieldValue.text) }
+
+    val autocompleteOptions = remember(activePrefix, cities, venues, buckets) {
+        val token = activePrefix ?: return@remember emptyList()
+        val partial = token.partialValue.lowercase()
+        when (token.prefixKey) {
+            "地點", "loc", "city" -> {
+                val merged = (cities + venues).distinct()
+                merged.filter { partial.isBlank() || it.lowercase().contains(partial) }
+                    .take(10)
+                    .map { place ->
+                        AutocompleteOption(
+                            label = place,
+                            subtitle = if (place in venues) "公開場館／地標" else "照片位置",
+                            icon = Icons.Default.LocationOn,
+                            insertText = "地點:$place "
+                        )
+                    }
+            }
+            "資料夾", "folder", "bucket" -> {
+                buckets.filter { partial.isBlank() || it.bucketName.lowercase().contains(partial) }
+                    .take(10)
+                    .map { b ->
+                        AutocompleteOption(
+                            label = b.bucketName,
+                            subtitle = "${b.count} 張照片",
+                            icon = Icons.Default.Folder,
+                            insertText = "資料夾:${b.bucketName} "
+                        )
+                    }
+            }
+            "時間", "time", "date" -> {
+                val items = listOf(
+                    AutocompleteOption("近 7 天", icon = Icons.Default.Schedule, insertText = "時間:近7天 "),
+                    AutocompleteOption("近 30 天", icon = Icons.Default.Schedule, insertText = "時間:近30天 "),
+                    AutocompleteOption("今年", icon = Icons.Default.Schedule, insertText = "時間:今年 "),
+                    AutocompleteOption("去年", icon = Icons.Default.Schedule, insertText = "時間:去年 "),
+                    AutocompleteOption(
+                        label = "自訂日期區間…",
+                        subtitle = "開啟日曆挑選起訖日期",
+                        icon = Icons.Default.DateRange,
+                        insertText = "",
+                        openDatePicker = true
+                    )
+                )
+                items.filter { partial.isBlank() || it.label.lowercase().contains(partial) }
+            }
+            "範圍", "scope" -> {
+                listOf(
+                    AutocompleteOption("文字", "只比對照片內 OCR 文字", Icons.Default.TextFields, "範圍:文字 "),
+                    AutocompleteOption("內容", "只比對 AI 語意與主題", Icons.Default.ImageSearch, "範圍:內容 "),
+                    AutocompleteOption("活動", "只比對活動、節日與地點", Icons.Default.LocationOn, "範圍:活動 "),
+                    AutocompleteOption("全部", "綜合所有條件搜尋", Icons.Default.Search, "範圍:全部 ")
+                ).filter { partial.isBlank() || it.label.contains(partial) }
+            }
+            "類型", "type" -> {
+                listOf(
+                    AutocompleteOption("截圖", "只看手機螢幕截圖", Icons.AutoMirrored.Filled.Input, "類型:截圖 "),
+                    AutocompleteOption("含文字", "只看辨識出文字的照片", Icons.Default.TextFields, "類型:含文字 ")
+                ).filter { partial.isBlank() || it.label.contains(partial) }
+            }
+            else -> emptyList()
+        }
+    }
 
     val timeLabel = remember(state.filter.timeRange, state.filter.customStartMillis, state.filter.customEndMillis) {
         if (state.filter.timeRange == TimeRangeFilter.CUSTOM &&
@@ -149,19 +255,25 @@ fun SearchScreen(
     val showingResults = state.filter.hasActiveConstraints || state.activeHeaderTitle != null
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // 頂部搜尋框
+        // 頂部 Discord 風格搜尋框
         OutlinedTextField(
-            value = state.filter.query,
-            onValueChange = onQueryChange,
+            value = fieldValue,
+            onValueChange = { next ->
+                fieldValue = next
+                onQueryChange(next.text)
+            },
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 8.dp)
                 .onFocusChanged { isSearchFocused = it.isFocused },
-            placeholder = { Text("搜文字、內容或活動（例：發票、地點:花博）") },
+            placeholder = { Text("輸入條件，例：地點:雲林 資料夾:Camera") },
             leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
             trailingIcon = {
-                if (showingResults) {
-                    IconButton(onClick = onClearSearch) {
+                if (showingResults || fieldValue.text.isNotEmpty()) {
+                    IconButton(onClick = {
+                        fieldValue = TextFieldValue("")
+                        onClearSearch()
+                    }) {
                         Icon(Icons.Default.Clear, contentDescription = "清除搜尋")
                     }
                 }
@@ -169,10 +281,83 @@ fun SearchScreen(
             singleLine = true,
             shape = RoundedCornerShape(28.dp),
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            keyboardActions = KeyboardActions(onSearch = { onSubmitSearch(state.filter.query) })
+            keyboardActions = KeyboardActions(onSearch = { onSubmitSearch(fieldValue.text) })
         )
 
-        // 快捷複合篩選晶片
+        // Discord 風格即時篩選／值自動補全浮層（直接接在搜尋框下方）
+        if (activePrefix != null && autocompleteOptions.isNotEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                tonalElevation = 6.dp,
+                shadowElevation = 4.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 2.dp)
+                    .heightIn(max = 260.dp)
+            ) {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState()).padding(vertical = 4.dp)) {
+                    Text(
+                        text = "${activePrefix.prefixKey}：請選擇或繼續輸入",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                    )
+                    autocompleteOptions.forEach { opt ->
+                        ListItem(
+                            headlineContent = { Text(opt.label, style = MaterialTheme.typography.bodyMedium) },
+                            supportingContent = opt.subtitle?.let { sub ->
+                                { Text(sub, style = MaterialTheme.typography.bodySmall) }
+                            },
+                            leadingContent = { Icon(opt.icon, contentDescription = null, modifier = Modifier.size(20.dp)) },
+                            modifier = Modifier.clickable {
+                                if (opt.openDatePicker) {
+                                    datePickerWritesToken = true
+                                    showDatePicker = true
+                                } else {
+                                    replaceLastToken(activePrefix, opt.insertText)
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+        } else if (isSearchFocused && fieldValue.text.isBlank()) {
+            // 剛點進空白搜尋框：立刻跳出 Discord 風格前綴選擇清單
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                tonalElevation = 6.dp,
+                shadowElevation = 4.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 2.dp)
+            ) {
+                Column(modifier = Modifier.padding(vertical = 6.dp)) {
+                    Text(
+                        text = "篩選條件（點選後自動接續下一項）",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                    )
+                    DiscordFilterRow(Icons.Default.LocationOn, "地點", "地點:", "依縣市、鄉鎮區或場館篩選") {
+                        replaceLastToken(null, "地點:")
+                    }
+                    DiscordFilterRow(Icons.Default.Folder, "資料夾", "資料夾:", "依裝置資料夾（Camera、LINE…）篩選") {
+                        replaceLastToken(null, "資料夾:")
+                    }
+                    DiscordFilterRow(Icons.Default.DateRange, "時間", "時間:", "近 7 天、今年、或自訂日期區間") {
+                        replaceLastToken(null, "時間:")
+                    }
+                    DiscordFilterRow(Icons.Default.TextFields, "範圍", "範圍:", "僅文字、僅內容、活動／地點") {
+                        replaceLastToken(null, "範圍:")
+                    }
+                    DiscordFilterRow(Icons.AutoMirrored.Filled.Input, "類型", "類型:", "截圖或含文字照片") {
+                        replaceLastToken(null, "類型:")
+                    }
+                }
+            }
+        }
+
+        // 快捷複合篩選晶片（也可快速插入前綴語法）
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -200,7 +385,6 @@ fun SearchScreen(
                     }
                 }
             }
-
             FilterChip(
                 selected = state.filter.onlyWithText,
                 onClick = onToggleWithText,
@@ -210,6 +394,18 @@ fun SearchScreen(
                 selected = state.filter.onlyScreenshots,
                 onClick = onToggleScreenshots,
                 label = { Text("截圖") }
+            )
+            FilterChip(
+                selected = false,
+                onClick = { replaceLastToken(null, "地點:") },
+                leadingIcon = { Icon(Icons.Default.LocationOn, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                label = { Text("地點:") }
+            )
+            FilterChip(
+                selected = false,
+                onClick = { replaceLastToken(null, "資料夾:") },
+                leadingIcon = { Icon(Icons.Default.Folder, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                label = { Text("資料夾:") }
             )
             Box {
                 FilterChip(
@@ -234,71 +430,10 @@ fun SearchScreen(
                         leadingIcon = { Icon(Icons.Default.DateRange, contentDescription = null) },
                         onClick = {
                             showTimeMenu = false
+                            datePickerWritesToken = false
                             showDatePicker = true
                         }
                     )
-                }
-            }
-            Box {
-                FilterChip(
-                    selected = state.filter.cityName != null,
-                    onClick = { showCityMenu = true },
-                    leadingIcon = { Icon(Icons.Default.LocationOn, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                    label = { Text(state.filter.cityName ?: "地點") }
-                )
-                DropdownMenu(expanded = showCityMenu, onDismissRequest = { showCityMenu = false }) {
-                    DropdownMenuItem(
-                        text = { Text("全部地點") },
-                        onClick = {
-                            onSelectCity(null)
-                            showCityMenu = false
-                        }
-                    )
-                    if (cities.isEmpty()) {
-                        DropdownMenuItem(
-                            text = { Text("尚未從照片 EXIF 解析出城市") },
-                            onClick = { showCityMenu = false },
-                            enabled = false
-                        )
-                    } else {
-                        cities.forEach { city ->
-                            DropdownMenuItem(
-                                text = { Text(city) },
-                                onClick = {
-                                    onSelectCity(city)
-                                    showCityMenu = false
-                                }
-                            )
-                        }
-                    }
-                }
-            }
-            if (buckets.isNotEmpty()) {
-                Box {
-                    FilterChip(
-                        selected = state.filter.bucketName != null,
-                        onClick = { showBucketMenu = true },
-                        leadingIcon = { Icon(Icons.Default.Folder, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                        label = { Text(state.filter.bucketName ?: "資料夾") }
-                    )
-                    DropdownMenu(expanded = showBucketMenu, onDismissRequest = { showBucketMenu = false }) {
-                        DropdownMenuItem(
-                            text = { Text("全部資料夾") },
-                            onClick = {
-                                onSelectBucket(null)
-                                showBucketMenu = false
-                            }
-                        )
-                        buckets.forEach { bucket ->
-                            DropdownMenuItem(
-                                text = { Text("${bucket.bucketName}（${bucket.count}）") },
-                                onClick = {
-                                    onSelectBucket(bucket.bucketName)
-                                    showBucketMenu = false
-                                }
-                            )
-                        }
-                    }
                 }
             }
         }
@@ -340,7 +475,6 @@ fun SearchScreen(
         }
 
         if (!showingResults) {
-            // 清爽的搜尋首頁：最近搜尋 / 一鍵快捷入口 / 智慧相簿 / 可收合進階語法
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -369,44 +503,6 @@ fun SearchScreen(
                                 )
                             }
                         }
-                    }
-                }
-
-                // 一鍵快捷入口
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = if (isSearchFocused) "快速篩選" else "快速找圖",
-                        style = MaterialTheme.typography.titleSmall
-                    )
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        AssistChip(
-                            onClick = { onSelectScope(SearchScope.TEXT) },
-                            leadingIcon = { Icon(Icons.Default.TextFields, null, modifier = Modifier.size(16.dp)) },
-                            label = { Text("僅搜文字") }
-                        )
-                        AssistChip(
-                            onClick = { onSelectScope(SearchScope.CONTENT) },
-                            leadingIcon = { Icon(Icons.Default.ImageSearch, null, modifier = Modifier.size(16.dp)) },
-                            label = { Text("僅搜內容") }
-                        )
-                        AssistChip(
-                            onClick = { onSelectScope(SearchScope.EVENT_PLACE) },
-                            leadingIcon = { Icon(Icons.Default.LocationOn, null, modifier = Modifier.size(16.dp)) },
-                            label = { Text("活動／地點") }
-                        )
-                        AssistChip(
-                            onClick = onToggleScreenshots,
-                            leadingIcon = { Icon(Icons.AutoMirrored.Filled.Input, null, modifier = Modifier.size(16.dp)) },
-                            label = { Text("截圖") }
-                        )
-                        AssistChip(
-                            onClick = { showDatePicker = true },
-                            leadingIcon = { Icon(Icons.Default.DateRange, null, modifier = Modifier.size(16.dp)) },
-                            label = { Text("自訂日期") }
-                        )
                     }
                 }
 
@@ -441,7 +537,7 @@ fun SearchScreen(
                             )
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                text = "目前可直接使用精準離線 OCR、節日／地標與日期區間篩選；下載端側模型後即可開啟自然語言語意找圖。",
+                                text = "目前可直接使用精準離線 OCR、活動／地標與日期區間篩選；下載端側模型後即可開啟自然語言語意找圖。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer
                             )
@@ -449,71 +545,30 @@ fun SearchScreen(
                     }
                 }
 
-                // 可收合的進階語法面板（不再強迫新手一打開就看 6 列指令教學）
                 Surface(
                     shape = RoundedCornerShape(16.dp),
                     tonalElevation = 1.dp,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { showSyntaxHelp = !showSyntaxHelp }
-                                .padding(horizontal = 16.dp, vertical = 12.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("進階篩選語法", style = MaterialTheme.typography.titleSmall)
-                            Icon(
-                                imageVector = if (showSyntaxHelp) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                                contentDescription = null
-                            )
+                    Column(modifier = Modifier.padding(vertical = 6.dp)) {
+                        Text(
+                            text = "組合搜尋範例（點選直接插入）",
+                            style = MaterialTheme.typography.titleSmall,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                        )
+                        DiscordFilterRow(Icons.Default.LocationOn, "地點:", "地點:雲林 資料夾:Camera", "點擊選取已去過的縣市·鄉鎮區或場館") {
+                            replaceLastToken(null, "地點:")
                         }
-                        AnimatedVisibility(visible = showSyntaxHelp) {
-                            Column(modifier = Modifier.padding(bottom = 8.dp)) {
-                                DiscordFilterRow(
-                                    icon = Icons.Default.TextFields,
-                                    title = "只搜尋圖片裡的文字",
-                                    syntax = "範圍:文字",
-                                    hint = "精準詞組比對，原圖螢光筆標記",
-                                    onClick = { onSelectScope(SearchScope.TEXT) }
-                                )
-                                DiscordFilterRow(
-                                    icon = Icons.Default.ImageSearch,
-                                    title = "只搜尋畫面內容／主題",
-                                    syntax = "範圍:內容",
-                                    hint = "依端側語意與主題分類找圖",
-                                    onClick = { onSelectScope(SearchScope.CONTENT) }
-                                )
-                                DiscordFilterRow(
-                                    icon = Icons.Default.LocationOn,
-                                    title = "指定地標或城市",
-                                    syntax = "地點:花博",
-                                    hint = "自動對應場館座標半徑或城市",
-                                    onClick = { onAppendPrefix("地點:") }
-                                )
-                                DiscordFilterRow(
-                                    icon = Icons.Default.DateRange,
-                                    title = "指定年月區間",
-                                    syntax = "時間:2025-03~2025-05",
-                                    hint = "直接輸入或點日期選擇器",
-                                    onClick = { showDatePicker = true }
-                                )
-                                DiscordFilterRow(
-                                    icon = Icons.Default.Folder,
-                                    title = "限定裝置資料夾",
-                                    syntax = "資料夾:Screenshots",
-                                    hint = "快速縮小到特定資料夾",
-                                    onClick = { onAppendPrefix("資料夾:") }
-                                )
-                            }
+                        DiscordFilterRow(Icons.Default.Folder, "資料夾:", "資料夾:Screenshots", "與其他條件同時疊加篩選") {
+                            replaceLastToken(null, "資料夾:")
+                        }
+                        DiscordFilterRow(Icons.Default.DateRange, "時間:", "時間:今年 / 時間:2025-03~2025-05", "或直接開啟日曆選範圍") {
+                            replaceLastToken(null, "時間:")
                         }
                     }
                 }
             }
         } else {
-            // 結果列標頭＋一鍵存成動態智慧相簿
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -543,7 +598,6 @@ fun SearchScreen(
                 }
             }
 
-            // 動態追問縮小晶片（當結果超過 15 張時，依結果真實分佈自動建議）
             if (state.results.size > 15 && state.activeHeaderTitle == null) {
                 val refineChips = remember(state.results, state.filter) {
                     buildRefineSuggestions(state.results, state.filter)
@@ -568,7 +622,7 @@ fun SearchScreen(
                                     when (suggestion) {
                                         is RefineSuggestion.WithText -> onToggleWithText()
                                         is RefineSuggestion.Screenshots -> onToggleScreenshots()
-                                        is RefineSuggestion.City -> onSelectCity(suggestion.name)
+                                        is RefineSuggestion.City -> replaceLastToken(null, "地點:${suggestion.name} ")
                                         is RefineSuggestion.YearMonth -> {
                                             val (s, e) = monthBounds(suggestion.year, suggestion.month)
                                             onSelectCustomDateRange(s, e)
@@ -655,7 +709,14 @@ fun SearchScreen(
                     onClick = {
                         val start = pickerState.selectedStartDateMillis
                         val end = pickerState.selectedEndDateMillis?.let { it + 24L * 60 * 60 * 1000 - 1 }
-                        onSelectCustomDateRange(start, end)
+                        if (datePickerWritesToken && start != null) {
+                            val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+                            val sStr = fmt.format(Date(start))
+                            val eStr = end?.let { fmt.format(Date(it)) } ?: sStr
+                            replaceLastToken(activePrefix, "時間:$sStr~$eStr ")
+                        } else {
+                            onSelectCustomDateRange(start, end)
+                        }
                         showDatePicker = false
                     }
                 ) { Text("套用") }
@@ -700,6 +761,21 @@ fun SearchScreen(
     }
 }
 
+private val knownPrefixKeys = setOf("地點", "loc", "city", "資料夾", "folder", "bucket", "時間", "time", "date", "範圍", "scope", "類型", "type")
+
+private fun parseActivePrefixToken(raw: String): ActivePrefixToken? {
+    if (raw.isEmpty() || raw.endsWith(' ')) return null
+    val lastSpace = raw.lastIndexOf(' ')
+    val startIdx = if (lastSpace >= 0) lastSpace + 1 else 0
+    val token = raw.substring(startIdx)
+    val sepIdx = token.indexOfAny(charArrayOf(':', '：'))
+    if (sepIdx <= 0) return null
+    val key = token.substring(0, sepIdx).lowercase()
+    if (key !in knownPrefixKeys) return null
+    val partial = token.substring(sepIdx + 1)
+    return ActivePrefixToken(prefixKey = key, partialValue = partial, tokenStartIndex = startIdx)
+}
+
 private sealed class RefineSuggestion(val label: String) {
     class WithText(count: Int) : RefineSuggestion("含文字 $count")
     class Screenshots(count: Int) : RefineSuggestion("截圖 $count")
@@ -720,7 +796,7 @@ private fun buildRefineSuggestions(
         val cnt = results.count { it.photo.isScreenshot }
         if (cnt in 1 until results.size) suggestions += RefineSuggestion.Screenshots(cnt)
     }
-    if (filter.cityName == null) {
+    if (filter.cityName == null && !filter.query.contains("地點:")) {
         results.mapNotNull { it.photo.cityName }
             .groupingBy { it }
             .eachCount()
@@ -731,7 +807,7 @@ private fun buildRefineSuggestions(
                 if (cnt in 2 until results.size) suggestions += RefineSuggestion.City(city, cnt)
             }
     }
-    if (filter.timeRange == TimeRangeFilter.ALL) {
+    if (filter.timeRange == TimeRangeFilter.ALL && !filter.query.contains("時間:")) {
         val cal = Calendar.getInstance()
         val topYm = results.map { item ->
             cal.timeInMillis = item.photo.dateTakenMillis
@@ -776,7 +852,7 @@ private fun DiscordFilterRow(
                 overflow = TextOverflow.Ellipsis
             )
         },
-        leadingContent = { Icon(icon, contentDescription = null) },
+        leadingContent = { Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp)) },
         modifier = Modifier.clickable(onClick = onClick)
     )
 }

@@ -2,7 +2,7 @@
   "packId": "events_tw",
   "type": "events",
   "region": "TW",
-  "version": 1,
+  "version": 2,
   "items": [
     {
       "id": "tw_fancy_frontier",
@@ -19,6 +19,14 @@
       "aliases": ["Petit Fancy", "PF", "PF40", "PF41", "PF42", "PF43"],
       "venueId": "tw_taipei_expo",
       "typicalMonths": [5, 11]
+    },
+    {
+      "id": "tw_ffk",
+      "name": "駁二動漫祭",
+      "series": "FFK",
+      "aliases": ["FFK", "高雄動漫祭", "駁二動漫"],
+      "venueId": "tw_pier2",
+      "typicalMonths": [11, 12]
     },
     {
       "id": "tw_cwt",
@@ -60,12 +68,27 @@
       "typicalMonths": [2]
     },
     {
+      "id": "tw_itf",
+      "name": "台北國際旅展",
+      "series": "ITF",
+      "aliases": ["ITF", "旅展"],
+      "venueId": "tw_nangang_exhibition",
+      "typicalMonths": [11]
+    },
+    {
       "id": "tw_computex",
       "name": "台北國際電腦展",
       "series": "COMPUTEX",
       "aliases": ["COMPUTEX", "電腦展"],
       "venueId": "tw_nangang_exhibition",
       "typicalMonths": [5, 6]
+    },
+    {
+      "id": "tw_creative_expo",
+      "name": "臺灣文博會",
+      "series": "文博會",
+      "aliases": ["文博會", "Creative Expo Taiwan"],
+      "typicalMonths": [8, 9]
     },
     {
       "id": "tw_megaport",
@@ -76,10 +99,55 @@
       "typicalMonths": [3]
     },
     {
+      "id": "tw_vagabond",
+      "name": "浪人祭",
+      "series": "浪人祭",
+      "aliases": ["浪人祭", "Vagabond Festival"],
+      "typicalMonths": [10]
+    },
+    {
+      "id": "tw_emerge_fest",
+      "name": "浮現祭",
+      "series": "浮現祭",
+      "aliases": ["浮現祭", "Emerge Fest"],
+      "typicalMonths": [2]
+    },
+    {
+      "id": "tw_penghu_fireworks",
+      "name": "澎湖國際海上花火節",
+      "series": "花火節",
+      "aliases": ["澎湖花火節", "海上花火節"],
+      "venueId": "tw_penghu_guanyinting",
+      "typicalMonths": [5, 6, 7]
+    },
+    {
+      "id": "tw_taiwan_lantern",
+      "name": "台灣燈會",
+      "series": "燈會",
+      "aliases": ["台灣燈會", "元宵燈會", "台北燈節"],
+      "typicalMonths": [2, 3]
+    },
+    {
+      "id": "tw_nuit_blanche",
+      "name": "臺北白晝之夜",
+      "series": "白晝之夜",
+      "aliases": ["白晝之夜", "Nuit Blanche"],
+      "typicalMonths": [10, 11]
+    },
+    {
+      "id": "tw_yangming_flower",
+      "name": "陽明山花季",
+      "series": "花季",
+      "aliases": ["陽明山花季", "海芋季", "繡球花季"],
+      "venueId": "tw_yangmingshan",
+      "typicalMonths": [2, 3, 4, 5]
+    },
+    {
       "id": "tw_christmasland",
       "name": "新北歡樂耶誕城",
       "series": "耶誕城",
       "aliases": ["歡樂耶誕城", "耶誕城", "新北耶誕城"],
+      "venueId": "tw_banqiao_plaza",
       "typicalMonths": [11, 12]
     },
     {
@@ -89,6 +157,13 @@
       "aliases": ["101跨年", "101煙火", "跨年煙火"],
       "venueId": "tw_taipei_101",
       "typicalMonths": [12, 1]
+    },
+    {
+      "id": "tw_taipei_marathon",
+      "name": "臺北馬拉松",
+      "series": "馬拉松",
+      "aliases": ["台北馬拉松", "Taipei Marathon"],
+      "typicalMonths": [12]
     }
   ]
 }

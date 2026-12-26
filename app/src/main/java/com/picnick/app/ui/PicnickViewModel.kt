@@ -42,6 +42,12 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+sealed interface PlaceResolveState {
+    data object Idle : PlaceResolveState
+    data class Running(val done: Int, val total: Int) : PlaceResolveState
+    data class Done(val updated: Int, val total: Int) : PlaceResolveState
+}
+
 data class SearchUiState(
     val filter: SearchFilter = SearchFilter(),
     val results: List<SearchResultItem> = emptyList(),
@@ -103,6 +109,9 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
 
     private val _pendingTimelineJumpId = MutableStateFlow<Long?>(null)
     val pendingTimelineJumpId: StateFlow<Long?> = _pendingTimelineJumpId.asStateFlow()
+
+    private val _placeResolveState = MutableStateFlow<PlaceResolveState>(PlaceResolveState.Idle)
+    val placeResolveState: StateFlow<PlaceResolveState> = _placeResolveState.asStateFlow()
 
     private var searchJob: Job? = null
 
@@ -307,20 +316,34 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun reResolveAllPlaces(onDone: (Int) -> Unit) {
+    fun reResolveAllPlaces() {
+        if (_placeResolveState.value is PlaceResolveState.Running) return
         viewModelScope.launch(Dispatchers.IO) {
+            OfflineGeoResolver.clearCache()
             val photos = container.photoDao.getPhotosWithGps()
+            val total = photos.size
+            if (total == 0) {
+                _placeResolveState.value = PlaceResolveState.Done(updated = 0, total = 0)
+                return@launch
+            }
+            _placeResolveState.value = PlaceResolveState.Running(done = 0, total = total)
             var updated = 0
-            for (p in photos) {
-                val lat = p.latitude ?: continue
-                val lon = p.longitude ?: continue
-                val place = OfflineGeoResolver.resolvePrecise(appContext, lat, lon) ?: continue
-                if (place.cityName != p.cityName || place.countryName != p.countryName) {
-                    container.photoDao.updatePlace(p.mediaId, place.cityName, place.countryName)
-                    updated++
+            photos.forEachIndexed { idx, p ->
+                val lat = p.latitude
+                val lon = p.longitude
+                if (lat != null && lon != null) {
+                    val place = OfflineGeoResolver.resolvePrecise(appContext, lat, lon, forceRefresh = false)
+                    if (place != null && (place.cityName != p.cityName || place.countryName != p.countryName)) {
+                        container.photoDao.updatePlace(p.mediaId, place.cityName, place.countryName)
+                        updated++
+                    }
+                }
+                val done = idx + 1
+                if (done % 5 == 0 || done == total) {
+                    _placeResolveState.value = PlaceResolveState.Running(done = done, total = total)
                 }
             }
-            launch(Dispatchers.Main) { onDone(updated) }
+            _placeResolveState.value = PlaceResolveState.Done(updated = updated, total = total)
         }
     }
 

@@ -5,10 +5,10 @@
                       "packId":  "events_tw",
                       "type":  "events",
                       "region":  "TW",
-                      "version":  1,
+                      "version":  2,
                       "downloadUrl":  "https://raw.githubusercontent.com/evan03207/picnick/main/knowledge_packs/sources/events_tw.json",
-                      "sha256":  "a25fccfa8c16dbbf936884e0ebe795d2785e946eb182d203e9ec636618687212",
-                      "approxSizeKb":  3
+                      "sha256":  "19d2545af2f4aceb229fffc94fb3a6a3327399dc60757da841bbb17f941c0e27",
+                      "approxSizeKb":  5
                   },
                   {
                       "packId":  "holidays_tw",
@@ -23,10 +23,10 @@
                       "packId":  "venues_tw",
                       "type":  "venues",
                       "region":  "TW",
-                      "version":  1,
+                      "version":  2,
                       "downloadUrl":  "https://raw.githubusercontent.com/evan03207/picnick/main/knowledge_packs/sources/venues_tw.json",
-                      "sha256":  "ac2a5e5219518f28aa3a9ddac3af86bfb2576865020f753c364b6e754f805547",
-                      "approxSizeKb":  3
+                      "sha256":  "77afc41d1a2f4b2322bba9013ed2081c940301cd5c722dc589a8ad37a7be389e",
+                      "approxSizeKb":  6
                   }
               ]
 }
