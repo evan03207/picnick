@@ -1,0 +1,211 @@
+package com.picnick.app.data.local
+
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import kotlinx.coroutines.flow.Flow
+
+data class CategoryCount(
+    val categoryKey: String,
+    val count: Int,
+    val coverUri: String
+)
+
+data class BucketCount(
+    val bucketName: String,
+    val count: Int,
+    val coverUri: String
+)
+
+data class IndexProgressStats(
+    val totalCount: Int,
+    val indexedCount: Int
+)
+
+data class PhotoEmbeddingRow(
+    val mediaId: Long,
+    val embedding: ByteArray
+)
+
+@Dao
+interface PhotoDao {
+    @Query("SELECT * FROM photos ORDER BY dateTakenMillis DESC")
+    fun observeAllPhotos(): Flow<List<PhotoEntity>>
+
+    @Query("SELECT * FROM photos WHERE mediaId = :mediaId LIMIT 1")
+    fun observePhoto(mediaId: Long): Flow<PhotoEntity?>
+
+    @Query("SELECT * FROM photos WHERE mediaId = :mediaId LIMIT 1")
+    suspend fun getPhoto(mediaId: Long): PhotoEntity?
+
+    @Query("SELECT * FROM photos WHERE mediaId IN (:ids)")
+    suspend fun getPhotosByIds(ids: List<Long>): List<PhotoEntity>
+
+    @Query("SELECT mediaId FROM photos")
+    suspend fun getAllMediaIds(): List<Long>
+
+    @Query(
+        """
+        SELECT * FROM photos
+        WHERE indexedAtMillis = 0 AND indexErrorCount < 3
+        ORDER BY dateTakenMillis DESC
+        LIMIT :limit
+        """
+    )
+    suspend fun getUnindexedRecent(limit: Int): List<PhotoEntity>
+
+    @Query("SELECT COUNT(*) AS totalCount, SUM(CASE WHEN indexedAtMillis > 0 THEN 1 ELSE 0 END) AS indexedCount FROM photos")
+    fun observeIndexStats(): Flow<IndexProgressStats>
+
+    @Query("SELECT mediaId, embedding FROM photos WHERE embedding IS NOT NULL")
+    suspend fun getAllEmbeddings(): List<PhotoEmbeddingRow>
+
+    @Query(
+        """
+        SELECT * FROM photos
+        WHERE (:onlyScreenshots = 0 OR isScreenshot = 1)
+          AND (:onlyWithText = 0 OR length(trim(ocrText)) > 0)
+          AND (:cityName IS NULL OR cityName = :cityName)
+          AND (:bucketName IS NULL OR bucketName = :bucketName)
+          AND (:categoryKey IS NULL OR categoryKey = :categoryKey)
+          AND (:fromMillis IS NULL OR dateTakenMillis >= :fromMillis)
+          AND (:toMillis IS NULL OR dateTakenMillis <= :toMillis)
+        ORDER BY dateTakenMillis DESC
+        """
+    )
+    suspend fun filterPhotos(
+        onlyScreenshots: Boolean = false,
+        onlyWithText: Boolean = false,
+        cityName: String? = null,
+        bucketName: String? = null,
+        categoryKey: String? = null,
+        fromMillis: Long? = null,
+        toMillis: Long? = null
+    ): List<PhotoEntity>
+
+    @Query(
+        """
+        SELECT photos.* FROM photos
+        JOIN photos_fts ON photos.rowid = photos_fts.rowid
+        WHERE photos_fts MATCH :ftsQuery
+        ORDER BY photos.dateTakenMillis DESC
+        LIMIT :limit
+        """
+    )
+    suspend fun searchByFts(ftsQuery: String, limit: Int = 200): List<PhotoEntity>
+
+    @Query(
+        """
+        SELECT * FROM photos
+        WHERE ocrText LIKE '%' || :keyword || '%'
+           OR displayName LIKE '%' || :keyword || '%'
+           OR cityName LIKE '%' || :keyword || '%'
+        ORDER BY dateTakenMillis DESC
+        LIMIT :limit
+        """
+    )
+    suspend fun searchBySubstring(keyword: String, limit: Int = 200): List<PhotoEntity>
+
+    @Query(
+        """
+        SELECT categoryKey, COUNT(*) AS count,
+               (SELECT contentUri FROM photos p2 WHERE p2.categoryKey = p1.categoryKey ORDER BY dateTakenMillis DESC LIMIT 1) AS coverUri
+        FROM photos p1
+        WHERE categoryKey IS NOT NULL
+        GROUP BY categoryKey
+        ORDER BY count DESC
+        """
+    )
+    fun observeCategoryCounts(): Flow<List<CategoryCount>>
+
+    @Query(
+        """
+        SELECT bucketName, COUNT(*) AS count,
+               (SELECT contentUri FROM photos p2 WHERE p2.bucketName = p1.bucketName ORDER BY dateTakenMillis DESC LIMIT 1) AS coverUri
+        FROM photos p1
+        GROUP BY bucketName
+        ORDER BY count DESC
+        """
+    )
+    fun observeBucketCounts(): Flow<List<BucketCount>>
+
+    @Query("SELECT DISTINCT cityName FROM photos WHERE cityName IS NOT NULL ORDER BY cityName ASC")
+    fun observeCities(): Flow<List<String>>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertIgnore(photos: List<PhotoEntity>)
+
+    @Query(
+        """
+        UPDATE photos
+        SET ocrText = :ocrText,
+            ocrSearchTokens = :ocrSearchTokens,
+            categoryKey = :categoryKey,
+            categoryScore = :categoryScore,
+            embedding = :embedding,
+            latitude = :latitude,
+            longitude = :longitude,
+            cityName = :cityName,
+            countryName = :countryName,
+            indexedAtMillis = :indexedAtMillis,
+            indexErrorCount = 0
+        WHERE mediaId = :mediaId
+        """
+    )
+    suspend fun updateIndexResult(
+        mediaId: Long,
+        ocrText: String,
+        ocrSearchTokens: String,
+        categoryKey: String?,
+        categoryScore: Float,
+        embedding: ByteArray?,
+        latitude: Double?,
+        longitude: Double?,
+        cityName: String?,
+        countryName: String?,
+        indexedAtMillis: Long
+    )
+
+    @Query("UPDATE photos SET indexErrorCount = indexErrorCount + 1 WHERE mediaId = :mediaId")
+    suspend fun incrementIndexError(mediaId: Long)
+
+    @Query("UPDATE photos SET isFavorite = :isFavorite WHERE mediaId = :mediaId")
+    suspend fun setFavorite(mediaId: Long, isFavorite: Boolean)
+
+    @Query("DELETE FROM photos WHERE mediaId IN (:ids)")
+    suspend fun deleteByIds(ids: List<Long>)
+
+    @Query("DELETE FROM photos WHERE mediaId = :mediaId")
+    suspend fun deleteById(mediaId: Long)
+}
+
+@Dao
+interface SmartAlbumDao {
+    @Query("SELECT * FROM smart_albums ORDER BY createdAtMillis DESC")
+    fun observeAll(): Flow<List<SmartAlbumEntity>>
+
+    @Query("SELECT * FROM smart_albums WHERE id = :id LIMIT 1")
+    suspend fun getById(id: Long): SmartAlbumEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(album: SmartAlbumEntity): Long
+
+    @Query("DELETE FROM smart_albums WHERE id = :id")
+    suspend fun deleteById(id: Long)
+}
+
+@Dao
+interface RecentSearchDao {
+    @Query("SELECT * FROM recent_searches ORDER BY updatedAtMillis DESC LIMIT 12")
+    fun observeRecent(): Flow<List<RecentSearchEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(item: RecentSearchEntity)
+
+    @Query("DELETE FROM recent_searches WHERE query = :query")
+    suspend fun delete(query: String)
+
+    @Query("DELETE FROM recent_searches")
+    suspend fun clearAll()
+}

@@ -1,0 +1,260 @@
+package com.picnick.app
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.PhotoAlbum
+import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.picnick.app.ui.PicnickViewModel
+import com.picnick.app.ui.screens.AlbumsScreen
+import com.picnick.app.ui.screens.IndexSettingsSheet
+import com.picnick.app.ui.screens.PhotoDetailScreen
+import com.picnick.app.ui.screens.SearchScreen
+import com.picnick.app.ui.screens.TimelineScreen
+import com.picnick.app.ui.theme.PicnickTheme
+
+private enum class MainTab(val label: String, val icon: ImageVector) {
+    SEARCH("搜尋", Icons.Default.Search),
+    ALBUMS("相簿", Icons.Default.PhotoAlbum),
+    TIMELINE("時間軸", Icons.Default.PhotoLibrary)
+}
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent {
+            PicnickTheme {
+                PicnickRoot()
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
+    val context = LocalContext.current
+    val requiredPermissions = remember {
+        buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.READ_MEDIA_IMAGES)
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                add(Manifest.permission.READ_EXTERNAL_STORAGE)
+            }
+            add(Manifest.permission.ACCESS_MEDIA_LOCATION)
+        }.toTypedArray()
+    }
+
+    fun hasMediaAccess(): Boolean {
+        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_IMAGES
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        return ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+    }
+
+    var granted by remember { mutableStateOf(hasMediaAccess()) }
+    val launcher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        granted = hasMediaAccess()
+        if (granted) vm.onPermissionGranted()
+    }
+
+    LaunchedEffect(granted) {
+        if (granted) vm.onPermissionGranted()
+    }
+
+    if (!granted) {
+        Column(
+            modifier = Modifier.fillMaxSize().padding(28.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text("歡迎使用 Picnick", style = MaterialTheme.typography.headlineMedium)
+            Text(
+                text = "請授權存取裝置照片，我們會在你的手機端完全離線建立語意與文字索引，絕不上傳雲端。",
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.padding(vertical = 16.dp)
+            )
+            Button(onClick = { launcher.launch(requiredPermissions) }) {
+                Text("授權並開始索引")
+            }
+        }
+        return
+    }
+
+    var selectedTab by remember { mutableStateOf(MainTab.SEARCH) }
+    var selectedPhotoId by remember { mutableStateOf<Long?>(null) }
+    var showSettings by remember { mutableStateOf(false) }
+
+    val searchState by vm.searchState.collectAsStateWithLifecycle()
+    val allPhotos by vm.allPhotos.collectAsStateWithLifecycle()
+    val indexStats by vm.indexStats.collectAsStateWithLifecycle()
+    val categories by vm.categories.collectAsStateWithLifecycle()
+    val buckets by vm.buckets.collectAsStateWithLifecycle()
+    val cities by vm.cities.collectAsStateWithLifecycle()
+    val smartAlbums by vm.smartAlbums.collectAsStateWithLifecycle()
+    val recentSearches by vm.recentSearches.collectAsStateWithLifecycle()
+    val prefs by vm.indexingPrefs.collectAsStateWithLifecycle()
+    val modelState by vm.modelDownloadState.collectAsStateWithLifecycle()
+
+    if (selectedPhotoId != null) {
+        val photo by vm.observePhoto(selectedPhotoId!!).collectAsStateWithLifecycle(initialValue = null)
+        PhotoDetailScreen(
+            photo = photo,
+            onBack = { selectedPhotoId = null },
+            onToggleFavorite = vm::toggleFavorite,
+            onDelete = { target -> vm.deletePhoto(target) { selectedPhotoId = null } }
+        )
+        return
+    }
+
+    val progress = if (indexStats.totalCount > 0) {
+        indexStats.indexedCount.toFloat() / indexStats.totalCount.toFloat()
+    } else 1f
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Picnick") },
+                actions = {
+                    IconButton(onClick = { showSettings = true }) {
+                        Box(contentAlignment = Alignment.Center) {
+                            if (indexStats.totalCount > 0 && indexStats.indexedCount < indexStats.totalCount) {
+                                CircularProgressIndicator(
+                                    progress = { progress },
+                                    strokeWidth = 2.5.dp,
+                                    modifier = Modifier.size(30.dp)
+                                )
+                            }
+                            Icon(Icons.Default.Tune, contentDescription = "索引狀態與設定", modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            )
+        },
+        bottomBar = {
+            NavigationBar {
+                MainTab.entries.forEach { tab ->
+                    NavigationBarItem(
+                        selected = selectedTab == tab,
+                        onClick = { selectedTab = tab },
+                        icon = { Icon(tab.icon, contentDescription = tab.label) },
+                        label = { Text(tab.label) }
+                    )
+                }
+            }
+        }
+    ) { innerPadding ->
+        Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+            when (selectedTab) {
+                MainTab.SEARCH -> SearchScreen(
+                    state = searchState,
+                    recentSearches = recentSearches,
+                    smartAlbums = smartAlbums,
+                    cities = cities,
+                    modelState = modelState,
+                    onQueryChange = vm::updateQuery,
+                    onSubmitSearch = vm::submitSearch,
+                    onClearSearch = vm::clearSearch,
+                    onToggleScreenshots = vm::toggleScreenshotsFilter,
+                    onToggleWithText = vm::toggleWithTextFilter,
+                    onSelectTimeRange = vm::setTimeRange,
+                    onSelectCity = vm::setCityFilter,
+                    onOpenSmartAlbum = vm::openSmartAlbumInSearch,
+                    onSaveCurrentAsSmartAlbum = { title ->
+                        val f = searchState.filter
+                        vm.createSmartAlbum(title, f.query, f.onlyScreenshots, f.onlyWithText, f.cityName)
+                    },
+                    onClearRecent = vm::clearRecentSearches,
+                    onOpenSettings = { showSettings = true },
+                    onPhotoClick = { selectedPhotoId = it }
+                )
+
+                MainTab.ALBUMS -> AlbumsScreen(
+                    categories = categories,
+                    smartAlbums = smartAlbums,
+                    buckets = buckets,
+                    onCategoryClick = { key, title ->
+                        vm.openCategoryInSearch(key, title)
+                        selectedTab = MainTab.SEARCH
+                    },
+                    onSmartAlbumClick = { album ->
+                        vm.openSmartAlbumInSearch(album)
+                        selectedTab = MainTab.SEARCH
+                    },
+                    onCreateSmartAlbum = vm::createSmartAlbum,
+                    onDeleteSmartAlbum = vm::deleteSmartAlbum,
+                    onBucketClick = { bucket ->
+                        vm.openBucketInSearch(bucket)
+                        selectedTab = MainTab.SEARCH
+                    }
+                )
+
+                MainTab.TIMELINE -> TimelineScreen(
+                    photos = allPhotos,
+                    onPhotoClick = { selectedPhotoId = it }
+                )
+            }
+        }
+    }
+
+    if (showSettings) {
+        IndexSettingsSheet(
+            stats = indexStats,
+            prefs = prefs,
+            modelState = modelState,
+            modelSizeMb = vm.modelApproxSizeMb,
+            onDismiss = { showSettings = false },
+            onTogglePause = vm::togglePauseIndexing,
+            onQuickIndexNow = vm::triggerQuickIndexNow,
+            onToggleChargingIdleOnly = vm::setBackgroundChargingIdleOnly,
+            onDownloadModels = vm::downloadModels,
+            onDeleteModels = vm::deleteModels
+        )
+    }
+}

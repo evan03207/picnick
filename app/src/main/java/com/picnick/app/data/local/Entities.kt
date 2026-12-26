@@ -1,0 +1,83 @@
+package com.picnick.app.data.local
+
+import androidx.room.Entity
+import androidx.room.Fts4
+import androidx.room.Index
+import androidx.room.PrimaryKey
+
+@Entity(
+    tableName = "photos",
+    indices = [
+        Index(value = ["dateTakenMillis"]),
+        Index(value = ["bucketName"]),
+        Index(value = ["categoryKey"]),
+        Index(value = ["indexedAtMillis"]),
+        Index(value = ["cityName"])
+    ]
+)
+data class PhotoEntity(
+    @PrimaryKey val mediaId: Long,
+    val contentUri: String,
+    val displayName: String,
+    val bucketName: String,
+    val dateTakenMillis: Long,
+    val dateModifiedSeconds: Long,
+    val width: Int,
+    val height: Int,
+    val isScreenshot: Boolean,
+    val isFavorite: Boolean = false,
+    val latitude: Double? = null,
+    val longitude: Double? = null,
+    val cityName: String? = null,
+    val countryName: String? = null,
+    val ocrText: String = "",
+    /** 針對中英文最佳化的斷詞欄位，搭配 FTS4 與 LIKE 雙軌檢索 */
+    val ocrSearchTokens: String = "",
+    val categoryKey: String? = null,
+    val categoryScore: Float = 0f,
+    /** L2-normalized embedding 以 int16 量化儲存（512 維約 1 KB） */
+    val embedding: ByteArray? = null,
+    /** 0 表示尚未由 AI 模型與 OCR 完成索引 */
+    val indexedAtMillis: Long = 0L,
+    val indexErrorCount: Int = 0
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is PhotoEntity) return false
+        return mediaId == other.mediaId &&
+            dateModifiedSeconds == other.dateModifiedSeconds &&
+            isFavorite == other.isFavorite &&
+            indexedAtMillis == other.indexedAtMillis &&
+            categoryKey == other.categoryKey &&
+            ocrText == other.ocrText
+    }
+
+    override fun hashCode(): Int = mediaId.hashCode()
+}
+
+@Fts4(contentEntity = PhotoEntity::class)
+@Entity(tableName = "photos_fts")
+data class PhotoFtsEntity(
+    val displayName: String,
+    val bucketName: String,
+    val cityName: String?,
+    val ocrSearchTokens: String
+)
+
+@Entity(tableName = "smart_albums")
+data class SmartAlbumEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val title: String,
+    val queryText: String,
+    val onlyScreenshots: Boolean = false,
+    val onlyWithText: Boolean = false,
+    val cityFilter: String? = null,
+    val minSimilarity: Float = 0.22f,
+    val createdAtMillis: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "recent_searches")
+data class RecentSearchEntity(
+    @PrimaryKey val query: String,
+    val updatedAtMillis: Long = System.currentTimeMillis()
+)

@@ -1,0 +1,273 @@
+package com.picnick.app.ui
+
+import android.app.Application
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.picnick.app.PicnickApp
+import com.picnick.app.ai.ModelDownloadState
+import com.picnick.app.data.local.BucketCount
+import com.picnick.app.data.local.CategoryCount
+import com.picnick.app.data.local.IndexProgressStats
+import com.picnick.app.data.local.PhotoEntity
+import com.picnick.app.data.local.RecentSearchEntity
+import com.picnick.app.data.local.SmartAlbumEntity
+import com.picnick.app.data.settings.IndexingPreferences
+import com.picnick.app.domain.SearchFilter
+import com.picnick.app.domain.SearchResultItem
+import com.picnick.app.domain.TimeRangeFilter
+import com.picnick.app.indexing.IndexCoordinator
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+data class SearchUiState(
+    val filter: SearchFilter = SearchFilter(),
+    val results: List<SearchResultItem> = emptyList(),
+    val isSearching: Boolean = false,
+    val activeHeaderTitle: String? = null
+)
+
+class PicnickViewModel(application: Application) : AndroidViewModel(application) {
+    private val container = (application as PicnickApp).container
+    private val appContext = application.applicationContext
+
+    val allPhotos: StateFlow<List<PhotoEntity>> = container.photoDao.observeAllPhotos()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val indexStats: StateFlow<IndexProgressStats> = container.photoDao.observeIndexStats()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), IndexProgressStats(0, 0))
+
+    val categories: StateFlow<List<CategoryCount>> = container.photoDao.observeCategoryCounts()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val buckets: StateFlow<List<BucketCount>> = container.photoDao.observeBucketCounts()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val cities: StateFlow<List<String>> = container.photoDao.observeCities()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val smartAlbums: StateFlow<List<SmartAlbumEntity>> = container.smartAlbumDao.observeAll()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val recentSearches: StateFlow<List<RecentSearchEntity>> = container.recentSearchDao.observeRecent()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val indexingPrefs: StateFlow<IndexingPreferences> = container.preferences.preferences
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), IndexingPreferences())
+
+    val modelDownloadState: StateFlow<ModelDownloadState> = container.modelManager.state
+
+    val modelApproxSizeMb: Int get() = container.modelManager.totalApproxSizeMb()
+
+    private val _searchState = MutableStateFlow(SearchUiState())
+    val searchState: StateFlow<SearchUiState> = _searchState.asStateFlow()
+
+    private var searchJob: Job? = null
+
+    fun onPermissionGranted() {
+        viewModelScope.launch {
+            container.mediaStoreScanner.syncMediaStore()
+            val prefs = container.preferences.preferences.first()
+            if (!prefs.isIndexingPaused) {
+                if (!prefs.quickStartCompleted) {
+                    IndexCoordinator.enqueueQuickStart(appContext, limit = 500)
+                } else {
+                    IndexCoordinator.enqueueBackgroundRemaining(
+                        appContext,
+                        requireChargingIdle = prefs.backgroundOnlyWhenChargingAndIdle
+                    )
+                }
+            }
+        }
+    }
+
+    fun updateQuery(query: String) {
+        _searchState.update { it.copy(filter = it.filter.copy(query = query), activeHeaderTitle = null) }
+        triggerSearch(debounceMs = 220L)
+    }
+
+    fun submitSearch(query: String) {
+        val trimmed = query.trim()
+        _searchState.update { it.copy(filter = it.filter.copy(query = trimmed), activeHeaderTitle = null) }
+        if (trimmed.isNotBlank()) {
+            viewModelScope.launch {
+                container.recentSearchDao.upsert(RecentSearchEntity(query = trimmed))
+            }
+        }
+        triggerSearch(debounceMs = 0L)
+    }
+
+    fun toggleScreenshotsFilter() {
+        _searchState.update {
+            it.copy(filter = it.filter.copy(onlyScreenshots = !it.filter.onlyScreenshots))
+        }
+        triggerSearch(0L)
+    }
+
+    fun toggleWithTextFilter() {
+        _searchState.update {
+            it.copy(filter = it.filter.copy(onlyWithText = !it.filter.onlyWithText))
+        }
+        triggerSearch(0L)
+    }
+
+    fun setTimeRange(range: TimeRangeFilter) {
+        _searchState.update { it.copy(filter = it.filter.copy(timeRange = range)) }
+        triggerSearch(0L)
+    }
+
+    fun setCityFilter(city: String?) {
+        _searchState.update { it.copy(filter = it.filter.copy(cityName = city)) }
+        triggerSearch(0L)
+    }
+
+    fun openCategoryInSearch(categoryKey: String, title: String) {
+        _searchState.value = SearchUiState(
+            filter = SearchFilter(categoryKey = categoryKey),
+            activeHeaderTitle = "主題：$title"
+        )
+        triggerSearch(0L)
+    }
+
+    fun openBucketInSearch(bucketName: String) {
+        _searchState.value = SearchUiState(
+            filter = SearchFilter(bucketName = bucketName),
+            activeHeaderTitle = "資料夾：$bucketName"
+        )
+        triggerSearch(0L)
+    }
+
+    fun openSmartAlbumInSearch(album: SmartAlbumEntity) {
+        _searchState.value = SearchUiState(
+            filter = SearchFilter(
+                query = album.queryText,
+                onlyScreenshots = album.onlyScreenshots,
+                onlyWithText = album.onlyWithText,
+                cityName = album.cityFilter,
+                minSimilarity = album.minSimilarity
+            ),
+            activeHeaderTitle = "智慧相簿：${album.title}"
+        )
+        triggerSearch(0L)
+    }
+
+    fun clearSearch() {
+        searchJob?.cancel()
+        _searchState.value = SearchUiState()
+    }
+
+    fun createSmartAlbum(
+        title: String,
+        queryText: String,
+        onlyScreenshots: Boolean,
+        onlyWithText: Boolean,
+        cityFilter: String?
+    ) {
+        if (title.isBlank()) return
+        viewModelScope.launch {
+            container.smartAlbumDao.upsert(
+                SmartAlbumEntity(
+                    title = title.trim(),
+                    queryText = queryText.trim(),
+                    onlyScreenshots = onlyScreenshots,
+                    onlyWithText = onlyWithText,
+                    cityFilter = cityFilter
+                )
+            )
+        }
+    }
+
+    fun deleteSmartAlbum(id: Long) {
+        viewModelScope.launch { container.smartAlbumDao.deleteById(id) }
+    }
+
+    fun clearRecentSearches() {
+        viewModelScope.launch { container.recentSearchDao.clearAll() }
+    }
+
+    fun observePhoto(mediaId: Long) = container.photoDao.observePhoto(mediaId)
+
+    fun toggleFavorite(photo: PhotoEntity) {
+        viewModelScope.launch {
+            container.photoDao.setFavorite(photo.mediaId, !photo.isFavorite)
+        }
+    }
+
+    fun deletePhoto(photo: PhotoEntity, onDone: () -> Unit) {
+        viewModelScope.launch {
+            runCatching {
+                appContext.contentResolver.delete(Uri.parse(photo.contentUri), null, null)
+            }
+            container.photoDao.deleteById(photo.mediaId)
+            onDone()
+        }
+    }
+
+    fun togglePauseIndexing() {
+        viewModelScope.launch {
+            val current = indexingPrefs.value
+            val nextPaused = !current.isIndexingPaused
+            container.preferences.setIndexingPaused(nextPaused)
+            if (nextPaused) {
+                IndexCoordinator.cancelAll(appContext)
+            } else {
+                IndexCoordinator.enqueueBackgroundRemaining(
+                    appContext,
+                    requireChargingIdle = current.backgroundOnlyWhenChargingAndIdle
+                )
+            }
+        }
+    }
+
+    fun setBackgroundChargingIdleOnly(enabled: Boolean) {
+        viewModelScope.launch {
+            container.preferences.setBackgroundChargingIdleOnly(enabled)
+            if (!indexingPrefs.value.isIndexingPaused) {
+                IndexCoordinator.enqueueBackgroundRemaining(appContext, requireChargingIdle = enabled)
+            }
+        }
+    }
+
+    fun triggerQuickIndexNow() {
+        viewModelScope.launch {
+            container.preferences.setIndexingPaused(false)
+            IndexCoordinator.enqueueQuickStart(appContext, limit = 500)
+        }
+    }
+
+    fun downloadModels() {
+        viewModelScope.launch {
+            val result = container.modelManager.downloadAllModels()
+            if (result.isSuccess) {
+                container.embedder.ensureLoaded()
+            }
+        }
+    }
+
+    fun deleteModels() {
+        container.modelManager.deleteModels()
+    }
+
+    private fun triggerSearch(debounceMs: Long) {
+        searchJob?.cancel()
+        val filter = _searchState.value.filter
+        if (!filter.hasActiveConstraints) {
+            _searchState.update { it.copy(results = emptyList(), isSearching = false) }
+            return
+        }
+        searchJob = viewModelScope.launch {
+            if (debounceMs > 0L) delay(debounceMs)
+            _searchState.update { it.copy(isSearching = true) }
+            val items = container.searchEngine.search(filter)
+            _searchState.update { it.copy(results = items, isSearching = false) }
+        }
+    }
+}
