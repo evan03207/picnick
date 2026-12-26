@@ -47,8 +47,9 @@ class PhotoIndexWorker(
         val modelReady = container.embedder.ensureLoaded()
         val modelVersion = if (modelReady) container.embedder.config.version else 0
 
+        val totalPending = container.photoDao.getUnindexedRecent(Int.MAX_VALUE).size
         var processed = 0
-        // 階段 A：針對尚未做過 OCR/EXIF 的照片執行完整索引
+        // 階段 A：針對尚未做過 OCR/EXIF 的照片執行完整索引（預設連續索引全部）
         while (processed < maxCount && !isStopped) {
             if (container.preferences.preferences.first().isIndexingPaused) break
 
@@ -65,7 +66,8 @@ class PhotoIndexWorker(
                         continue
                     }
 
-                    val ocrText = container.ocrEngine.recognizeText(bitmap)
+                    val ocrResult = container.ocrEngine.recognizeWithBoxes(bitmap)
+                    val ocrText = ocrResult.fullText
                     val ocrTokens = CjkTextTokenizer.buildSearchTokens(ocrText)
                     val rawEmbedding = if (modelReady) container.embedder.encodeImage(bitmap) else null
                     bitmap.recycle()
@@ -85,6 +87,7 @@ class PhotoIndexWorker(
                         mediaId = photo.mediaId,
                         ocrText = ocrText,
                         ocrSearchTokens = ocrTokens,
+                        ocrBoxesJson = ocrResult.boxesJson,
                         categoryKey = categoryPair?.first,
                         categoryScore = categoryPair?.second ?: 0f,
                         embedding = encodedEmbedding,
@@ -97,8 +100,9 @@ class PhotoIndexWorker(
                     )
                     processed++
                     if (isQuickStart && processed % 15 == 0) {
+                        val displayTotal = if (maxCount == Int.MAX_VALUE) totalPending else minOf(maxCount, totalPending)
                         runCatching {
-                            setForeground(createForegroundInfo("已索引 $processed / $maxCount 張近期照片"))
+                            setForeground(createForegroundInfo("已索引 $processed / $displayTotal 張照片"))
                         }
                     }
                 } catch (_: Throwable) {
@@ -195,8 +199,12 @@ object IndexCoordinator {
     private const val QUICK_WORK_NAME = "picnick_quick_index"
     private const val BG_WORK_NAME = "picnick_bg_index"
 
-    /** 首啟前景立即索引最近 500 張，讓使用者快速開始搜尋 */
-    fun enqueueQuickStart(context: Context, limit: Int = 500) {
+    /** 前景立即連續索引全部未索引照片（可隨時暫停） */
+    fun enqueueQuickStart(
+        context: Context,
+        limit: Int = Int.MAX_VALUE,
+        replaceExisting: Boolean = false
+    ) {
         val request = OneTimeWorkRequestBuilder<PhotoIndexWorker>()
             .setInputData(
                 workDataOf(
@@ -208,7 +216,7 @@ object IndexCoordinator {
 
         WorkManager.getInstance(context).enqueueUniqueWork(
             QUICK_WORK_NAME,
-            ExistingWorkPolicy.KEEP,
+            if (replaceExisting) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP,
             request
         )
     }

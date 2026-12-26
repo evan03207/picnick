@@ -161,6 +161,7 @@ interface PhotoDao {
         UPDATE photos
         SET ocrText = :ocrText,
             ocrSearchTokens = :ocrSearchTokens,
+            ocrBoxesJson = :ocrBoxesJson,
             categoryKey = :categoryKey,
             categoryScore = :categoryScore,
             embedding = :embedding,
@@ -178,6 +179,7 @@ interface PhotoDao {
         mediaId: Long,
         ocrText: String,
         ocrSearchTokens: String,
+        ocrBoxesJson: String,
         categoryKey: String?,
         categoryScore: Float,
         embedding: ByteArray?,

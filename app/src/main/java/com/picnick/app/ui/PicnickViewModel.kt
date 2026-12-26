@@ -19,6 +19,7 @@ import com.picnick.app.data.settings.IndexingPreferences
 import com.picnick.app.domain.InferredChip
 import com.picnick.app.domain.SearchFilter
 import com.picnick.app.domain.SearchResultItem
+import com.picnick.app.domain.SearchScope
 import com.picnick.app.domain.TimeRangeFilter
 import com.picnick.app.indexing.IndexCoordinator
 import kotlinx.coroutines.Job
@@ -36,6 +37,7 @@ data class SearchUiState(
     val filter: SearchFilter = SearchFilter(),
     val results: List<SearchResultItem> = emptyList(),
     val inferredChips: List<InferredChip> = emptyList(),
+    val highlightTerms: List<String> = emptyList(),
     val isSearching: Boolean = false,
     val activeHeaderTitle: String? = null
 )
@@ -89,14 +91,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
                 KnowledgeSyncWorker.scheduleWeekly(appContext, wifiOnly = true)
             }
             if (!prefs.isIndexingPaused) {
-                if (!prefs.quickStartCompleted) {
-                    IndexCoordinator.enqueueQuickStart(appContext, limit = 500)
-                } else {
-                    IndexCoordinator.enqueueBackgroundRemaining(
-                        appContext,
-                        requireChargingIdle = prefs.backgroundOnlyWhenChargingAndIdle
-                    )
-                }
+                IndexCoordinator.enqueueQuickStart(appContext, limit = Int.MAX_VALUE)
             }
         }
     }
@@ -147,9 +142,48 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
         triggerSearch(0L)
     }
 
-    fun setTimeRange(range: TimeRangeFilter) {
-        _searchState.update { it.copy(filter = it.filter.copy(timeRange = range)) }
+    fun setScope(scope: SearchScope) {
+        _searchState.update { it.copy(filter = it.filter.copy(scope = scope)) }
         triggerSearch(0L)
+    }
+
+    fun setTimeRange(range: TimeRangeFilter) {
+        _searchState.update {
+            it.copy(
+                filter = it.filter.copy(
+                    timeRange = range,
+                    customStartMillis = if (range == TimeRangeFilter.CUSTOM) it.filter.customStartMillis else null,
+                    customEndMillis = if (range == TimeRangeFilter.CUSTOM) it.filter.customEndMillis else null
+                )
+            )
+        }
+        triggerSearch(0L)
+    }
+
+    fun setCustomDateRange(startMillis: Long?, endMillis: Long?) {
+        _searchState.update {
+            it.copy(
+                filter = it.filter.copy(
+                    timeRange = TimeRangeFilter.CUSTOM,
+                    customStartMillis = startMillis,
+                    customEndMillis = endMillis
+                )
+            )
+        }
+        triggerSearch(0L)
+    }
+
+    fun setBucketFilter(bucket: String?) {
+        _searchState.update { it.copy(filter = it.filter.copy(bucketName = bucket)) }
+        triggerSearch(0L)
+    }
+
+    fun appendPrefixToken(prefix: String) {
+        val current = _searchState.value.filter.query
+        val sep = if (current.isBlank() || current.endsWith(' ')) "" else " "
+        _searchState.update {
+            it.copy(filter = it.filter.copy(query = "$current$sep$prefix"))
+        }
     }
 
     fun setCityFilter(city: String?) {
@@ -274,7 +308,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     fun triggerQuickIndexNow() {
         viewModelScope.launch {
             container.preferences.setIndexingPaused(false)
-            IndexCoordinator.enqueueQuickStart(appContext, limit = 500)
+            IndexCoordinator.enqueueQuickStart(appContext, limit = Int.MAX_VALUE, replaceExisting = true)
         }
     }
 
@@ -284,8 +318,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
             if (result.isSuccess) {
                 val loaded = container.embedder.ensureLoaded()
                 if (loaded && !indexingPrefs.value.isIndexingPaused) {
-                    // 下載完模型後自動補算先前僅做過 OCR 的照片向量
-                    IndexCoordinator.enqueueQuickStart(appContext, limit = 500)
+                    IndexCoordinator.enqueueQuickStart(appContext, limit = Int.MAX_VALUE, replaceExisting = true)
                 }
             }
         }
@@ -316,7 +349,14 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
         searchJob?.cancel()
         val filter = _searchState.value.filter
         if (!filter.hasActiveConstraints) {
-            _searchState.update { it.copy(results = emptyList(), inferredChips = emptyList(), isSearching = false) }
+            _searchState.update {
+                it.copy(
+                    results = emptyList(),
+                    inferredChips = emptyList(),
+                    highlightTerms = emptyList(),
+                    isSearching = false
+                )
+            }
             return
         }
         searchJob = viewModelScope.launch {
@@ -327,6 +367,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
                 it.copy(
                     results = response.items,
                     inferredChips = response.parsedQuery.chips,
+                    highlightTerms = response.highlightTerms,
                     isSearching = false
                 )
             }

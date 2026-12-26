@@ -1,0 +1,23 @@
+{
+    "schemaVersion":  1,
+    "packs":  [
+                  {
+                      "packId":  "holidays_tw",
+                      "type":  "holidays",
+                      "region":  "TW",
+                      "version":  1,
+                      "downloadUrl":  "https://raw.githubusercontent.com/evan03207/picnick/main/knowledge_packs/sources/holidays_tw.json",
+                      "sha256":  "eddbb3d58fd0f3fb63ad804b3487251ba2118740d4f52dcd871e537e04739f0d",
+                      "approxSizeKb":  4
+                  },
+                  {
+                      "packId":  "venues_tw",
+                      "type":  "venues",
+                      "region":  "TW",
+                      "version":  1,
+                      "downloadUrl":  "https://raw.githubusercontent.com/evan03207/picnick/main/knowledge_packs/sources/venues_tw.json",
+                      "sha256":  "ac2a5e5219518f28aa3a9ddac3af86bfb2576865020f753c364b6e754f805547",
+                      "approxSizeKb":  3
+                  }
+              ]
+}

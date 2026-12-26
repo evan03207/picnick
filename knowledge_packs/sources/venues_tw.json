@@ -1,0 +1,116 @@
+{
+  "packId": "venues_tw",
+  "type": "venues",
+  "region": "TW",
+  "version": 1,
+  "items": [
+    {
+      "id": "tw_taipei_main_station",
+      "name": "台北車站",
+      "aliases": ["北車", "Taipei Main Station"],
+      "city": "台北",
+      "lat": 25.0478,
+      "lon": 121.5170,
+      "radiusMeters": 600
+    },
+    {
+      "id": "tw_taipei_101",
+      "name": "台北101",
+      "aliases": ["信義商圈", "Taipei 101"],
+      "city": "台北",
+      "lat": 25.0339,
+      "lon": 121.5645,
+      "radiusMeters": 900
+    },
+    {
+      "id": "tw_taipei_expo",
+      "name": "花博公園",
+      "aliases": ["圓山花博", "花博爭艷館", "Taipei Expo Park"],
+      "city": "台北",
+      "lat": 25.0706,
+      "lon": 121.5229,
+      "radiusMeters": 700
+    },
+    {
+      "id": "tw_nangang_exhibition",
+      "name": "南港展覽館",
+      "aliases": ["TaiNEX"],
+      "city": "台北",
+      "lat": 25.0562,
+      "lon": 121.6177,
+      "radiusMeters": 600
+    },
+    {
+      "id": "tw_twtc",
+      "name": "台北世貿中心",
+      "aliases": ["世貿一館", "TWTC"],
+      "city": "台北",
+      "lat": 25.0336,
+      "lon": 121.5619,
+      "radiusMeters": 500
+    },
+    {
+      "id": "tw_daan_park",
+      "name": "大安森林公園",
+      "aliases": ["Daan Forest Park"],
+      "city": "台北",
+      "lat": 25.0297,
+      "lon": 121.5356,
+      "radiusMeters": 650
+    },
+    {
+      "id": "tw_songshan_cultural",
+      "name": "松山文創園區",
+      "aliases": ["松菸", "Songshan Cultural"],
+      "city": "台北",
+      "lat": 25.0439,
+      "lon": 121.5605,
+      "radiusMeters": 500
+    },
+    {
+      "id": "tw_huashan",
+      "name": "華山1914文創園區",
+      "aliases": ["華山", "Huashan"],
+      "city": "台北",
+      "lat": 25.0441,
+      "lon": 121.5294,
+      "radiusMeters": 450
+    },
+    {
+      "id": "tw_tamsui",
+      "name": "淡水老街",
+      "aliases": ["淡水", "Tamsui"],
+      "city": "新北",
+      "lat": 25.1704,
+      "lon": 121.4419,
+      "radiusMeters": 1200
+    },
+    {
+      "id": "tw_taoyuan_airport",
+      "name": "桃園國際機場",
+      "aliases": ["桃機", "TPE", "Taoyuan Airport"],
+      "city": "桃園",
+      "lat": 25.0797,
+      "lon": 121.2342,
+      "radiusMeters": 2000
+    },
+    {
+      "id": "tw_taichung_park",
+      "name": "臺中國家歌劇院",
+      "aliases": ["台中歌劇院", "Taichung Theater"],
+      "city": "台中",
+      "lat": 24.1627,
+      "lon": 120.6406,
+      "radiusMeters": 500
+    },
+    {
+      "id": "tw_pier2",
+      "name": "駁二藝術特區",
+      "aliases": ["駁二", "Pier-2"],
+      "city": "高雄",
+      "lat": 22.6199,
+      "lon": 120.2816,
+      "radiusMeters": 800
+    }
+  ]
+}

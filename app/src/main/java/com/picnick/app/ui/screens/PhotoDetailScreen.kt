@@ -9,6 +9,10 @@ import android.provider.MediaStore
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -42,6 +46,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -49,8 +54,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -60,7 +68,9 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.picnick.app.ai.DefaultCategories
+import com.picnick.app.ai.OcrEngine
 import com.picnick.app.data.local.PhotoEntity
+import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -69,6 +79,7 @@ import java.util.Locale
 @Composable
 fun PhotoDetailScreen(
     photo: PhotoEntity?,
+    highlightTerms: List<String> = emptyList(),
     onBack: () -> Unit,
     onToggleFavorite: (PhotoEntity) -> Unit,
     onDeletedConfirmed: (Long) -> Unit
@@ -86,6 +97,29 @@ fun PhotoDetailScreen(
     var offset by remember { mutableStateOf(Offset.Zero) }
     var showInfoSheet by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+
+    // 解析命中關鍵字的 OCR 行座標，並播放由左向右劃過的螢光筆動畫
+    val matchedBoxes = remember(photo.ocrBoxesJson, highlightTerms) {
+        if (highlightTerms.isEmpty() || photo.ocrBoxesJson.isBlank()) {
+            emptyList()
+        } else {
+            OcrEngine.parseBoxes(photo.ocrBoxesJson).filter { box ->
+                highlightTerms.any { term -> term.isNotBlank() && box.text.contains(term, ignoreCase = true) }
+            }
+        }
+    }
+
+    val sweepProgress = remember(photo.mediaId, highlightTerms) { Animatable(0f) }
+    LaunchedEffect(photo.mediaId, highlightTerms, matchedBoxes.size) {
+        if (matchedBoxes.isNotEmpty()) {
+            sweepProgress.snapTo(0f)
+            delay(180)
+            sweepProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = 520 + (matchedBoxes.size.coerceAtMost(5) * 90), easing = FastOutSlowInEasing)
+            )
+        }
+    }
 
     val deleteLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
@@ -177,10 +211,7 @@ fun PhotoDetailScreen(
                 },
             contentAlignment = Alignment.Center
         ) {
-            AsyncImage(
-                model = photo.contentUri,
-                contentDescription = photo.displayName,
-                contentScale = ContentScale.Fit,
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer(
@@ -189,7 +220,68 @@ fun PhotoDetailScreen(
                         translationX = offset.x,
                         translationY = offset.y
                     )
-            )
+            ) {
+                AsyncImage(
+                    model = photo.contentUri,
+                    contentDescription = photo.displayName,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize()
+                )
+
+                if (matchedBoxes.isNotEmpty()) {
+                    val imgRatio = if (photo.width > 0 && photo.height > 0) {
+                        photo.width.toFloat() / photo.height.toFloat()
+                    } else 1f
+
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val canvasRatio = size.width / size.height.coerceAtLeast(1f)
+                        val drawW: Float
+                        val drawH: Float
+                        if (imgRatio > canvasRatio) {
+                            drawW = size.width
+                            drawH = size.width / imgRatio
+                        } else {
+                            drawH = size.height
+                            drawW = size.height * imgRatio
+                        }
+                        val offsetX = (size.width - drawW) / 2f
+                        val offsetY = (size.height - drawH) / 2f
+
+                        val totalBoxes = matchedBoxes.size.toFloat()
+                        val overall = sweepProgress.value
+
+                        matchedBoxes.forEachIndexed { idx, box ->
+                            // 逐行錯開劃線，模擬螢光筆手寫感
+                            val segStart = (idx / (totalBoxes + 0.6f)).coerceIn(0f, 0.9f)
+                            val segEnd = ((idx + 1.4f) / (totalBoxes + 0.6f)).coerceAtMost(1f)
+                            val localProgress = ((overall - segStart) / (segEnd - segStart)).coerceIn(0f, 1f)
+                            if (localProgress <= 0f) return@forEachIndexed
+
+                            val padX = 6f
+                            val padY = 4f
+                            val left = offsetX + box.left * drawW - padX
+                            val top = offsetY + box.top * drawH - padY
+                            val fullW = (box.right - box.left) * drawW + padX * 2
+                            val h = (box.bottom - box.top) * drawH + padY * 2
+                            val currentW = (fullW * localProgress).coerceAtLeast(0f)
+
+                            drawRoundRect(
+                                color = Color(0x80FFEB3B),
+                                topLeft = Offset(left, top),
+                                size = Size(currentW, h),
+                                cornerRadius = CornerRadius(10f, 10f)
+                            )
+                            drawRoundRect(
+                                color = Color(0xCCFFC107),
+                                topLeft = Offset(left, top),
+                                size = Size(currentW, h),
+                                cornerRadius = CornerRadius(10f, 10f),
+                                style = Stroke(width = 3f)
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -233,7 +325,11 @@ fun PhotoDetailScreen(
                     }
                 }
                 Text(
-                    text = photo.ocrText.ifBlank { "未辨識到文字" },
+                    text = if (photo.ocrText.isNotBlank()) {
+                        buildHighlightedText(photo.ocrText, highlightTerms)
+                    } else {
+                        AnnotatedString("未辨識到文字")
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

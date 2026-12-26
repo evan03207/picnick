@@ -261,6 +261,6 @@ class KnowledgePackManager(
 
     companion object {
         const val DEFAULT_MANIFEST_URL =
-            "https://github.com/evan03207/picnick/releases/download/knowledge-latest/manifest.json"
+            "https://raw.githubusercontent.com/evan03207/picnick/main/knowledge_packs/manifest.json"
     }
 }

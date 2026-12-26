@@ -32,8 +32,10 @@ data class PhotoEntity(
     val cityName: String? = null,
     val countryName: String? = null,
     val ocrText: String = "",
-    /** 針對中英文最佳化的斷詞欄位，搭配 FTS4 與 LIKE 雙軌檢索 */
+    /** 針對中英文最佳化的斷詞欄位，搭配精準詞組與 LIKE 檢索 */
     val ocrSearchTokens: String = "",
+    /** 正規化（0..1）OCR 行座標 JSON，供原圖螢光筆高亮動畫繪製 */
+    val ocrBoxesJson: String = "",
     val categoryKey: String? = null,
     val categoryScore: Float = 0f,
     /** L2-normalized embedding 以 int16 量化儲存（512 維約 1 KB） */
@@ -53,7 +55,8 @@ data class PhotoEntity(
             indexedAtMillis == other.indexedAtMillis &&
             embeddingVersion == other.embeddingVersion &&
             categoryKey == other.categoryKey &&
-            ocrText == other.ocrText
+            ocrText == other.ocrText &&
+            ocrBoxesJson == other.ocrBoxesJson
     }
 
     override fun hashCode(): Int = mediaId.hashCode()

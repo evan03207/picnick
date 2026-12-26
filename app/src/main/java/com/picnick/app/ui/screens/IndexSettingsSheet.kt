@@ -77,7 +77,7 @@ fun IndexSettingsSheet(
                         Text(if (prefs.isIndexingPaused) "恢復索引" else "暫停索引")
                     }
                     OutlinedButton(onClick = onQuickIndexNow) {
-                        Text("立即索引近期 500 張")
+                        Text("立即索引全部剩餘照片")
                     }
                 }
             }

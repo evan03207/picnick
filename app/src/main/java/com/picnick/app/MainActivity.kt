@@ -5,6 +5,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -159,10 +160,26 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
     val knowledgeSnapshot by vm.knowledgeSnapshot.collectAsStateWithLifecycle()
     val knowledgeSyncState by vm.knowledgeSyncState.collectAsStateWithLifecycle()
 
+    // 多層系統返回鍵邏輯，避免直接退出 App
+    BackHandler(
+        enabled = selectedPhotoId != null ||
+            showSettings ||
+            (selectedTab == MainTab.SEARCH && searchState.filter.hasActiveConstraints) ||
+            selectedTab != MainTab.SEARCH
+    ) {
+        when {
+            selectedPhotoId != null -> selectedPhotoId = null
+            showSettings -> showSettings = false
+            selectedTab == MainTab.SEARCH && searchState.filter.hasActiveConstraints -> vm.clearSearch()
+            selectedTab != MainTab.SEARCH -> selectedTab = MainTab.SEARCH
+        }
+    }
+
     if (selectedPhotoId != null) {
         val photo by vm.observePhoto(selectedPhotoId!!).collectAsStateWithLifecycle(initialValue = null)
         PhotoDetailScreen(
             photo = photo,
+            highlightTerms = searchState.highlightTerms,
             onBack = { selectedPhotoId = null },
             onToggleFavorite = vm::toggleFavorite,
             onDeletedConfirmed = { deletedId ->
@@ -216,15 +233,20 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                     recentSearches = recentSearches,
                     smartAlbums = smartAlbums,
                     cities = cities,
+                    buckets = buckets,
                     modelState = modelState,
                     onQueryChange = vm::updateQuery,
                     onSubmitSearch = vm::submitSearch,
                     onClearSearch = vm::clearSearch,
                     onDismissInference = vm::dismissInferenceChip,
+                    onSelectScope = vm::setScope,
                     onToggleScreenshots = vm::toggleScreenshotsFilter,
                     onToggleWithText = vm::toggleWithTextFilter,
                     onSelectTimeRange = vm::setTimeRange,
+                    onSelectCustomDateRange = vm::setCustomDateRange,
                     onSelectCity = vm::setCityFilter,
+                    onSelectBucket = vm::setBucketFilter,
+                    onAppendPrefix = vm::appendPrefixToken,
                     onOpenSmartAlbum = vm::openSmartAlbumInSearch,
                     onSaveCurrentAsSmartAlbum = { title ->
                         val f = searchState.filter

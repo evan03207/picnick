@@ -1,24 +1,39 @@
 package com.picnick.app.domain
 
+import com.picnick.app.ai.DefaultCategories
 import com.picnick.app.ai.MultimodalEmbedder
 import com.picnick.app.data.knowledge.KnowledgePackManager
-import com.picnick.app.data.local.CjkTextTokenizer
 import com.picnick.app.data.local.EmbeddingCodec
 import com.picnick.app.data.local.PhotoDao
 import com.picnick.app.data.local.PhotoEntity
 import com.picnick.app.data.local.SmartAlbumEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
 import java.util.Calendar
+import java.util.Locale
+import java.util.TimeZone
+
+enum class SearchScope(val label: String) {
+    ALL("全部"),
+    TEXT("僅文字"),
+    CONTENT("僅內容"),
+    EVENT_PLACE("活動／地點")
+}
 
 enum class TimeRangeFilter(val label: String) {
     ALL("全部時間"),
     LAST_7_DAYS("近 7 天"),
     LAST_30_DAYS("近 30 天"),
     THIS_YEAR("今年"),
-    LAST_YEAR("去年");
+    LAST_YEAR("去年"),
+    CUSTOM("自訂區間");
 
-    fun toMillisRange(nowMillis: Long = System.currentTimeMillis()): Pair<Long?, Long?> {
+    fun toMillisRange(
+        nowMillis: Long = System.currentTimeMillis(),
+        customStart: Long? = null,
+        customEnd: Long? = null
+    ): Pair<Long?, Long?> {
         val cal = Calendar.getInstance().apply { timeInMillis = nowMillis }
         return when (this) {
             ALL -> null to null
@@ -43,23 +58,28 @@ enum class TimeRangeFilter(val label: String) {
                 }.timeInMillis
                 start to end
             }
+            CUSTOM -> customStart to customEnd
         }
     }
 }
 
 data class SearchFilter(
     val query: String = "",
+    val scope: SearchScope = SearchScope.ALL,
     val onlyScreenshots: Boolean = false,
     val onlyWithText: Boolean = false,
     val cityName: String? = null,
     val bucketName: String? = null,
     val categoryKey: String? = null,
     val timeRange: TimeRangeFilter = TimeRangeFilter.ALL,
+    val customStartMillis: Long? = null,
+    val customEndMillis: Long? = null,
     val minSimilarity: Float = 0.20f,
     val dismissedInferenceKeys: Set<String> = emptySet()
 ) {
     val hasActiveConstraints: Boolean
         get() = query.isNotBlank() ||
+            scope != SearchScope.ALL ||
             onlyScreenshots ||
             onlyWithText ||
             cityName != null ||
@@ -70,17 +90,22 @@ data class SearchFilter(
 
 data class SearchResponse(
     val items: List<SearchResultItem>,
-    val parsedQuery: ParsedQuery
+    val parsedQuery: ParsedQuery,
+    val highlightTerms: List<String> = emptyList()
 )
 
 data class SearchResultItem(
     val photo: PhotoEntity,
     val score: Float,
-    val matchReason: String
+    val matchReason: String,
+    val matchedSnippet: String = ""
 )
 
 /**
- * 混合檢索引擎：結合「單向離線知識包意圖推斷」＋「端側多模態語意向量」＋「中英 OCR 全文檢索」＋「EXIF 複合篩選」。
+ * 混合檢索引擎：
+ * - 支援 Discord 風格前綴語法：`範圍:`、`類型:`、`地點:`、`資料夾:`、`時間:YYYY-MM~YYYY-MM`
+ * - 支援 SearchScope（全部 / 僅文字 / 僅內容 / 活動／地點）
+ * - OCR 改採完整詞組 AND 精準匹配，徹底消除單字 OR 造成的無關雜訊
  */
 class HybridSearchEngine(
     private val photoDao: PhotoDao,
@@ -88,48 +113,77 @@ class HybridSearchEngine(
     private val knowledgePackManager: KnowledgePackManager
 ) {
     suspend fun search(filter: SearchFilter): SearchResponse = withContext(Dispatchers.Default) {
-        val (fromMillis, toMillis) = filter.timeRange.toMillisRange()
+        val syntax = parseDiscordPrefixes(filter.query)
+
+        val effectiveScope = syntax.scope ?: filter.scope
+        val effectiveScreenshots = syntax.onlyScreenshots ?: filter.onlyScreenshots
+        val effectiveWithText = syntax.onlyWithText ?: filter.onlyWithText
+        val effectiveCity = syntax.cityName ?: filter.cityName
+        val effectiveBucket = syntax.bucketName ?: filter.bucketName
+        val effectiveTimeRange = syntax.timeRange ?: filter.timeRange
+        val effectiveStart = syntax.customStartMillis ?: filter.customStartMillis
+        val effectiveEnd = syntax.customEndMillis ?: filter.customEndMillis
+
+        val (fromMillis, toMillis) = effectiveTimeRange.toMillisRange(
+            customStart = effectiveStart,
+            customEnd = effectiveEnd
+        )
+
         val candidates = photoDao.filterPhotos(
-            onlyScreenshots = filter.onlyScreenshots,
-            onlyWithText = filter.onlyWithText,
-            cityName = filter.cityName,
-            bucketName = filter.bucketName,
+            onlyScreenshots = effectiveScreenshots,
+            onlyWithText = effectiveWithText,
+            cityName = effectiveCity,
+            bucketName = effectiveBucket,
             categoryKey = filter.categoryKey,
             fromMillis = fromMillis,
             toMillis = toMillis
         )
 
-        val query = filter.query.trim()
-        val parsed = OfflineQueryParser.parse(
-            rawQuery = query,
-            snapshot = knowledgePackManager.snapshot.value,
-            dismissedKeys = filter.dismissedInferenceKeys
-        )
+        val residualText = syntax.residualQuery.trim()
+        val parsed = if (effectiveScope == SearchScope.ALL || effectiveScope == SearchScope.EVENT_PLACE) {
+            OfflineQueryParser.parse(
+                rawQuery = residualText,
+                snapshot = knowledgePackManager.snapshot.value,
+                dismissedKeys = filter.dismissedInferenceKeys
+            )
+        } else {
+            ParsedQuery(rawQuery = residualText, residualQuery = residualText)
+        }
 
-        if (query.isBlank()) {
+        if (residualText.isBlank()) {
             return@withContext SearchResponse(
                 items = candidates.map { SearchResultItem(photo = it, score = 1f, matchReason = "") },
-                parsedQuery = parsed
+                parsedQuery = parsed,
+                highlightTerms = emptyList()
             )
+        }
+
+        val queryTerms = splitExactTerms(
+            if (parsed.hasInferences && parsed.residualQuery.isNotBlank()) parsed.residualQuery else residualText
+        )
+        val highlightTerms = if (effectiveScope == SearchScope.ALL || effectiveScope == SearchScope.TEXT) {
+            queryTerms
+        } else {
+            emptyList()
         }
 
         val candidateMap = candidates.associateBy { it.mediaId }
         val scored = HashMap<Long, MutableScore>()
 
-        // 1. 知識包推斷加權（時間區間 / 常駐月份 / 場館座標半徑，採 Soft Boost 避免漏掉無 GPS 的圖片）
-        if (parsed.hasInferences) {
+        // 1. 活動／節日／場館知識包推斷加權（Soft Boost）
+        if (parsed.hasInferences && (effectiveScope == SearchScope.ALL || effectiveScope == SearchScope.EVENT_PLACE)) {
             val cal = Calendar.getInstance()
             for (photo in candidates) {
                 var timeBoost = 0f
                 var locBoost = 0f
 
                 if (parsed.dateRanges.any { photo.dateTakenMillis in it.startMillis..it.endMillis }) {
-                    timeBoost = 0.55f
+                    timeBoost = 0.60f
                 } else if (parsed.monthRules.isNotEmpty()) {
                     cal.timeInMillis = photo.dateTakenMillis
                     val month = cal.get(Calendar.MONTH) + 1
                     if (parsed.monthRules.any { month in it.months }) {
-                        timeBoost = 0.30f
+                        timeBoost = 0.35f
                     }
                 }
 
@@ -142,7 +196,7 @@ class HybridSearchEngine(
                             loc.lon
                         ) <= loc.radiusMeters
                     }
-                    if (nearAny) locBoost = 0.55f
+                    if (nearAny) locBoost = 0.60f
                 }
 
                 if (timeBoost > 0f || locBoost > 0f) {
@@ -153,52 +207,81 @@ class HybridSearchEngine(
             }
         }
 
-        // 2. OCR 與基本欄位（子字串＋FTS）檢索
-        val textQuery = parsed.residualQuery.ifBlank { query }
-        val normalizedQuery = textQuery.lowercase()
-        val substringHits = photoDao.searchBySubstring(textQuery, limit = 300)
-        for (hit in substringHits) {
-            if (hit.mediaId !in candidateMap) continue
-            val inOcr = hit.ocrText.contains(normalizedQuery, ignoreCase = true)
-            val bonus = if (inOcr) 0.70f else 0.45f
-            val entry = scored.getOrPut(hit.mediaId) { MutableScore() }
-            entry.ocrScore = maxOf(entry.ocrScore, bonus)
-        }
-
-        val ftsQuery = buildSafeFtsQuery(textQuery)
-        if (ftsQuery.isNotBlank()) {
-            val ftsHits = runCatching { photoDao.searchByFts(ftsQuery, limit = 300) }.getOrDefault(emptyList())
-            for (hit in ftsHits) {
-                if (hit.mediaId !in candidateMap) continue
-                val entry = scored.getOrPut(hit.mediaId) { MutableScore() }
-                entry.ocrScore = maxOf(entry.ocrScore, 0.55f)
+        // 2. 精準詞組 OCR 與基本欄位檢索（AND 邏輯，絕不使用單字 OR）
+        if (queryTerms.isNotEmpty() && (effectiveScope == SearchScope.ALL || effectiveScope == SearchScope.TEXT)) {
+            for (photo in candidates) {
+                val ocr = photo.ocrText
+                val allInOcr = ocr.isNotBlank() && queryTerms.all { term ->
+                    ocr.contains(term, ignoreCase = true)
+                }
+                if (allInOcr) {
+                    val entry = scored.getOrPut(photo.mediaId) { MutableScore() }
+                    entry.ocrScore = 0.85f
+                    entry.snippet = extractSnippet(ocr, queryTerms.first())
+                } else if (effectiveScope == SearchScope.ALL) {
+                    val allInMeta = queryTerms.all { term ->
+                        photo.displayName.contains(term, ignoreCase = true) ||
+                            (photo.cityName?.contains(term, ignoreCase = true) == true) ||
+                            photo.bucketName.contains(term, ignoreCase = true)
+                    }
+                    if (allInMeta) {
+                        val entry = scored.getOrPut(photo.mediaId) { MutableScore() }
+                        entry.ocrScore = 0.45f
+                    }
+                }
             }
         }
 
-        // 3. 端側多模態語意向量檢索（搭配模型設定門檻＋相對最高分截斷以減少長尾雜訊）
-        val semanticTarget = if (parsed.hasInferences) parsed.residualQuery else query
-        if (semanticTarget.isNotBlank()) {
-            val queryVector = embedder.encodeText(semanticTarget)
-            if (queryVector != null) {
-                val cfg = embedder.config
-                val threshold = maxOf(filter.minSimilarity, cfg.minSimilarity)
-                val semanticHits = ArrayList<Pair<Long, Float>>()
-                var maxSemantic = 0f
+        // 3. 地點純文字比對（當使用者選「活動／地點」模式且知識包尚未收錄該城市/地點時）
+        if (queryTerms.isNotEmpty() && effectiveScope == SearchScope.EVENT_PLACE) {
+            for (photo in candidates) {
+                val hitCity = queryTerms.all { term ->
+                    (photo.cityName?.contains(term, ignoreCase = true) == true) ||
+                        (photo.countryName?.contains(term, ignoreCase = true) == true)
+                }
+                if (hitCity) {
+                    val entry = scored.getOrPut(photo.mediaId) { MutableScore() }
+                    entry.locationScore = maxOf(entry.locationScore, 0.55f)
+                }
+            }
+        }
 
+        // 4. 端側多模態語意向量＋預設分類檢索
+        if (effectiveScope == SearchScope.ALL || effectiveScope == SearchScope.CONTENT) {
+            val semanticTarget = if (parsed.hasInferences) parsed.residualQuery else residualText
+            if (semanticTarget.isNotBlank()) {
+                // 先比對已歸類主題顯示名稱（即使尚未下載模型也能搜「美食」「截圖」「文件」）
                 for (photo in candidates) {
-                    val bytes = photo.embedding ?: continue
-                    val sim = EmbeddingCodec.cosineSimilarity(queryVector, bytes)
-                    if (sim >= threshold) {
-                        semanticHits.add(photo.mediaId to sim)
-                        if (sim > maxSemantic) maxSemantic = sim
+                    val catKey = photo.categoryKey ?: continue
+                    val catLabel = DefaultCategories.displayNameFor(catKey)
+                    if (queryTerms.any { catLabel.contains(it, ignoreCase = true) || catKey.equals(it, ignoreCase = true) }) {
+                        val entry = scored.getOrPut(photo.mediaId) { MutableScore() }
+                        entry.semanticScore = maxOf(entry.semanticScore, 0.42f)
                     }
                 }
 
-                val relativeCutoff = maxOf(threshold, maxSemantic * cfg.relativeScoreRatio)
-                for ((mediaId, sim) in semanticHits) {
-                    if (sim >= relativeCutoff) {
-                        val entry = scored.getOrPut(mediaId) { MutableScore() }
-                        entry.semanticScore = sim
+                val queryVector = embedder.encodeText(semanticTarget)
+                if (queryVector != null) {
+                    val cfg = embedder.config
+                    val threshold = maxOf(filter.minSimilarity, cfg.minSimilarity)
+                    val semanticHits = ArrayList<Pair<Long, Float>>()
+                    var maxSemantic = 0f
+
+                    for (photo in candidates) {
+                        val bytes = photo.embedding ?: continue
+                        val sim = EmbeddingCodec.cosineSimilarity(queryVector, bytes)
+                        if (sim >= threshold) {
+                            semanticHits.add(photo.mediaId to sim)
+                            if (sim > maxSemantic) maxSemantic = sim
+                        }
+                    }
+
+                    val relativeCutoff = maxOf(threshold, maxSemantic * cfg.relativeScoreRatio)
+                    for ((mediaId, sim) in semanticHits) {
+                        if (sim >= relativeCutoff) {
+                            val entry = scored.getOrPut(mediaId) { MutableScore() }
+                            entry.semanticScore = maxOf(entry.semanticScore, sim)
+                        }
                     }
                 }
             }
@@ -208,15 +291,23 @@ class HybridSearchEngine(
             .mapNotNull { (id, s) ->
                 val photo = candidateMap[id] ?: return@mapNotNull null
                 val total = s.ocrScore + s.semanticScore + s.timeScore + s.locationScore
-                val reason = buildMatchReason(s)
-                SearchResultItem(photo = photo, score = total, matchReason = reason)
+                SearchResultItem(
+                    photo = photo,
+                    score = total,
+                    matchReason = buildMatchReason(s),
+                    matchedSnippet = s.snippet
+                )
             }
             .sortedWith(
                 compareByDescending<SearchResultItem> { it.score }
                     .thenByDescending { it.photo.dateTakenMillis }
             )
 
-        SearchResponse(items = results, parsedQuery = parsed)
+        SearchResponse(
+            items = results,
+            parsedQuery = parsed,
+            highlightTerms = highlightTerms
+        )
     }
 
     suspend fun evaluateSmartAlbum(album: SmartAlbumEntity): SearchResponse {
@@ -231,6 +322,24 @@ class HybridSearchEngine(
         )
     }
 
+    private fun splitExactTerms(raw: String): List<String> =
+        raw.trim()
+            .split(Regex("\\s+"))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+
+    private fun extractSnippet(ocrText: String, target: String, contextChars: Int = 12): String {
+        val singleLine = ocrText.replace('\n', ' ').replace(Regex("\\s+"), " ").trim()
+        val idx = singleLine.indexOf(target, ignoreCase = true)
+        if (idx < 0) return ""
+        val start = (idx - contextChars).coerceAtLeast(0)
+        val end = (idx + target.length + contextChars).coerceAtMost(singleLine.length)
+        val prefix = if (start > 0) "…" else ""
+        val suffix = if (end < singleLine.length) "…" else ""
+        return prefix + singleLine.substring(start, end) + suffix
+    }
+
     private fun buildMatchReason(s: MutableScore): String {
         val parts = buildList {
             if (s.timeScore > 0f && s.locationScore > 0f) {
@@ -239,26 +348,122 @@ class HybridSearchEngine(
                 if (s.timeScore > 0f) add("活動時間")
                 if (s.locationScore > 0f) add("地點相符")
             }
-            if (s.ocrScore > 0f) add("圖內文字")
+            if (s.ocrScore > 0f) add("文字命中")
             if (s.semanticScore > 0f) add("語意 ${(s.semanticScore * 100).toInt()}%")
         }
         return parts.take(2).joinToString("·")
     }
 
-    private fun buildSafeFtsQuery(raw: String): String {
-        val tokens = CjkTextTokenizer.buildSearchTokens(raw)
-            .split(Regex("\\s+"))
-            .map { it.replace(Regex("[^\\p{L}\\p{N}]"), "") }
-            .filter { it.isNotBlank() }
-            .distinct()
-            .take(8)
-        return tokens.joinToString(" OR ") { "$it*" }
+    private data class PrefixSyntax(
+        val residualQuery: String,
+        val scope: SearchScope? = null,
+        val onlyScreenshots: Boolean? = null,
+        val onlyWithText: Boolean? = null,
+        val cityName: String? = null,
+        val bucketName: String? = null,
+        val timeRange: TimeRangeFilter? = null,
+        val customStartMillis: Long? = null,
+        val customEndMillis: Long? = null
+    )
+
+    private fun parseDiscordPrefixes(raw: String): PrefixSyntax {
+        if (!raw.contains(':') && !raw.contains('：')) {
+            return PrefixSyntax(residualQuery = raw)
+        }
+
+        var scope: SearchScope? = null
+        var onlyScreenshots: Boolean? = null
+        var onlyWithText: Boolean? = null
+        var cityName: String? = null
+        var bucketName: String? = null
+        var timeRange: TimeRangeFilter? = null
+        var customStart: Long? = null
+        var customEnd: Long? = null
+
+        val residualTokens = mutableListOf<String>()
+        val tokens = raw.trim().split(Regex("\\s+"))
+        for (tok in tokens) {
+            val sepIdx = tok.indexOfAny(charArrayOf(':', '：'))
+            if (sepIdx <= 0 || sepIdx == tok.lastIndex) {
+                residualTokens += tok
+                continue
+            }
+            val key = tok.substring(0, sepIdx).lowercase()
+            val value = tok.substring(sepIdx + 1).trim()
+            when (key) {
+                "範圍", "scope" -> when {
+                    value.contains("文") || value.equals("text", true) -> scope = SearchScope.TEXT
+                    value.contains("內") || value.equals("content", true) -> scope = SearchScope.CONTENT
+                    value.contains("活") || value.contains("地") || value.equals("event", true) -> scope = SearchScope.EVENT_PLACE
+                    else -> scope = SearchScope.ALL
+                }
+                "類型", "type" -> when {
+                    value.contains("截圖") || value.equals("screenshot", true) -> onlyScreenshots = true
+                    value.contains("文字") || value.equals("text", true) -> onlyWithText = true
+                    else -> residualTokens += tok
+                }
+                "地點", "loc", "city" -> cityName = value
+                "資料夾", "folder", "bucket" -> bucketName = value
+                "時間", "time", "date" -> when {
+                    value.contains("7天") || value.contains("7日") -> timeRange = TimeRangeFilter.LAST_7_DAYS
+                    value.contains("30天") || value.contains("30日") -> timeRange = TimeRangeFilter.LAST_30_DAYS
+                    value.contains("今年") -> timeRange = TimeRangeFilter.THIS_YEAR
+                    value.contains("去年") -> timeRange = TimeRangeFilter.LAST_YEAR
+                    value.contains('~') -> {
+                        val parts = value.split('~')
+                        if (parts.size == 2) {
+                            val s = parseFlexibleDateStart(parts[0].trim())
+                            val e = parseFlexibleDateEnd(parts[1].trim())
+                            if (s != null || e != null) {
+                                timeRange = TimeRangeFilter.CUSTOM
+                                customStart = s
+                                customEnd = e
+                            }
+                        }
+                    }
+                    else -> residualTokens += tok
+                }
+                else -> residualTokens += tok
+            }
+        }
+
+        return PrefixSyntax(
+            residualQuery = residualTokens.joinToString(" "),
+            scope = scope,
+            onlyScreenshots = onlyScreenshots,
+            onlyWithText = onlyWithText,
+            cityName = cityName,
+            bucketName = bucketName,
+            timeRange = timeRange,
+            customStartMillis = customStart,
+            customEndMillis = customEnd
+        )
     }
+
+    private fun parseFlexibleDateStart(input: String): Long? = runCatching {
+        val pattern = if (input.length == 7) "yyyy-MM" else "yyyy-MM-dd"
+        val fmt = SimpleDateFormat(pattern, Locale.US).apply { timeZone = TimeZone.getDefault() }
+        fmt.parse(input)?.time
+    }.getOrNull()
+
+    private fun parseFlexibleDateEnd(input: String): Long? = runCatching {
+        val start = parseFlexibleDateStart(input) ?: return null
+        val cal = Calendar.getInstance().apply { timeInMillis = start }
+        if (input.length == 7) {
+            cal.set(Calendar.DAY_OF_MONTH, cal.getActualMaximum(Calendar.DAY_OF_MONTH))
+        }
+        cal.set(Calendar.HOUR_OF_DAY, 23)
+        cal.set(Calendar.MINUTE, 59)
+        cal.set(Calendar.SECOND, 59)
+        cal.set(Calendar.MILLISECOND, 999)
+        cal.timeInMillis
+    }.getOrNull()
 
     private data class MutableScore(
         var ocrScore: Float = 0f,
         var semanticScore: Float = 0f,
         var timeScore: Float = 0f,
-        var locationScore: Float = 0f
+        var locationScore: Float = 0f,
+        var snippet: String = ""
     )
 }

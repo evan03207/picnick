@@ -1,0 +1,76 @@
+{
+  "packId": "holidays_tw",
+  "type": "holidays",
+  "region": "TW",
+  "version": 1,
+  "items": [
+    {
+      "id": "new_year_eve",
+      "name": "跨年",
+      "aliases": ["跨年夜", "元旦", "New Year"],
+      "occurrences": [
+        { "year": 2024, "startDate": "2023-12-31", "endDate": "2024-01-01" },
+        { "year": 2025, "startDate": "2024-12-31", "endDate": "2025-01-01" },
+        { "year": 2026, "startDate": "2025-12-31", "endDate": "2026-01-01" },
+        { "year": 2027, "startDate": "2026-12-31", "endDate": "2027-01-01" },
+        { "year": 2028, "startDate": "2027-12-31", "endDate": "2028-01-01" }
+      ]
+    },
+    {
+      "id": "lunar_new_year",
+      "name": "過年",
+      "aliases": ["春節", "農曆新年", "除夕", "初一", "Chinese New Year"],
+      "occurrences": [
+        { "year": 2024, "startDate": "2024-02-08", "endDate": "2024-02-14" },
+        { "year": 2025, "startDate": "2025-01-25", "endDate": "2025-02-02" },
+        { "year": 2026, "startDate": "2026-02-14", "endDate": "2026-02-22" },
+        { "year": 2027, "startDate": "2027-02-05", "endDate": "2027-02-11" },
+        { "year": 2028, "startDate": "2028-01-25", "endDate": "2028-01-31" }
+      ]
+    },
+    {
+      "id": "qingming",
+      "name": "清明節",
+      "aliases": ["清明", "掃墓", "兒童節"],
+      "occurrences": [
+        { "year": 2024, "startDate": "2024-04-04", "endDate": "2024-04-07" },
+        { "year": 2025, "startDate": "2025-04-03", "endDate": "2025-04-06" },
+        { "year": 2026, "startDate": "2026-04-03", "endDate": "2026-04-06" },
+        { "year": 2027, "startDate": "2027-04-04", "endDate": "2027-04-06" }
+      ]
+    },
+    {
+      "id": "dragon_boat",
+      "name": "端午節",
+      "aliases": ["端午", "粽子", "Dragon Boat"],
+      "occurrences": [
+        { "year": 2024, "startDate": "2024-06-08", "endDate": "2024-06-10" },
+        { "year": 2025, "startDate": "2025-05-30", "endDate": "2025-06-01" },
+        { "year": 2026, "startDate": "2026-06-19", "endDate": "2026-06-21" },
+        { "year": 2027, "startDate": "2027-06-09", "endDate": "2027-06-09" }
+      ]
+    },
+    {
+      "id": "mid_autumn",
+      "name": "中秋節",
+      "aliases": ["中秋", "烤肉", "賞月", "Mid-Autumn"],
+      "occurrences": [
+        { "year": 2024, "startDate": "2024-09-17", "endDate": "2024-09-17" },
+        { "year": 2025, "startDate": "2025-10-04", "endDate": "2025-10-06" },
+        { "year": 2026, "startDate": "2026-09-25", "endDate": "2026-09-27" },
+        { "year": 2027, "startDate": "2027-09-15", "endDate": "2027-09-15" }
+      ]
+    },
+    {
+      "id": "christmas",
+      "name": "聖誕節",
+      "aliases": ["耶誕節", "平安夜", "Christmas", "Xmas"],
+      "occurrences": [
+        { "year": 2024, "startDate": "2024-12-24", "endDate": "2024-12-25" },
+        { "year": 2025, "startDate": "2025-12-24", "endDate": "2025-12-25" },
+        { "year": 2026, "startDate": "2026-12-24", "endDate": "2026-12-25" },
+        { "year": 2027, "startDate": "2027-12-24", "endDate": "2027-12-25" }
+      ]
+    }
+  ]
+}
