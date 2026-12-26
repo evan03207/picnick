@@ -84,6 +84,9 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     private val _searchState = MutableStateFlow(SearchUiState())
     val searchState: StateFlow<SearchUiState> = _searchState.asStateFlow()
 
+    private val _pendingTimelineJumpId = MutableStateFlow<Long?>(null)
+    val pendingTimelineJumpId: StateFlow<Long?> = _pendingTimelineJumpId.asStateFlow()
+
     private var searchJob: Job? = null
 
     fun onPermissionGranted() {
@@ -211,12 +214,15 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun openSmartAlbumInSearch(album: SmartAlbumEntity) {
+        val scope = runCatching { SearchScope.valueOf(album.scopeName) }.getOrDefault(SearchScope.ALL)
         _searchState.value = SearchUiState(
             filter = SearchFilter(
                 query = album.queryText,
+                scope = scope,
                 onlyScreenshots = album.onlyScreenshots,
                 onlyWithText = album.onlyWithText,
                 cityName = album.cityFilter,
+                bucketName = album.bucketFilter,
                 minSimilarity = album.minSimilarity
             ),
             activeHeaderTitle = "智慧相簿：${album.title}"
@@ -224,27 +230,67 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
         triggerSearch(0L)
     }
 
+    fun openSameSession(photo: PhotoEntity) {
+        searchJob?.cancel()
+        searchJob = viewModelScope.launch {
+            _searchState.value = SearchUiState(
+                filter = SearchFilter(query = ""),
+                isSearching = true,
+                activeHeaderTitle = "同場拍攝（±4 小時）"
+            )
+            val items = container.searchEngine.findSameSessionPhotos(photo, windowHours = 4L)
+            _searchState.update { it.copy(results = items, isSearching = false) }
+        }
+    }
+
+    fun openSimilarPhotos(photo: PhotoEntity) {
+        searchJob?.cancel()
+        searchJob = viewModelScope.launch {
+            _searchState.value = SearchUiState(
+                filter = SearchFilter(query = ""),
+                isSearching = true,
+                activeHeaderTitle = "與這張相似的畫面"
+            )
+            val items = container.searchEngine.findSimilarByEmbedding(photo)
+            _searchState.update { it.copy(results = items, isSearching = false) }
+        }
+    }
+
+    fun requestJumpToTimeline(mediaId: Long) {
+        _pendingTimelineJumpId.value = mediaId
+    }
+
+    fun consumeTimelineJump() {
+        _pendingTimelineJumpId.value = null
+    }
+
     fun clearSearch() {
         searchJob?.cancel()
         _searchState.value = SearchUiState()
     }
 
-    fun createSmartAlbum(
+    fun saveSmartAlbum(
+        id: Long = 0L,
         title: String,
         queryText: String,
         onlyScreenshots: Boolean,
         onlyWithText: Boolean,
-        cityFilter: String?
+        cityFilter: String?,
+        scopeName: String = SearchScope.ALL.name,
+        bucketFilter: String? = null
     ) {
         if (title.isBlank()) return
         viewModelScope.launch {
             container.smartAlbumDao.upsert(
                 SmartAlbumEntity(
+                    id = id,
                     title = title.trim(),
                     queryText = queryText.trim(),
                     onlyScreenshots = onlyScreenshots,
                     onlyWithText = onlyWithText,
-                    cityFilter = cityFilter
+                    cityFilter = cityFilter,
+                    scopeName = scopeName,
+                    bucketFilter = bucketFilter
                 )
             )
         }

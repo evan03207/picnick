@@ -13,7 +13,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         SmartAlbumEntity::class,
         RecentSearchEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class PicnickDatabase : RoomDatabase() {
@@ -32,6 +32,14 @@ abstract class PicnickDatabase : RoomDatabase() {
             }
         }
 
+        /** 動態智慧相簿補齊 scopeName 與 bucketFilter 欄位，無損升級保留既有資料 */
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE smart_albums ADD COLUMN scopeName TEXT NOT NULL DEFAULT 'ALL'")
+                db.execSQL("ALTER TABLE smart_albums ADD COLUMN bucketFilter TEXT")
+            }
+        }
+
         fun getInstance(context: Context): PicnickDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -39,7 +47,7 @@ abstract class PicnickDatabase : RoomDatabase() {
                     PicnickDatabase::class.java,
                     "picnick.db"
                 )
-                    .addMigrations(MIGRATION_3_4)
+                    .addMigrations(MIGRATION_3_4, MIGRATION_4_5)
                     .build()
                     .also { instance = it }
             }

@@ -118,26 +118,46 @@ class HybridSearchEngine(
         val effectiveScope = syntax.scope ?: filter.scope
         val effectiveScreenshots = syntax.onlyScreenshots ?: filter.onlyScreenshots
         val effectiveWithText = syntax.onlyWithText ?: filter.onlyWithText
-        val effectiveCity = syntax.cityName ?: filter.cityName
+        val rawCityOrVenue = syntax.cityName ?: filter.cityName
         val effectiveBucket = syntax.bucketName ?: filter.bucketName
         val effectiveTimeRange = syntax.timeRange ?: filter.timeRange
         val effectiveStart = syntax.customStartMillis ?: filter.customStartMillis
         val effectiveEnd = syntax.customEndMillis ?: filter.customEndMillis
+
+        // 若 地點: 命中地標知識包（如 地點:花博 / 地點:松菸），改以 GPS 座標半徑過濾而非硬比對城市名
+        val matchedVenue = rawCityOrVenue?.let { target ->
+            knowledgePackManager.snapshot.value.venues.firstOrNull { venue ->
+                venue.name.contains(target, ignoreCase = true) ||
+                    venue.aliases.any { it.contains(target, ignoreCase = true) }
+            }
+        }
+        val sqlCityFilter = if (matchedVenue != null) null else rawCityOrVenue
 
         val (fromMillis, toMillis) = effectiveTimeRange.toMillisRange(
             customStart = effectiveStart,
             customEnd = effectiveEnd
         )
 
-        val candidates = photoDao.filterPhotos(
+        val rawCandidates = photoDao.filterPhotos(
             onlyScreenshots = effectiveScreenshots,
             onlyWithText = effectiveWithText,
-            cityName = effectiveCity,
+            cityName = sqlCityFilter,
             bucketName = effectiveBucket,
             categoryKey = filter.categoryKey,
             fromMillis = fromMillis,
             toMillis = toMillis
         )
+        val candidates = if (matchedVenue != null) {
+            rawCandidates.filter { photo ->
+                val lat = photo.latitude
+                val lon = photo.longitude
+                lat != null && lon != null && OfflineQueryParser.distanceMeters(
+                    lat, lon, matchedVenue.lat, matchedVenue.lon
+                ) <= matchedVenue.radiusMeters
+            }
+        } else {
+            rawCandidates
+        }
 
         val residualText = syntax.residualQuery.trim()
         val parsed = if (effectiveScope == SearchScope.ALL || effectiveScope == SearchScope.EVENT_PLACE) {
@@ -311,15 +331,65 @@ class HybridSearchEngine(
     }
 
     suspend fun evaluateSmartAlbum(album: SmartAlbumEntity): SearchResponse {
+        val scope = runCatching { SearchScope.valueOf(album.scopeName) }.getOrDefault(SearchScope.ALL)
         return search(
             SearchFilter(
                 query = album.queryText,
+                scope = scope,
                 onlyScreenshots = album.onlyScreenshots,
                 onlyWithText = album.onlyWithText,
                 cityName = album.cityFilter,
+                bucketName = album.bucketFilter,
                 minSimilarity = album.minSimilarity
             )
         )
+    }
+
+    /** 順藤摸瓜：撈出與某張線索照片前後 ±windowHours 小時內拍攝的同場照片 */
+    suspend fun findSameSessionPhotos(
+        anchor: PhotoEntity,
+        windowHours: Long = 4L
+    ): List<SearchResultItem> = withContext(Dispatchers.Default) {
+        val delta = windowHours * 60L * 60L * 1000L
+        val photos = photoDao.getPhotosInTimeWindow(
+            startMillis = anchor.dateTakenMillis - delta,
+            endMillis = anchor.dateTakenMillis + delta
+        )
+        photos.map { photo ->
+            SearchResultItem(
+                photo = photo,
+                score = if (photo.mediaId == anchor.mediaId) 2f else 1f,
+                matchReason = if (photo.mediaId == anchor.mediaId) "目前照片" else "同場拍攝"
+            )
+        }
+    }
+
+    /** 順藤摸瓜：複用本機 embedding 找出視覺最相似的照片（排除自己） */
+    suspend fun findSimilarByEmbedding(
+        anchor: PhotoEntity,
+        topK: Int = 40,
+        minCosine: Float = 0.65f
+    ): List<SearchResultItem> = withContext(Dispatchers.Default) {
+        val anchorBytes = anchor.embedding ?: return@withContext emptyList()
+        val anchorVec = EmbeddingCodec.decode(anchorBytes)
+        val rows = photoDao.getAllEmbeddings()
+        val matches = rows.mapNotNull { row ->
+            if (row.mediaId == anchor.mediaId) return@mapNotNull null
+            val sim = EmbeddingCodec.cosineSimilarity(anchorVec, row.embedding)
+            if (sim >= minCosine) row.mediaId to sim else null
+        }.sortedByDescending { it.second }.take(topK)
+
+        if (matches.isEmpty()) return@withContext emptyList()
+        val photoMap = photoDao.getPhotosByIds(matches.map { it.first }).associateBy { it.mediaId }
+        matches.mapNotNull { (id, sim) ->
+            val photo = photoMap[id] ?: return@mapNotNull null
+            val label = when {
+                sim >= 0.85f -> "極為相似"
+                sim >= 0.75f -> "高度相似"
+                else -> "畫面相似"
+            }
+            SearchResultItem(photo = photo, score = sim, matchReason = label)
+        }
     }
 
     private fun splitExactTerms(raw: String): List<String> =

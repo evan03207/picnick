@@ -104,6 +104,8 @@ private data class PendingAnchor(
 @Composable
 fun TimelineScreen(
     photos: List<TimelinePhotoRow>,
+    jumpToMediaId: Long? = null,
+    onJumpConsumed: () -> Unit = {},
     onPhotoClick: (Long) -> Unit
 ) {
     if (photos.isEmpty()) {
@@ -150,6 +152,17 @@ fun TimelineScreen(
             pendingAnchor = null
             liveZoom = 1f
         }
+    }
+
+    // 從照片詳情頁「定位時間軸」跳轉至此
+    LaunchedEffect(gridItems, jumpToMediaId) {
+        val targetId = jumpToMediaId ?: return@LaunchedEffect
+        if (gridItems.isEmpty()) return@LaunchedEffect
+        val targetIdx = gridItems.indexOfFirst { it.key == "photo_$targetId" }
+        if (targetIdx >= 0) {
+            gridState.scrollToItem(index = targetIdx)
+        }
+        onJumpConsumed()
     }
 
     Box(

@@ -16,9 +16,9 @@ data class ModelConfig(
     val stdR: Float = 0.26862954f,
     val stdG: Float = 0.26130258f,
     val stdB: Float = 0.27577711f,
-    val minSimilarity: Float = 0.26f,
+    val minSimilarity: Float = 0.28f,
     /** 相對最高語意分數的截斷比例（過濾長尾低相關結果） */
-    val relativeScoreRatio: Float = 0.82f,
+    val relativeScoreRatio: Float = 0.86f,
     val minCategoryScore: Float = 0.24f,
     /** 若使用簡體語料為主的模型（如 CN-CLIP），開啟繁→簡轉換可大幅提升繁中搜尋召回率 */
     val convertTraditionalToSimplified: Boolean = true
@@ -40,8 +40,8 @@ data class ModelConfig(
                     stdR = std?.optDouble(0, 0.26862954)?.toFloat() ?: 0.26862954f,
                     stdG = std?.optDouble(1, 0.26130258)?.toFloat() ?: 0.26130258f,
                     stdB = std?.optDouble(2, 0.27577711)?.toFloat() ?: 0.27577711f,
-                    minSimilarity = obj.optDouble("minSimilarity", 0.26).toFloat(),
-                    relativeScoreRatio = obj.optDouble("relativeScoreRatio", 0.82).toFloat(),
+                    minSimilarity = obj.optDouble("minSimilarity", 0.28).toFloat(),
+                    relativeScoreRatio = obj.optDouble("relativeScoreRatio", 0.86).toFloat(),
                     minCategoryScore = obj.optDouble("minCategoryScore", 0.24).toFloat(),
                     convertTraditionalToSimplified = obj.optBoolean("convertTraditionalToSimplified", true)
                 )

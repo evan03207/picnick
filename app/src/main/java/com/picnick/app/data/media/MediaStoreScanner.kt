@@ -97,15 +97,24 @@ class MediaStoreScanner(
             }
         }
 
+        val existingRows = photoDao.getMediaModifiedRows()
+        val existingModifiedMap = existingRows.associateBy({ it.mediaId }, { it.dateModifiedSeconds })
+
         if (scanned.isNotEmpty()) {
             scanned.chunked(300).forEach { batch ->
                 photoDao.insertIgnore(batch)
             }
+            // 外部修圖或旋轉造成 dateModifiedSeconds 變新時，標記重跑 OCR 與向量
+            for (photo in scanned) {
+                val prevMod = existingModifiedMap[photo.mediaId] ?: continue
+                if (photo.dateModifiedSeconds > prevMod) {
+                    photoDao.resetForReindex(photo.mediaId, photo.dateModifiedSeconds)
+                }
+            }
         }
 
         // 清理已在系統相簿被刪除的記錄
-        val existingIds = photoDao.getAllMediaIds()
-        val removedIds = existingIds.filterNot { it in activeIds }
+        val removedIds = existingModifiedMap.keys.filterNot { it in activeIds }
         if (removedIds.isNotEmpty()) {
             removedIds.chunked(300).forEach { batch ->
                 photoDao.deleteByIds(batch)

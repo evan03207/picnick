@@ -69,7 +69,9 @@ data class SmartAlbumEntity(
     val onlyScreenshots: Boolean = false,
     val onlyWithText: Boolean = false,
     val cityFilter: String? = null,
-    val minSimilarity: Float = 0.22f,
+    val scopeName: String = "ALL",
+    val bucketFilter: String? = null,
+    val minSimilarity: Float = 0.28f,
     val createdAtMillis: Long = System.currentTimeMillis()
 )
 

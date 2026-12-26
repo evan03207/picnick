@@ -20,6 +20,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.Checkbox
@@ -56,11 +57,12 @@ fun AlbumsScreen(
     buckets: List<BucketCount>,
     onCategoryClick: (String, String) -> Unit,
     onSmartAlbumClick: (SmartAlbumEntity) -> Unit,
-    onCreateSmartAlbum: (String, String, Boolean, Boolean, String?) -> Unit,
+    onSaveSmartAlbum: (id: Long, title: String, query: String, onlyScreenshots: Boolean, onlyWithText: Boolean, cityFilter: String?, scopeName: String, bucketFilter: String?) -> Unit,
     onDeleteSmartAlbum: (Long) -> Unit,
     onBucketClick: (String) -> Unit
 ) {
-    var showCreateDialog by remember { mutableStateOf(false) }
+    var editingAlbum by remember { mutableStateOf<SmartAlbumEntity?>(null) }
+    var showDialog by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -113,7 +115,10 @@ fun AlbumsScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text("動態智慧相簿", style = MaterialTheme.typography.titleMedium)
-                    TextButton(onClick = { showCreateDialog = true }) {
+                    TextButton(onClick = {
+                        editingAlbum = null
+                        showDialog = true
+                    }) {
                         Icon(Icons.Default.Add, contentDescription = null)
                         Spacer(Modifier.width(4.dp))
                         Text("新增")
@@ -135,13 +140,23 @@ fun AlbumsScreen(
                                     if (album.queryText.isNotBlank()) add("條件：${album.queryText}")
                                     if (album.onlyScreenshots) add("僅截圖")
                                     if (album.onlyWithText) add("含文字")
+                                    album.cityFilter?.let { add("地點：$it") }
+                                    album.bucketFilter?.let { add("資料夾：$it") }
                                 }.joinToString(" · ")
                                 Text(tags.ifBlank { "自訂動態相簿" }, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             },
                             leadingContent = { Icon(Icons.Default.AutoAwesome, contentDescription = null) },
                             trailingContent = {
-                                IconButton(onClick = { onDeleteSmartAlbum(album.id) }) {
-                                    Icon(Icons.Default.Delete, contentDescription = "刪除智慧相簿")
+                                Row {
+                                    IconButton(onClick = {
+                                        editingAlbum = album
+                                        showDialog = true
+                                    }) {
+                                        Icon(Icons.Default.Edit, contentDescription = "編輯智慧相簿")
+                                    }
+                                    IconButton(onClick = { onDeleteSmartAlbum(album.id) }) {
+                                        Icon(Icons.Default.Delete, contentDescription = "刪除智慧相簿")
+                                    }
                                 }
                             },
                             modifier = Modifier.clickable { onSmartAlbumClick(album) }
@@ -177,12 +192,23 @@ fun AlbumsScreen(
         }
     }
 
-    if (showCreateDialog) {
-        CreateSmartAlbumDialog(
-            onDismiss = { showCreateDialog = false },
+    if (showDialog) {
+        val current = editingAlbum
+        SmartAlbumEditorDialog(
+            existing = current,
+            onDismiss = { showDialog = false },
             onConfirm = { title, query, onlyScreenshots, onlyWithText ->
-                onCreateSmartAlbum(title, query, onlyScreenshots, onlyWithText, null)
-                showCreateDialog = false
+                onSaveSmartAlbum(
+                    current?.id ?: 0L,
+                    title,
+                    query,
+                    onlyScreenshots,
+                    onlyWithText,
+                    current?.cityFilter,
+                    current?.scopeName ?: "ALL",
+                    current?.bucketFilter
+                )
+                showDialog = false
             }
         )
     }
@@ -228,18 +254,19 @@ private fun AlbumCoverCard(
 }
 
 @Composable
-private fun CreateSmartAlbumDialog(
+private fun SmartAlbumEditorDialog(
+    existing: SmartAlbumEntity?,
     onDismiss: () -> Unit,
     onConfirm: (title: String, query: String, onlyScreenshots: Boolean, onlyWithText: Boolean) -> Unit
 ) {
-    var title by remember { mutableStateOf("") }
-    var query by remember { mutableStateOf("") }
-    var onlyScreenshots by remember { mutableStateOf(false) }
-    var onlyWithText by remember { mutableStateOf(false) }
+    var title by remember(existing) { mutableStateOf(existing?.title ?: "") }
+    var query by remember(existing) { mutableStateOf(existing?.queryText ?: "") }
+    var onlyScreenshots by remember(existing) { mutableStateOf(existing?.onlyScreenshots ?: false) }
+    var onlyWithText by remember(existing) { mutableStateOf(existing?.onlyWithText ?: false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("新增動態智慧相簿") },
+        title = { Text(if (existing == null) "新增動態智慧相簿" else "編輯動態智慧相簿") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
@@ -268,7 +295,7 @@ private fun CreateSmartAlbumDialog(
             TextButton(
                 enabled = title.isNotBlank() && (query.isNotBlank() || onlyScreenshots || onlyWithText),
                 onClick = { onConfirm(title, query, onlyScreenshots, onlyWithText) }
-            ) { Text("建立") }
+            ) { Text(if (existing == null) "建立" else "儲存") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("取消") }

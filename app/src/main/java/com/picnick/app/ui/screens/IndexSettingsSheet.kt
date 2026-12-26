@@ -1,11 +1,13 @@
 package com.picnick.app.ui.screens
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -159,18 +161,29 @@ fun IndexSettingsSheet(
                     onCheckedChange = onToggleAutoUpdateKnowledge
                 )
             }
-            when (knowledgeSyncState) {
-                is KnowledgeSyncState.Checking -> LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                is KnowledgeSyncState.Updated -> Text(
-                    text = if (knowledgeSyncState.updatedCount > 0) "已更新 ${knowledgeSyncState.updatedCount} 個知識包" else "知識包已是最新版本",
-                    style = MaterialTheme.typography.bodySmall
-                )
-                is KnowledgeSyncState.Error -> Text(
-                    text = "檢查失敗：${knowledgeSyncState.message}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error
-                )
-                KnowledgeSyncState.Idle -> Unit
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 28.dp),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                when (knowledgeSyncState) {
+                    is KnowledgeSyncState.Checking -> LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    is KnowledgeSyncState.Updated -> Text(
+                        text = if (knowledgeSyncState.updatedCount > 0) "已更新 ${knowledgeSyncState.updatedCount} 個知識包" else "知識包已是最新版本",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    is KnowledgeSyncState.Error -> Text(
+                        text = "檢查失敗：${knowledgeSyncState.message}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                    KnowledgeSyncState.Idle -> Text(
+                        text = "點擊下方按鈕可立即檢查更新",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
             OutlinedButton(onClick = onCheckKnowledgeUpdateNow) {
                 Text("立即檢查知識包更新")

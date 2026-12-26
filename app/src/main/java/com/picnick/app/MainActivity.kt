@@ -173,6 +173,7 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
     val modelState by vm.modelDownloadState.collectAsStateWithLifecycle()
     val knowledgeSnapshot by vm.knowledgeSnapshot.collectAsStateWithLifecycle()
     val knowledgeSyncState by vm.knowledgeSyncState.collectAsStateWithLifecycle()
+    val pendingTimelineJumpId by vm.pendingTimelineJumpId.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val snackbarScope = rememberCoroutineScope()
@@ -204,6 +205,21 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
             onToggleFavorite = vm::toggleFavorite,
             onDeletedConfirmed = { deletedId ->
                 vm.removeDeletedPhotoFromIndex(deletedId) { selectedPhotoId = null }
+            },
+            onFindSameSession = { target ->
+                vm.openSameSession(target)
+                selectedPhotoId = null
+                selectedTab = MainTab.SEARCH
+            },
+            onFindSimilar = { target ->
+                vm.openSimilarPhotos(target)
+                selectedPhotoId = null
+                selectedTab = MainTab.SEARCH
+            },
+            onJumpToTimeline = { mediaId ->
+                vm.requestJumpToTimeline(mediaId)
+                selectedPhotoId = null
+                selectedTab = MainTab.TIMELINE
             },
             onShowMessage = ::showToast
         )
@@ -278,7 +294,15 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                     onOpenSmartAlbum = vm::openSmartAlbumInSearch,
                     onSaveCurrentAsSmartAlbum = { title ->
                         val f = searchState.filter
-                        vm.createSmartAlbum(title, f.query, f.onlyScreenshots, f.onlyWithText, f.cityName)
+                        vm.saveSmartAlbum(
+                            title = title,
+                            queryText = f.query,
+                            onlyScreenshots = f.onlyScreenshots,
+                            onlyWithText = f.onlyWithText,
+                            cityFilter = f.cityName,
+                            scopeName = f.scope.name,
+                            bucketFilter = f.bucketName
+                        )
                         showToast("已建立智慧相簿「${title.trim()}」")
                     },
                     onClearRecent = vm::clearRecentSearches,
@@ -298,7 +322,19 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                         vm.openSmartAlbumInSearch(album)
                         selectedTab = MainTab.SEARCH
                     },
-                    onCreateSmartAlbum = vm::createSmartAlbum,
+                    onSaveSmartAlbum = { id, title, query, onlyScreenshots, onlyWithText, cityFilter, scopeName, bucketFilter ->
+                        vm.saveSmartAlbum(
+                            id = id,
+                            title = title,
+                            queryText = query,
+                            onlyScreenshots = onlyScreenshots,
+                            onlyWithText = onlyWithText,
+                            cityFilter = cityFilter,
+                            scopeName = scopeName,
+                            bucketFilter = bucketFilter
+                        )
+                        showToast(if (id == 0L) "已建立智慧相簿「${title.trim()}」" else "已更新智慧相簿「${title.trim()}」")
+                    },
                     onDeleteSmartAlbum = vm::deleteSmartAlbum,
                     onBucketClick = { bucket ->
                         vm.openBucketInSearch(bucket)
@@ -308,6 +344,8 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
 
                 MainTab.TIMELINE -> TimelineScreen(
                     photos = timelinePhotos,
+                    jumpToMediaId = pendingTimelineJumpId,
+                    onJumpConsumed = vm::consumeTimelineJump,
                     onPhotoClick = { selectedPhotoId = it }
                 )
             }

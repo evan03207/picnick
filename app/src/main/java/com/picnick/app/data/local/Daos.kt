@@ -32,6 +32,11 @@ data class TimelinePhotoRow(
     val isFavorite: Boolean
 )
 
+data class MediaModifiedRow(
+    val mediaId: Long,
+    val dateModifiedSeconds: Long
+)
+
 data class PhotoEmbeddingRow(
     val mediaId: Long,
     val embedding: ByteArray
@@ -62,6 +67,24 @@ interface PhotoDao {
 
     @Query("SELECT mediaId FROM photos")
     suspend fun getAllMediaIds(): List<Long>
+
+    @Query("SELECT mediaId, dateModifiedSeconds FROM photos")
+    suspend fun getMediaModifiedRows(): List<MediaModifiedRow>
+
+    @Query("SELECT * FROM photos WHERE dateTakenMillis BETWEEN :startMillis AND :endMillis ORDER BY dateTakenMillis ASC")
+    suspend fun getPhotosInTimeWindow(startMillis: Long, endMillis: Long): List<PhotoEntity>
+
+    @Query(
+        """
+        UPDATE photos
+        SET dateModifiedSeconds = :dateModifiedSeconds,
+            indexedAtMillis = 0,
+            embeddingVersion = 0,
+            indexErrorCount = 0
+        WHERE mediaId = :mediaId
+        """
+    )
+    suspend fun resetForReindex(mediaId: Long, dateModifiedSeconds: Long)
 
     @Query("SELECT COUNT(*) FROM photos WHERE indexedAtMillis = 0 AND indexErrorCount < 3")
     suspend fun countUnindexed(): Int

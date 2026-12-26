@@ -16,6 +16,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,17 +26,23 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -86,6 +93,9 @@ fun PhotoDetailScreen(
     onBack: () -> Unit,
     onToggleFavorite: (PhotoEntity) -> Unit,
     onDeletedConfirmed: (Long) -> Unit,
+    onFindSameSession: (PhotoEntity) -> Unit = {},
+    onFindSimilar: (PhotoEntity) -> Unit = {},
+    onJumpToTimeline: (Long) -> Unit = {},
     onShowMessage: (String) -> Unit = {}
 ) {
     if (photo == null) {
@@ -182,35 +192,81 @@ fun PhotoDetailScreen(
             )
         },
         bottomBar = {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(Color(0xAA000000))
-                    .padding(vertical = 8.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly
             ) {
-                IconButton(onClick = { onToggleFavorite(photo) }) {
-                    Icon(
-                        imageVector = if (photo.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                        contentDescription = "收藏",
-                        tint = if (photo.isFavorite) Color(0xFFFF5252) else Color.White
+                // 順藤摸瓜三跳板：同場拍攝 / 找類似畫面 / 定位時間軸
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    AssistChip(
+                        onClick = { onFindSameSession(photo) },
+                        leadingIcon = { Icon(Icons.Default.Schedule, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        label = { Text("同場拍攝") },
+                        colors = AssistChipDefaults.assistChipColors(
+                            containerColor = Color(0x44FFFFFF),
+                            labelColor = Color.White,
+                            leadingIconContentColor = Color.White
+                        )
+                    )
+                    if (photo.embedding != null) {
+                        AssistChip(
+                            onClick = { onFindSimilar(photo) },
+                            leadingIcon = { Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                            label = { Text("找類似畫面") },
+                            colors = AssistChipDefaults.assistChipColors(
+                                containerColor = Color(0x44FFFFFF),
+                                labelColor = Color.White,
+                                leadingIconContentColor = Color.White
+                            )
+                        )
+                    }
+                    AssistChip(
+                        onClick = { onJumpToTimeline(photo.mediaId) },
+                        leadingIcon = { Icon(Icons.Default.History, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        label = { Text("定位時間軸") },
+                        colors = AssistChipDefaults.assistChipColors(
+                            containerColor = Color(0x44FFFFFF),
+                            labelColor = Color.White,
+                            leadingIconContentColor = Color.White
+                        )
                     )
                 }
-                IconButton(onClick = {
-                    val intent = Intent(Intent.ACTION_SEND).apply {
-                        type = "image/*"
-                        putExtra(Intent.EXTRA_STREAM, Uri.parse(photo.contentUri))
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly
+                ) {
+                    IconButton(onClick = { onToggleFavorite(photo) }) {
+                        Icon(
+                            imageVector = if (photo.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                            contentDescription = "收藏",
+                            tint = if (photo.isFavorite) Color(0xFFFF5252) else Color.White
+                        )
                     }
-                    context.startActivity(Intent.createChooser(intent, "分享照片"))
-                }) {
-                    Icon(Icons.Default.Share, contentDescription = "分享", tint = Color.White)
-                }
-                IconButton(onClick = { showInfoSheet = true }) {
-                    Icon(Icons.Default.Info, contentDescription = "照片資訊與 OCR", tint = Color.White)
-                }
-                IconButton(onClick = { showDeleteConfirm = true }) {
-                    Icon(Icons.Default.Delete, contentDescription = "刪除", tint = Color.White)
+                    IconButton(onClick = {
+                        val intent = Intent(Intent.ACTION_SEND).apply {
+                            type = "image/*"
+                            putExtra(Intent.EXTRA_STREAM, Uri.parse(photo.contentUri))
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        context.startActivity(Intent.createChooser(intent, "分享照片"))
+                    }) {
+                        Icon(Icons.Default.Share, contentDescription = "分享", tint = Color.White)
+                    }
+                    IconButton(onClick = { showInfoSheet = true }) {
+                        Icon(Icons.Default.Info, contentDescription = "照片資訊與 OCR", tint = Color.White)
+                    }
+                    IconButton(onClick = { showDeleteConfirm = true }) {
+                        Icon(Icons.Default.Delete, contentDescription = "刪除", tint = Color.White)
+                    }
                 }
             }
         }
