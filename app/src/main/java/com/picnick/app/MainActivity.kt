@@ -173,6 +173,7 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
     val modelState by vm.modelDownloadState.collectAsStateWithLifecycle()
     val knowledgeSnapshot by vm.knowledgeSnapshot.collectAsStateWithLifecycle()
     val knowledgeSyncState by vm.knowledgeSyncState.collectAsStateWithLifecycle()
+    val eventCapsules by vm.eventCapsules.collectAsStateWithLifecycle()
     val pendingTimelineJumpId by vm.pendingTimelineJumpId.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -311,9 +312,18 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                 )
 
                 MainTab.ALBUMS -> AlbumsScreen(
+                    eventCapsules = eventCapsules,
                     categories = categories,
                     smartAlbums = smartAlbums,
                     buckets = buckets,
+                    onEventCapsuleClick = { capsule ->
+                        vm.openEventCapsule(capsule)
+                        selectedTab = MainTab.SEARCH
+                    },
+                    onRenameEventCapsule = { capsule, newTitle ->
+                        vm.renameEventCapsule(capsule, newTitle)
+                        showToast(if (newTitle.isBlank()) "已恢復自動活動名稱" else "已命名活動「${newTitle.trim()}」")
+                    },
                     onCategoryClick = { key, title ->
                         vm.openCategoryInSearch(key, title)
                         selectedTab = MainTab.SEARCH
@@ -367,7 +377,13 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
             onDownloadModels = vm::downloadModels,
             onDeleteModels = vm::deleteModels,
             onToggleAutoUpdateKnowledge = vm::setAutoUpdateKnowledgePacks,
-            onCheckKnowledgeUpdateNow = vm::checkKnowledgePackUpdateNow
+            onCheckKnowledgeUpdateNow = vm::checkKnowledgePackUpdateNow,
+            onReResolvePlaces = {
+                showToast("正在重新精準解析照片地點…")
+                vm.reResolveAllPlaces { count ->
+                    showToast("地點更新完成（共更新 $count 張照片）")
+                }
+            }
         )
     }
 }

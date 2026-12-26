@@ -6,31 +6,38 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.picnick.app.PicnickApp
 import com.picnick.app.ai.ModelDownloadState
+import com.picnick.app.data.geo.OfflineGeoResolver
 import com.picnick.app.data.knowledge.KnowledgeSnapshot
 import com.picnick.app.data.knowledge.KnowledgeSyncState
 import com.picnick.app.data.knowledge.KnowledgeSyncWorker
 import com.picnick.app.data.local.BucketCount
 import com.picnick.app.data.local.CategoryCount
+import com.picnick.app.data.local.EventLabelEntity
 import com.picnick.app.data.local.IndexProgressStats
 import com.picnick.app.data.local.PhotoEntity
 import com.picnick.app.data.local.RecentSearchEntity
 import com.picnick.app.data.local.SmartAlbumEntity
 import com.picnick.app.data.local.TimelinePhotoRow
 import com.picnick.app.data.settings.IndexingPreferences
+import com.picnick.app.domain.EventCapsule
+import com.picnick.app.domain.EventClusterEngine
 import com.picnick.app.domain.InferredChip
 import com.picnick.app.domain.SearchFilter
 import com.picnick.app.domain.SearchResultItem
 import com.picnick.app.domain.SearchScope
 import com.picnick.app.domain.TimeRangeFilter
 import com.picnick.app.indexing.IndexCoordinator
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -78,6 +85,16 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     val knowledgeSyncState: StateFlow<KnowledgeSyncState> = container.knowledgePackManager.syncState
 
     val knowledgeSnapshot: StateFlow<KnowledgeSnapshot> = container.knowledgePackManager.snapshot
+
+    val eventCapsules: StateFlow<List<EventCapsule>> = combine(
+        container.photoDao.observePhotosForEvents(),
+        container.eventLabelDao.observeAll(),
+        container.knowledgePackManager.snapshot
+    ) { rows, labels, knowledge ->
+        EventClusterEngine.buildCapsules(rows, labels, knowledge)
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val modelApproxSizeMb: Int get() = container.modelManager.totalApproxSizeMb()
 
@@ -253,6 +270,57 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
             )
             val items = container.searchEngine.findSimilarByEmbedding(photo)
             _searchState.update { it.copy(results = items, isSearching = false) }
+        }
+    }
+
+    fun openEventCapsule(capsule: EventCapsule) {
+        searchJob?.cancel()
+        searchJob = viewModelScope.launch {
+            _searchState.value = SearchUiState(
+                filter = SearchFilter(query = ""),
+                isSearching = true,
+                activeHeaderTitle = "活動：${capsule.title}"
+            )
+            val photos = container.photoDao.getPhotosInTimeWindow(capsule.startMillis, capsule.endMillis)
+            val items = photos.map {
+                SearchResultItem(photo = it, score = 1f, matchReason = capsule.locationLabel ?: "")
+            }
+            _searchState.update { it.copy(results = items, isSearching = false) }
+        }
+    }
+
+    fun renameEventCapsule(capsule: EventCapsule, newTitle: String) {
+        val trimmed = newTitle.trim()
+        viewModelScope.launch {
+            if (trimmed.isBlank()) {
+                container.eventLabelDao.deleteByKey(capsule.eventKey)
+            } else {
+                container.eventLabelDao.upsert(
+                    EventLabelEntity(
+                        eventKey = capsule.eventKey,
+                        customTitle = trimmed,
+                        startMillis = capsule.startMillis,
+                        endMillis = capsule.endMillis
+                    )
+                )
+            }
+        }
+    }
+
+    fun reResolveAllPlaces(onDone: (Int) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val photos = container.photoDao.getPhotosWithGps()
+            var updated = 0
+            for (p in photos) {
+                val lat = p.latitude ?: continue
+                val lon = p.longitude ?: continue
+                val place = OfflineGeoResolver.resolvePrecise(appContext, lat, lon) ?: continue
+                if (place.cityName != p.cityName || place.countryName != p.countryName) {
+                    container.photoDao.updatePlace(p.mediaId, place.cityName, place.countryName)
+                    updated++
+                }
+            }
+            launch(Dispatchers.Main) { onDone(updated) }
         }
     }
 

@@ -1,0 +1,94 @@
+{
+  "packId": "events_tw",
+  "type": "events",
+  "region": "TW",
+  "version": 1,
+  "items": [
+    {
+      "id": "tw_fancy_frontier",
+      "name": "開拓動漫祭",
+      "series": "FF",
+      "aliases": ["Fancy Frontier", "FF", "FF42", "FF43", "FF44", "FF45", "FF46", "FF47", "FF48"],
+      "venueId": "tw_taipei_expo",
+      "typicalMonths": [2, 8]
+    },
+    {
+      "id": "tw_petit_fancy",
+      "name": "亞洲動漫創作展",
+      "series": "PF",
+      "aliases": ["Petit Fancy", "PF", "PF40", "PF41", "PF42", "PF43"],
+      "venueId": "tw_taipei_expo",
+      "typicalMonths": [5, 11]
+    },
+    {
+      "id": "tw_cwt",
+      "name": "台灣同人誌販售會",
+      "series": "CWT",
+      "aliases": ["CWT", "同人展"],
+      "typicalMonths": [2, 8, 12]
+    },
+    {
+      "id": "tw_tica",
+      "name": "台北國際動漫節",
+      "series": "TiCA",
+      "aliases": ["動漫節", "TiCA"],
+      "venueId": "tw_nangang_exhibition",
+      "typicalMonths": [2]
+    },
+    {
+      "id": "tw_comic_expo",
+      "name": "漫畫博覽會",
+      "series": "漫博",
+      "aliases": ["漫博", "漫博會", "Comic Exhibition"],
+      "venueId": "tw_twtc",
+      "typicalMonths": [7, 8]
+    },
+    {
+      "id": "tw_tgs",
+      "name": "台北國際電玩展",
+      "series": "TGS",
+      "aliases": ["電玩展", "Taipei Game Show", "TGS"],
+      "venueId": "tw_nangang_exhibition",
+      "typicalMonths": [1, 2]
+    },
+    {
+      "id": "tw_tibe",
+      "name": "台北國際書展",
+      "series": "書展",
+      "aliases": ["國際書展", "TiBE"],
+      "venueId": "tw_twtc",
+      "typicalMonths": [2]
+    },
+    {
+      "id": "tw_computex",
+      "name": "台北國際電腦展",
+      "series": "COMPUTEX",
+      "aliases": ["COMPUTEX", "電腦展"],
+      "venueId": "tw_nangang_exhibition",
+      "typicalMonths": [5, 6]
+    },
+    {
+      "id": "tw_megaport",
+      "name": "大港開唱",
+      "series": "大港",
+      "aliases": ["大港開唱", "Megaport Festival", "Megaport"],
+      "venueId": "tw_pier2",
+      "typicalMonths": [3]
+    },
+    {
+      "id": "tw_christmasland",
+      "name": "新北歡樂耶誕城",
+      "series": "耶誕城",
+      "aliases": ["歡樂耶誕城", "耶誕城", "新北耶誕城"],
+      "typicalMonths": [11, 12]
+    },
+    {
+      "id": "tw_taipei_newyear",
+      "name": "台北101跨年煙火",
+      "series": "101跨年",
+      "aliases": ["101跨年", "101煙火", "跨年煙火"],
+      "venueId": "tw_taipei_101",
+      "typicalMonths": [12, 1]
+    }
+  ]
+}

@@ -2,6 +2,15 @@
     "schemaVersion":  1,
     "packs":  [
                   {
+                      "packId":  "events_tw",
+                      "type":  "events",
+                      "region":  "TW",
+                      "version":  1,
+                      "downloadUrl":  "https://raw.githubusercontent.com/evan03207/picnick/main/knowledge_packs/sources/events_tw.json",
+                      "sha256":  "a25fccfa8c16dbbf936884e0ebe795d2785e946eb182d203e9ec636618687212",
+                      "approxSizeKb":  3
+                  },
+                  {
                       "packId":  "holidays_tw",
                       "type":  "holidays",
                       "region":  "TW",

@@ -23,6 +23,7 @@ class AppContainer(context: Context) {
     val photoDao = database.photoDao()
     val smartAlbumDao = database.smartAlbumDao()
     val recentSearchDao = database.recentSearchDao()
+    val eventLabelDao = database.eventLabelDao()
 
     val preferences = AppPreferences(appContext)
     val modelManager = ModelManager(appContext)
@@ -30,7 +31,7 @@ class AppContainer(context: Context) {
     val embedder: MultimodalEmbedder = OnnxMultimodalEmbedder(modelManager)
     val ocrEngine = OcrEngine()
     val mediaStoreScanner = MediaStoreScanner(appContext, photoDao)
-    val searchEngine = HybridSearchEngine(photoDao, embedder, knowledgePackManager)
+    val searchEngine = HybridSearchEngine(photoDao, embedder, knowledgePackManager, eventLabelDao)
 }
 
 class PicnickApp : Application(), ImageLoaderFactory {

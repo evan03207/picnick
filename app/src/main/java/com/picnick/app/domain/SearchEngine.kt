@@ -4,6 +4,7 @@ import com.picnick.app.ai.DefaultCategories
 import com.picnick.app.ai.MultimodalEmbedder
 import com.picnick.app.data.knowledge.KnowledgePackManager
 import com.picnick.app.data.local.EmbeddingCodec
+import com.picnick.app.data.local.EventLabelDao
 import com.picnick.app.data.local.PhotoDao
 import com.picnick.app.data.local.PhotoEntity
 import com.picnick.app.data.local.SmartAlbumEntity
@@ -110,7 +111,8 @@ data class SearchResultItem(
 class HybridSearchEngine(
     private val photoDao: PhotoDao,
     private val embedder: MultimodalEmbedder,
-    private val knowledgePackManager: KnowledgePackManager
+    private val knowledgePackManager: KnowledgePackManager,
+    private val eventLabelDao: EventLabelDao
 ) {
     suspend fun search(filter: SearchFilter): SearchResponse = withContext(Dispatchers.Default) {
         val syntax = parseDiscordPrefixes(filter.query)
@@ -189,6 +191,23 @@ class HybridSearchEngine(
 
         val candidateMap = candidates.associateBy { it.mediaId }
         val scored = HashMap<Long, MutableScore>()
+
+        // 0. 使用者自訂命名的「事件膠囊」直接比對（例：搜「FF48外拍」「燒肉局」直接整場叫出）
+        if (effectiveScope == SearchScope.ALL || effectiveScope == SearchScope.EVENT_PLACE) {
+            val labels = eventLabelDao.getAll()
+            val matchedEvents = labels.filter { lbl ->
+                lbl.customTitle.contains(residualText, ignoreCase = true) ||
+                    queryTerms.all { term -> lbl.customTitle.contains(term, ignoreCase = true) }
+            }
+            if (matchedEvents.isNotEmpty()) {
+                for (photo in candidates) {
+                    if (matchedEvents.any { photo.dateTakenMillis in it.startMillis..it.endMillis }) {
+                        val entry = scored.getOrPut(photo.mediaId) { MutableScore() }
+                        entry.timeScore = maxOf(entry.timeScore, 0.90f)
+                    }
+                }
+            }
+        }
 
         // 1. 活動／節日／場館知識包推斷加權（Soft Boost）
         if (parsed.hasInferences && (effectiveScope == SearchScope.ALL || effectiveScope == SearchScope.EVENT_PLACE)) {

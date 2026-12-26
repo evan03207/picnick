@@ -46,7 +46,8 @@ fun IndexSettingsSheet(
     onDownloadModels: () -> Unit,
     onDeleteModels: () -> Unit,
     onToggleAutoUpdateKnowledge: (Boolean) -> Unit,
-    onCheckKnowledgeUpdateNow: () -> Unit
+    onCheckKnowledgeUpdateNow: () -> Unit,
+    onReResolvePlaces: () -> Unit
 ) {
     val progress = if (stats.totalCount > 0) {
         stats.indexedCount.toFloat() / stats.totalCount.toFloat()
@@ -185,8 +186,13 @@ fun IndexSettingsSheet(
                     )
                 }
             }
-            OutlinedButton(onClick = onCheckKnowledgeUpdateNow) {
-                Text("立即檢查知識包更新")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = onCheckKnowledgeUpdateNow) {
+                    Text("檢查知識包更新")
+                }
+                OutlinedButton(onClick = onReResolvePlaces) {
+                    Text("精準重解析地點")
+                }
             }
 
             Spacer(Modifier.height(20.dp))

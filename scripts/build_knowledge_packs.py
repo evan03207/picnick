@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = ROOT / "knowledge_packs" / "sources"
 OUT_DIR = ROOT / "dist" / "knowledge"
-RELEASE_BASE_URL = "https://github.com/evan03207/picnick/releases/download/knowledge-latest"
+RELEASE_BASE_URL = "https://raw.githubusercontent.com/evan03207/picnick/main/knowledge_packs/sources"
 
 
 def sha256_file(path: Path) -> str:

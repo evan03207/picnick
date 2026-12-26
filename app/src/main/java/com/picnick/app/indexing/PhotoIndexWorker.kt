@@ -81,7 +81,7 @@ class PhotoIndexWorker(
                     }
 
                     val location = container.mediaStoreScanner.readExifLocation(photo.contentUri)
-                    val place = location?.let { OfflineGeoResolver.resolve(it.lat, it.lon) }
+                    val place = location?.let { OfflineGeoResolver.resolvePrecise(applicationContext, it.lat, it.lon) }
 
                     container.photoDao.updateIndexResult(
                         mediaId = photo.mediaId,

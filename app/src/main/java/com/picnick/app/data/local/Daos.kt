@@ -37,6 +37,16 @@ data class MediaModifiedRow(
     val dateModifiedSeconds: Long
 )
 
+data class EventCandidateRow(
+    val mediaId: Long,
+    val contentUri: String,
+    val dateTakenMillis: Long,
+    val cityName: String?,
+    val latitude: Double?,
+    val longitude: Double?,
+    val isScreenshot: Boolean
+)
+
 data class PhotoEmbeddingRow(
     val mediaId: Long,
     val embedding: ByteArray
@@ -73,6 +83,22 @@ interface PhotoDao {
 
     @Query("SELECT * FROM photos WHERE dateTakenMillis BETWEEN :startMillis AND :endMillis ORDER BY dateTakenMillis ASC")
     suspend fun getPhotosInTimeWindow(startMillis: Long, endMillis: Long): List<PhotoEntity>
+
+    @Query("SELECT * FROM photos WHERE latitude IS NOT NULL AND longitude IS NOT NULL")
+    suspend fun getPhotosWithGps(): List<PhotoEntity>
+
+    @Query("UPDATE photos SET cityName = :cityName, countryName = :countryName WHERE mediaId = :mediaId")
+    suspend fun updatePlace(mediaId: Long, cityName: String?, countryName: String?)
+
+    @Query(
+        """
+        SELECT mediaId, contentUri, dateTakenMillis, cityName, latitude, longitude, isScreenshot
+        FROM photos
+        WHERE isScreenshot = 0
+        ORDER BY dateTakenMillis ASC
+        """
+    )
+    fun observePhotosForEvents(): Flow<List<EventCandidateRow>>
 
     @Query(
         """
@@ -271,4 +297,19 @@ interface RecentSearchDao {
 
     @Query("DELETE FROM recent_searches")
     suspend fun clearAll()
+}
+
+@Dao
+interface EventLabelDao {
+    @Query("SELECT * FROM event_labels ORDER BY updatedAtMillis DESC")
+    fun observeAll(): Flow<List<EventLabelEntity>>
+
+    @Query("SELECT * FROM event_labels")
+    suspend fun getAll(): List<EventLabelEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(label: EventLabelEntity)
+
+    @Query("DELETE FROM event_labels WHERE eventKey = :eventKey")
+    suspend fun deleteByKey(eventKey: String)
 }

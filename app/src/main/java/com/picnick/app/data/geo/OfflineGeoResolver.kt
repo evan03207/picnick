@@ -1,7 +1,18 @@
 package com.picnick.app.data.geo
 
+import android.content.Context
+import android.location.Address
+import android.location.Geocoder
+import android.os.Build
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.resume
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -13,14 +24,76 @@ data class OfflinePlace(
 )
 
 /**
- * 完全離線的城市級反向地理編碼器。
- * MVP 內建台灣與亞太/歐美常見旅遊城市，未來可直接擴充載入精簡版 GeoNames CSV。
+ * 雙層地理編碼解析器：
+ * 1. 優先透過 Android 系統內建 Geocoder（搭配 ~110m 網格記憶體快取，同場數十張只查一次，照片零上傳）
+ *    取得如「台北市 中山區」「新北市 淡水區」「雲林縣 斗六市」等級的精準地點。
+ * 2. 若離線或 Geocoder 失敗，自動回退至內建城市座標表。
  */
 object OfflineGeoResolver {
     private const val MAX_DISTANCE_KM = 60.0
 
+    // 約 110 公尺網格快取，避免同地點批次查詢重複呼叫系統 Geocoder
+    private val gridCache = ConcurrentHashMap<String, OfflinePlace>()
+
+    suspend fun resolvePrecise(context: Context, lat: Double, lon: Double): OfflinePlace? {
+        val gridKey = "${(lat * 1000).roundToInt()},${(lon * 1000).roundToInt()}"
+        gridCache[gridKey]?.let { return it }
+
+        val fromGeocoder = withContext(Dispatchers.IO) {
+            runCatching { querySystemGeocoder(context, lat, lon) }.getOrNull()
+        }
+        if (fromGeocoder != null) {
+            gridCache[gridKey] = fromGeocoder
+            return fromGeocoder
+        }
+        return resolve(lat, lon)
+    }
+
+    private suspend fun querySystemGeocoder(context: Context, lat: Double, lon: Double): OfflinePlace? {
+        if (!Geocoder.isPresent()) return null
+        val geocoder = Geocoder(context, Locale.TRADITIONAL_CHINESE)
+
+        val address: Address? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            suspendCancellableCoroutine { cont ->
+                geocoder.getFromLocation(lat, lon, 1) { addresses ->
+                    if (cont.isActive) cont.resume(addresses.firstOrNull())
+                }
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            geocoder.getFromLocation(lat, lon, 1)?.firstOrNull()
+        }
+
+        if (address == null) return null
+        val country = address.countryName?.trim().orEmpty()
+        val admin = address.adminArea?.trim().orEmpty()
+        val subAdmin = address.subAdminArea?.trim().orEmpty()
+        val locality = address.locality?.trim().orEmpty()
+        val subLocality = address.subLocality?.trim().orEmpty()
+
+        val primaryCity = when {
+            admin.isNotBlank() -> admin
+            locality.isNotBlank() -> locality
+            subAdmin.isNotBlank() -> subAdmin
+            else -> return null
+        }
+        val district = when {
+            subLocality.isNotBlank() && subLocality != primaryCity -> subLocality
+            locality.isNotBlank() && locality != primaryCity -> locality
+            subAdmin.isNotBlank() && subAdmin != primaryCity -> subAdmin
+            else -> ""
+        }
+        val label = if (district.isNotBlank()) "$primaryCity $district" else primaryCity
+        return OfflinePlace(
+            cityName = label,
+            countryName = country,
+            lat = lat,
+            lon = lon
+        )
+    }
+
     private val cities = listOf(
-        // 台灣主要城市
+        // 台灣主要城市（離線回退）
         OfflinePlace("台北", "台灣", 25.0330, 121.5654),
         OfflinePlace("新北", "台灣", 25.0120, 121.4657),
         OfflinePlace("基隆", "台灣", 25.1276, 121.7392),
@@ -30,6 +103,7 @@ object OfflineGeoResolver {
         OfflinePlace("台中", "台灣", 24.1477, 120.6736),
         OfflinePlace("彰化", "台灣", 24.0518, 120.5161),
         OfflinePlace("南投", "台灣", 23.9609, 120.9718),
+        OfflinePlace("雲林", "台灣", 23.7092, 120.4313),
         OfflinePlace("嘉義", "台灣", 23.4801, 120.4491),
         OfflinePlace("台南", "台灣", 22.9997, 120.2270),
         OfflinePlace("高雄", "台灣", 22.6273, 120.3014),
@@ -51,6 +125,8 @@ object OfflineGeoResolver {
         OfflinePlace("澳門", "澳門", 22.1987, 113.5439),
         OfflinePlace("新加坡", "新加坡", 1.3521, 103.8198),
         OfflinePlace("曼谷", "泰國", 13.7563, 100.5018),
+        OfflinePlace("胡志明市", "越南", 10.8231, 106.6297),
+        OfflinePlace("河內", "越南", 21.0285, 105.8542),
         OfflinePlace("倫敦", "英國", 51.5072, -0.1276),
         OfflinePlace("巴黎", "法國", 48.8566, 2.3522),
         OfflinePlace("紐約", "美國", 40.7128, -74.0060),

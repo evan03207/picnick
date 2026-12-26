@@ -1,7 +1,9 @@
 package com.picnick.app.ui.screens
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -11,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -39,6 +42,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
@@ -49,12 +53,16 @@ import com.picnick.app.ai.DefaultCategories
 import com.picnick.app.data.local.BucketCount
 import com.picnick.app.data.local.CategoryCount
 import com.picnick.app.data.local.SmartAlbumEntity
+import com.picnick.app.domain.EventCapsule
 
 @Composable
 fun AlbumsScreen(
+    eventCapsules: List<EventCapsule>,
     categories: List<CategoryCount>,
     smartAlbums: List<SmartAlbumEntity>,
     buckets: List<BucketCount>,
+    onEventCapsuleClick: (EventCapsule) -> Unit,
+    onRenameEventCapsule: (EventCapsule, String) -> Unit,
     onCategoryClick: (String, String) -> Unit,
     onSmartAlbumClick: (SmartAlbumEntity) -> Unit,
     onSaveSmartAlbum: (id: Long, title: String, query: String, onlyScreenshots: Boolean, onlyWithText: Boolean, cityFilter: String?, scopeName: String, bucketFilter: String?) -> Unit,
@@ -63,12 +71,50 @@ fun AlbumsScreen(
 ) {
     var editingAlbum by remember { mutableStateOf<SmartAlbumEntity?>(null) }
     var showDialog by remember { mutableStateOf(false) }
+    var renamingEvent by remember { mutableStateOf<EventCapsule?>(null) }
+    var eventTitleInput by remember { mutableStateOf("") }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(vertical = 12.dp),
+        contentPadding = PaddingValues(vertical = 12.dp, horizontal = 0.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp)
     ) {
+        // 0. 離線自動偵測「活動與事件膠囊」
+        if (eventCapsules.isNotEmpty()) {
+            item {
+                Column {
+                    Text(
+                        text = "活動與拍攝場次",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.padding(horizontal = 16.dp)
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "自動依連續拍攝時間與地點聚類，點擊鉛筆命名後可直接從搜尋叫出整場。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 16.dp)
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        items(eventCapsules, key = { it.eventKey }) { capsule ->
+                            EventCapsuleCard(
+                                capsule = capsule,
+                                onClick = { onEventCapsuleClick(capsule) },
+                                onRename = {
+                                    renamingEvent = capsule
+                                    eventTitleInput = capsule.title
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // 1. 系統預設智慧主題分類
         item {
             Column {
@@ -96,6 +142,7 @@ fun AlbumsScreen(
                                 title = label,
                                 subtitle = "${cat.count} 張",
                                 coverUri = cat.coverUri,
+                                modifier = Modifier.width(136.dp),
                                 onClick = { onCategoryClick(cat.categoryKey, label) }
                             )
                         }
@@ -166,30 +213,66 @@ fun AlbumsScreen(
             }
         }
 
-        // 3. 裝置原始資料夾
-        item {
-            Column {
+        // 3. 裝置原始資料夾（改為往下排列的 2 欄網格）
+        if (buckets.isNotEmpty()) {
+            item {
                 Text(
                     text = "裝置資料夾",
                     style = MaterialTheme.typography.titleMedium,
                     modifier = Modifier.padding(horizontal = 16.dp)
                 )
-                Spacer(Modifier.height(8.dp))
-                LazyRow(
-                    contentPadding = PaddingValues(horizontal = 16.dp),
+            }
+            val rows = buckets.chunked(2)
+            items(rows.size) { rowIndex ->
+                val pair = rows[rowIndex]
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    items(buckets, key = { it.bucketName }) { bucket ->
+                    pair.forEach { bucket ->
                         AlbumCoverCard(
                             title = bucket.bucketName,
                             subtitle = "${bucket.count} 張",
                             coverUri = bucket.coverUri,
+                            modifier = Modifier.weight(1f),
                             onClick = { onBucketClick(bucket.bucketName) }
                         )
+                    }
+                    if (pair.size == 1) {
+                        Spacer(modifier = Modifier.weight(1f))
                     }
                 }
             }
         }
+    }
+
+    if (renamingEvent != null) {
+        val target = renamingEvent!!
+        AlertDialog(
+            onDismissRequest = { renamingEvent = null },
+            title = { Text("命名這場活動") },
+            text = {
+                OutlinedTextField(
+                    value = eventTitleInput,
+                    onValueChange = { eventTitleInput = it },
+                    label = { Text("活動名稱（例：FF48 外拍、部門聚餐）") },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onRenameEventCapsule(target, eventTitleInput)
+                        renamingEvent = null
+                    }
+                ) { Text("儲存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renamingEvent = null }) { Text("取消") }
+            }
+        )
     }
 
     if (showDialog) {
@@ -215,16 +298,81 @@ fun AlbumsScreen(
 }
 
 @Composable
+private fun EventCapsuleCard(
+    capsule: EventCapsule,
+    onClick: () -> Unit,
+    onRename: () -> Unit
+) {
+    val context = LocalContext.current
+    val req = remember(capsule.coverUri) {
+        ImageRequest.Builder(context)
+            .data(capsule.coverUri)
+            .size(256)
+            .crossfade(false)
+            .build()
+    }
+    Card(
+        modifier = Modifier
+            .width(172.dp)
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(14.dp)
+    ) {
+        Column {
+            Box {
+                AsyncImage(
+                    model = req,
+                    contentDescription = capsule.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(112.dp)
+                        .clip(RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp))
+                )
+                IconButton(
+                    onClick = onRename,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(4.dp)
+                        .size(28.dp)
+                        .background(Color(0x99000000), RoundedCornerShape(14.dp))
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Edit,
+                        contentDescription = "命名活動",
+                        tint = Color.White,
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+            }
+            Column(modifier = Modifier.padding(10.dp)) {
+                Text(
+                    text = capsule.title,
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "${capsule.dateLabel} · ${capsule.photoCount} 張",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun AlbumCoverCard(
     title: String,
     subtitle: String,
     coverUri: String,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     Card(
-        modifier = Modifier
-            .width(136.dp)
-            .clickable(onClick = onClick),
+        modifier = modifier.clickable(onClick = onClick),
         shape = RoundedCornerShape(14.dp)
     ) {
         val context = LocalContext.current

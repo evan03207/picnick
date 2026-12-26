@@ -80,3 +80,12 @@ data class RecentSearchEntity(
     @PrimaryKey val query: String,
     val updatedAtMillis: Long = System.currentTimeMillis()
 )
+
+@Entity(tableName = "event_labels")
+data class EventLabelEntity(
+    @PrimaryKey val eventKey: String,
+    val customTitle: String,
+    val startMillis: Long,
+    val endMillis: Long,
+    val updatedAtMillis: Long = System.currentTimeMillis()
+)
