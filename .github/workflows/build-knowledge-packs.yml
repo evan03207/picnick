@@ -1,0 +1,32 @@
+name: Build & Publish Knowledge Packs
+
+on:
+  schedule:
+    # 每週一 UTC 02:00（台灣時間 10:00）自動建置並更新公開知識包 Release
+    - cron: "0 2 * * 1"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "knowledge_packs/sources/**"
+      - "scripts/build_knowledge_packs.py"
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build manifest and validate JSON packs
+        run: python scripts/build_knowledge_packs.py
+      - name: Upload to knowledge-latest release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: knowledge-latest
+          name: Picnick Knowledge Packs (Latest)
+          files: dist/knowledge/*

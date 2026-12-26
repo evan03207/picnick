@@ -32,6 +32,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -43,6 +44,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.picnick.app.ui.PicnickViewModel
@@ -108,6 +112,17 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
         if (granted) vm.onPermissionGranted()
     }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, granted) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && granted) {
+                vm.onAppResumed()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     if (!granted) {
         Column(
             modifier = Modifier.fillMaxSize().padding(28.dp),
@@ -150,7 +165,9 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
             photo = photo,
             onBack = { selectedPhotoId = null },
             onToggleFavorite = vm::toggleFavorite,
-            onDelete = { target -> vm.deletePhoto(target) { selectedPhotoId = null } }
+            onDeletedConfirmed = { deletedId ->
+                vm.removeDeletedPhotoFromIndex(deletedId) { selectedPhotoId = null }
+            }
         )
         return
     }

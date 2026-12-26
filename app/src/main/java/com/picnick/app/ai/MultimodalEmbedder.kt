@@ -39,6 +39,7 @@ object DefaultCategories {
 
 interface MultimodalEmbedder {
     val isReady: Boolean
+    val config: ModelConfig
     suspend fun ensureLoaded(): Boolean
     suspend fun encodeImage(bitmap: Bitmap): FloatArray?
     suspend fun encodeText(query: String): FloatArray?
@@ -59,6 +60,11 @@ class OnnxMultimodalEmbedder(
     private var textSession: OrtSession? = null
     private var vocabMap: Map<String, Long> = emptyMap()
     private var categoryPrototypes: Map<String, FloatArray> = emptyMap()
+    private var t2sConverter: TradToSimpConverter = TradToSimpConverter()
+
+    @Volatile
+    override var config: ModelConfig = ModelConfig()
+        private set
 
     override val isReady: Boolean
         get() = visionSession != null && textSession != null
@@ -70,6 +76,8 @@ class OnnxMultimodalEmbedder(
         loadMutex.withLock {
             if (isReady) return@withContext true
             try {
+                config = modelManager.loadModelConfig()
+                t2sConverter = TradToSimpConverter(modelManager.tradToSimpFile)
                 val options = OrtSession.SessionOptions().apply {
                     setIntraOpNumThreads(4)
                     setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
@@ -91,13 +99,14 @@ class OnnxMultimodalEmbedder(
     override suspend fun encodeImage(bitmap: Bitmap): FloatArray? = withContext(Dispatchers.Default) {
         if (!ensureLoaded()) return@withContext null
         val session = visionSession ?: return@withContext null
+        val cfg = config
 
-        val resized = Bitmap.createScaledBitmap(bitmap, IMAGE_SIZE, IMAGE_SIZE, true)
-        val inputBuffer = bitmapToChwFloatBuffer(resized)
+        val resized = Bitmap.createScaledBitmap(bitmap, cfg.imageSize, cfg.imageSize, true)
+        val inputBuffer = bitmapToChwFloatBuffer(resized, cfg)
         if (resized !== bitmap) resized.recycle()
 
         val inputName = session.inputNames.first()
-        val shape = longArrayOf(1, 3, IMAGE_SIZE.toLong(), IMAGE_SIZE.toLong())
+        val shape = longArrayOf(1, 3, cfg.imageSize.toLong(), cfg.imageSize.toLong())
         OnnxTensor.createTensor(env, inputBuffer, shape).use { tensor ->
             session.run(mapOf(inputName to tensor)).use { result ->
                 val raw = extractFloatArray(result[0].value) ?: return@withContext null
@@ -109,10 +118,12 @@ class OnnxMultimodalEmbedder(
     override suspend fun encodeText(query: String): FloatArray? = withContext(Dispatchers.Default) {
         if (query.isBlank() || !ensureLoaded()) return@withContext null
         val session = textSession ?: return@withContext null
+        val cfg = config
+        val preparedText = if (cfg.convertTraditionalToSimplified) t2sConverter.convert(query) else query
 
-        val (ids, mask) = tokenize(query)
+        val (ids, mask) = tokenize(preparedText, cfg.maxTextTokens)
         val inputNames = session.inputNames.toList()
-        val shape = longArrayOf(1, MAX_TEXT_TOKENS.toLong())
+        val shape = longArrayOf(1, cfg.maxTextTokens.toLong())
 
         val idTensor = OnnxTensor.createTensor(env, LongBuffer.wrap(ids), shape)
         val maskTensor = if (inputNames.size >= 2) {
@@ -153,7 +164,7 @@ class OnnxMultimodalEmbedder(
                 bestKey = key
             }
         }
-        return if (bestKey != null && bestScore >= MIN_CATEGORY_SCORE) {
+        return if (bestKey != null && bestScore >= config.minCategoryScore) {
             bestKey to bestScore
         } else {
             null
@@ -188,13 +199,13 @@ class OnnxMultimodalEmbedder(
     /**
      * 基礎 WordPiece / CJK 字元分詞器（相容常見 BERT/Chinese-CLIP 詞表）。
      */
-    private fun tokenize(text: String): Pair<LongArray, LongArray> {
+    private fun tokenize(text: String, maxTokens: Int): Pair<LongArray, LongArray> {
         val clsId = vocabMap["[CLS]"] ?: vocabMap["<s>"] ?: 101L
         val sepId = vocabMap["[SEP]"] ?: vocabMap["</s>"] ?: 102L
         val unkId = vocabMap["[UNK]"] ?: vocabMap["<unk>"] ?: 100L
         val padId = vocabMap["[PAD]"] ?: vocabMap["<pad>"] ?: 0L
 
-        val tokens = ArrayList<Long>(MAX_TEXT_TOKENS)
+        val tokens = ArrayList<Long>(maxTokens)
         tokens.add(clsId)
 
         val cleaned = text.trim().lowercase()
@@ -208,7 +219,7 @@ class OnnxMultimodalEmbedder(
                 return
             }
             var start = 0
-            while (start < word.length && tokens.size < MAX_TEXT_TOKENS - 1) {
+            while (start < word.length && tokens.size < maxTokens - 1) {
                 var end = word.length
                 var matched: Long? = null
                 while (start < end) {
@@ -231,7 +242,7 @@ class OnnxMultimodalEmbedder(
         }
 
         for (ch in cleaned) {
-            if (tokens.size >= MAX_TEXT_TOKENS - 1) break
+            if (tokens.size >= maxTokens - 1) break
             when {
                 ch.isWhitespace() -> flushLatin()
                 ch.code in 0x4E00..0x9FFF || ch.code in 0x3400..0x4DBF -> {
@@ -245,9 +256,9 @@ class OnnxMultimodalEmbedder(
         flushLatin()
         tokens.add(sepId)
 
-        val ids = LongArray(MAX_TEXT_TOKENS) { padId }
-        val mask = LongArray(MAX_TEXT_TOKENS) { 0L }
-        val count = minOf(tokens.size, MAX_TEXT_TOKENS)
+        val ids = LongArray(maxTokens) { padId }
+        val mask = LongArray(maxTokens) { 0L }
+        val count = minOf(tokens.size, maxTokens)
         for (i in 0 until count) {
             ids[i] = tokens[i]
             mask[i] = 1L
@@ -255,20 +266,21 @@ class OnnxMultimodalEmbedder(
         return ids to mask
     }
 
-    private fun bitmapToChwFloatBuffer(bitmap: Bitmap): FloatBuffer {
-        val pixels = IntArray(IMAGE_SIZE * IMAGE_SIZE)
-        bitmap.getPixels(pixels, 0, IMAGE_SIZE, 0, 0, IMAGE_SIZE, IMAGE_SIZE)
-        val buffer = FloatBuffer.allocate(3 * IMAGE_SIZE * IMAGE_SIZE)
-        val planeSize = IMAGE_SIZE * IMAGE_SIZE
+    private fun bitmapToChwFloatBuffer(bitmap: Bitmap, cfg: ModelConfig): FloatBuffer {
+        val size = cfg.imageSize
+        val pixels = IntArray(size * size)
+        bitmap.getPixels(pixels, 0, size, 0, 0, size, size)
+        val buffer = FloatBuffer.allocate(3 * size * size)
+        val planeSize = size * size
 
         for (i in pixels.indices) {
             val p = pixels[i]
             val r = ((p shr 16) and 0xFF) / 255f
             val g = ((p shr 8) and 0xFF) / 255f
             val b = (p and 0xFF) / 255f
-            buffer.put(i, (r - MEAN_R) / STD_R)
-            buffer.put(planeSize + i, (g - MEAN_G) / STD_G)
-            buffer.put(planeSize * 2 + i, (b - MEAN_B) / STD_B)
+            buffer.put(i, (r - cfg.meanR) / cfg.stdR)
+            buffer.put(planeSize + i, (g - cfg.meanG) / cfg.stdG)
+            buffer.put(planeSize * 2 + i, (b - cfg.meanB) / cfg.stdB)
         }
         buffer.rewind()
         return buffer
@@ -278,19 +290,5 @@ class OnnxMultimodalEmbedder(
         is FloatArray -> value
         is Array<*> -> (value.firstOrNull() as? FloatArray)
         else -> null
-    }
-
-    companion object {
-        private const val IMAGE_SIZE = 224
-        private const val MAX_TEXT_TOKENS = 64
-        private const val MIN_CATEGORY_SCORE = 0.18f
-
-        // CLIP / SigLIP 標準化參數
-        private const val MEAN_R = 0.48145466f
-        private const val MEAN_G = 0.4578275f
-        private const val MEAN_B = 0.40821073f
-        private const val STD_R = 0.26862954f
-        private const val STD_G = 0.26130258f
-        private const val STD_B = 0.27577711f
     }
 }

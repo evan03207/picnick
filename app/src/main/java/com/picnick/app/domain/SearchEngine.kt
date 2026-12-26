@@ -175,16 +175,29 @@ class HybridSearchEngine(
             }
         }
 
-        // 3. 端側多模態語意向量檢索（若有剩餘語意詞，或未命中任何知識推斷時使用全文）
+        // 3. 端側多模態語意向量檢索（搭配模型設定門檻＋相對最高分截斷以減少長尾雜訊）
         val semanticTarget = if (parsed.hasInferences) parsed.residualQuery else query
         if (semanticTarget.isNotBlank()) {
             val queryVector = embedder.encodeText(semanticTarget)
             if (queryVector != null) {
+                val cfg = embedder.config
+                val threshold = maxOf(filter.minSimilarity, cfg.minSimilarity)
+                val semanticHits = ArrayList<Pair<Long, Float>>()
+                var maxSemantic = 0f
+
                 for (photo in candidates) {
                     val bytes = photo.embedding ?: continue
                     val sim = EmbeddingCodec.cosineSimilarity(queryVector, bytes)
-                    if (sim >= filter.minSimilarity) {
-                        val entry = scored.getOrPut(photo.mediaId) { MutableScore() }
+                    if (sim >= threshold) {
+                        semanticHits.add(photo.mediaId to sim)
+                        if (sim > maxSemantic) maxSemantic = sim
+                    }
+                }
+
+                val relativeCutoff = maxOf(threshold, maxSemantic * cfg.relativeScoreRatio)
+                for ((mediaId, sim) in semanticHits) {
+                    if (sim >= relativeCutoff) {
+                        val entry = scored.getOrPut(mediaId) { MutableScore() }
                         entry.semanticScore = sim
                     }
                 }

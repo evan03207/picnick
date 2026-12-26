@@ -229,12 +229,19 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun deletePhoto(photo: PhotoEntity, onDone: () -> Unit) {
+    fun onAppResumed() {
         viewModelScope.launch {
-            runCatching {
-                appContext.contentResolver.delete(Uri.parse(photo.contentUri), null, null)
+            container.mediaStoreScanner.syncMediaStore()
+            val prefs = container.preferences.preferences.first()
+            if (!prefs.isIndexingPaused) {
+                IndexCoordinator.enqueueQuickStart(appContext, limit = 30)
             }
-            container.photoDao.deleteById(photo.mediaId)
+        }
+    }
+
+    fun removeDeletedPhotoFromIndex(mediaId: Long, onDone: () -> Unit) {
+        viewModelScope.launch {
+            container.photoDao.deleteById(mediaId)
             onDone()
         }
     }
@@ -275,7 +282,11 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             val result = container.modelManager.downloadAllModels()
             if (result.isSuccess) {
-                container.embedder.ensureLoaded()
+                val loaded = container.embedder.ensureLoaded()
+                if (loaded && !indexingPrefs.value.isIndexingPaused) {
+                    // 下載完模型後自動補算先前僅做過 OCR 的照片向量
+                    IndexCoordinator.enqueueQuickStart(appContext, limit = 500)
+                }
             }
         }
     }

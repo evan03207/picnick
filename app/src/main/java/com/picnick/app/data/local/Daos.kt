@@ -20,7 +20,8 @@ data class BucketCount(
 
 data class IndexProgressStats(
     val totalCount: Int,
-    val indexedCount: Int
+    val indexedCount: Int,
+    val embeddedCount: Int = 0
 )
 
 data class PhotoEmbeddingRow(
@@ -55,7 +56,26 @@ interface PhotoDao {
     )
     suspend fun getUnindexedRecent(limit: Int): List<PhotoEntity>
 
-    @Query("SELECT COUNT(*) AS totalCount, SUM(CASE WHEN indexedAtMillis > 0 THEN 1 ELSE 0 END) AS indexedCount FROM photos")
+    @Query(
+        """
+        SELECT * FROM photos
+        WHERE indexedAtMillis > 0
+          AND (embedding IS NULL OR embeddingVersion < :targetVersion)
+          AND indexErrorCount < 3
+        ORDER BY dateTakenMillis DESC
+        LIMIT :limit
+        """
+    )
+    suspend fun getPhotosNeedingEmbedding(targetVersion: Int, limit: Int): List<PhotoEntity>
+
+    @Query(
+        """
+        SELECT COUNT(*) AS totalCount,
+               COALESCE(SUM(CASE WHEN indexedAtMillis > 0 THEN 1 ELSE 0 END), 0) AS indexedCount,
+               COALESCE(SUM(CASE WHEN embedding IS NOT NULL THEN 1 ELSE 0 END), 0) AS embeddedCount
+        FROM photos
+        """
+    )
     fun observeIndexStats(): Flow<IndexProgressStats>
 
     @Query("SELECT mediaId, embedding FROM photos WHERE embedding IS NOT NULL")
@@ -144,6 +164,7 @@ interface PhotoDao {
             categoryKey = :categoryKey,
             categoryScore = :categoryScore,
             embedding = :embedding,
+            embeddingVersion = :embeddingVersion,
             latitude = :latitude,
             longitude = :longitude,
             cityName = :cityName,
@@ -160,11 +181,31 @@ interface PhotoDao {
         categoryKey: String?,
         categoryScore: Float,
         embedding: ByteArray?,
+        embeddingVersion: Int,
         latitude: Double?,
         longitude: Double?,
         cityName: String?,
         countryName: String?,
         indexedAtMillis: Long
+    )
+
+    @Query(
+        """
+        UPDATE photos
+        SET embedding = :embedding,
+            embeddingVersion = :embeddingVersion,
+            categoryKey = COALESCE(:categoryKey, categoryKey),
+            categoryScore = CASE WHEN :categoryKey IS NOT NULL THEN :categoryScore ELSE categoryScore END,
+            indexErrorCount = 0
+        WHERE mediaId = :mediaId
+        """
+    )
+    suspend fun updateEmbeddingBackfill(
+        mediaId: Long,
+        embedding: ByteArray,
+        embeddingVersion: Int,
+        categoryKey: String?,
+        categoryScore: Float
     )
 
     @Query("UPDATE photos SET indexErrorCount = indexErrorCount + 1 WHERE mediaId = :mediaId")

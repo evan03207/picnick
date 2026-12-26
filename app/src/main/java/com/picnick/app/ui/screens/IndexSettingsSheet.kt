@@ -63,8 +63,13 @@ fun IndexSettingsSheet(
             // 索引進度區塊
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
-                    text = "索引進度：${stats.indexedCount} / ${stats.totalCount} 張（${(progress * 100).toInt()}%）",
+                    text = "OCR 與基礎索引：${stats.indexedCount} / ${stats.totalCount} 張（${(progress * 100).toInt()}%）",
                     style = MaterialTheme.typography.titleSmall
+                )
+                Text(
+                    text = "語意向量索引：${stats.embeddedCount} / ${stats.totalCount} 張",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {

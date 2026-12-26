@@ -1,7 +1,14 @@
 package com.picnick.app.ui.screens
 
+import android.app.Activity
+import android.app.RecoverableSecurityException
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -64,7 +71,7 @@ fun PhotoDetailScreen(
     photo: PhotoEntity?,
     onBack: () -> Unit,
     onToggleFavorite: (PhotoEntity) -> Unit,
-    onDelete: (PhotoEntity) -> Unit
+    onDeletedConfirmed: (Long) -> Unit
 ) {
     if (photo == null) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -79,6 +86,36 @@ fun PhotoDetailScreen(
     var offset by remember { mutableStateOf(Offset.Zero) }
     var showInfoSheet by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+
+    val deleteLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                runCatching { context.contentResolver.delete(Uri.parse(photo.contentUri), null, null) }
+            }
+            onDeletedConfirmed(photo.mediaId)
+        }
+    }
+
+    fun requestSystemDelete() {
+        val uri = Uri.parse(photo.contentUri)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val pendingIntent = MediaStore.createDeleteRequest(context.contentResolver, listOf(uri))
+            deleteLauncher.launch(IntentSenderRequest.Builder(pendingIntent.intentSender).build())
+        } else {
+            try {
+                val deleted = context.contentResolver.delete(uri, null, null)
+                if (deleted > 0) onDeletedConfirmed(photo.mediaId)
+            } catch (e: SecurityException) {
+                val recoverable = e as? RecoverableSecurityException
+                if (recoverable != null) {
+                    val sender = recoverable.userAction.actionIntent.intentSender
+                    deleteLauncher.launch(IntentSenderRequest.Builder(sender).build())
+                }
+            }
+        }
+    }
 
     Scaffold(
         containerColor = Color.Black,
@@ -213,7 +250,7 @@ fun PhotoDetailScreen(
             confirmButton = {
                 TextButton(onClick = {
                     showDeleteConfirm = false
-                    onDelete(photo)
+                    requestSystemDelete()
                 }) { Text("刪除") }
             },
             dismissButton = {

@@ -44,9 +44,11 @@ class PhotoIndexWorker(
         }
 
         container.mediaStoreScanner.syncMediaStore()
-        container.embedder.ensureLoaded()
+        val modelReady = container.embedder.ensureLoaded()
+        val modelVersion = if (modelReady) container.embedder.config.version else 0
 
         var processed = 0
+        // 階段 A：針對尚未做過 OCR/EXIF 的照片執行完整索引
         while (processed < maxCount && !isStopped) {
             if (container.preferences.preferences.first().isIndexingPaused) break
 
@@ -65,7 +67,7 @@ class PhotoIndexWorker(
 
                     val ocrText = container.ocrEngine.recognizeText(bitmap)
                     val ocrTokens = CjkTextTokenizer.buildSearchTokens(ocrText)
-                    val rawEmbedding = container.embedder.encodeImage(bitmap)
+                    val rawEmbedding = if (modelReady) container.embedder.encodeImage(bitmap) else null
                     bitmap.recycle()
 
                     val encodedEmbedding = rawEmbedding?.let { EmbeddingCodec.encode(it) }
@@ -86,6 +88,7 @@ class PhotoIndexWorker(
                         categoryKey = categoryPair?.first,
                         categoryScore = categoryPair?.second ?: 0f,
                         embedding = encodedEmbedding,
+                        embeddingVersion = if (encodedEmbedding != null) modelVersion else 0,
                         latitude = location?.lat,
                         longitude = location?.lon,
                         cityName = place?.cityName,
@@ -100,6 +103,50 @@ class PhotoIndexWorker(
                     }
                 } catch (_: Throwable) {
                     container.photoDao.incrementIndexError(photo.mediaId)
+                }
+            }
+        }
+
+        // 階段 B：若模型已就緒，針對「先前已完成 OCR 但尚未算向量（或模型升版）」的照片只補算向量
+        if (modelReady) {
+            while (processed < maxCount && !isStopped) {
+                if (container.preferences.preferences.first().isIndexingPaused) break
+                val batchLimit = minOf(BATCH_SIZE, maxCount - processed)
+                val backfillBatch = container.photoDao.getPhotosNeedingEmbedding(modelVersion, batchLimit)
+                if (backfillBatch.isEmpty()) break
+
+                for (photo in backfillBatch) {
+                    if (isStopped || container.preferences.preferences.first().isIndexingPaused) break
+                    try {
+                        val bitmap = container.mediaStoreScanner.decodeSampledBitmap(
+                            photo.contentUri,
+                            maxDimension = container.embedder.config.imageSize * 2
+                        )
+                        if (bitmap == null) {
+                            container.photoDao.incrementIndexError(photo.mediaId)
+                            continue
+                        }
+                        val rawEmbedding = container.embedder.encodeImage(bitmap)
+                        bitmap.recycle()
+                        if (rawEmbedding != null) {
+                            val encoded = EmbeddingCodec.encode(rawEmbedding)
+                            val categoryPair = if (photo.isScreenshot) {
+                                "screenshot" to 1.0f
+                            } else {
+                                container.embedder.classifyImageEmbedding(rawEmbedding)
+                            }
+                            container.photoDao.updateEmbeddingBackfill(
+                                mediaId = photo.mediaId,
+                                embedding = encoded,
+                                embeddingVersion = modelVersion,
+                                categoryKey = categoryPair?.first,
+                                categoryScore = categoryPair?.second ?: 0f
+                            )
+                        }
+                        processed++
+                    } catch (_: Throwable) {
+                        container.photoDao.incrementIndexError(photo.mediaId)
+                    }
                 }
             }
         }

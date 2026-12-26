@@ -20,7 +20,7 @@ import java.util.concurrent.TimeUnit
  * 全程不上傳任何用戶照片、GPS 或搜尋紀錄。
  */
 class KnowledgePackManager(
-    context: Context,
+    private val context: Context,
     private val manifestUrl: String = DEFAULT_MANIFEST_URL
 ) {
     private val packDir = File(context.filesDir, "knowledge_packs").apply { mkdirs() }
@@ -82,29 +82,43 @@ class KnowledgePackManager(
 
     private fun loadSnapshotFromDisk(): KnowledgeSnapshot {
         val versions = readInstalledVersions()
-        val venues = mutableListOf<VenueEntry>()
-        val events = mutableListOf<PublicEventEntry>()
-        val holidays = mutableListOf<HolidayEntry>()
+        val venuesById = LinkedHashMap<String, VenueEntry>()
+        val eventsById = LinkedHashMap<String, PublicEventEntry>()
+        val holidaysById = LinkedHashMap<String, HolidayEntry>()
 
-        packDir.listFiles()
-            ?.filter { it.isFile && it.extension == "json" && it.name != versionFile.name }
-            ?.forEach { file ->
-                runCatching {
-                    val root = JSONObject(file.readText())
-                    when (KnowledgePackType.fromWire(root.optString("type"))) {
-                        KnowledgePackType.VENUES -> venues += parseVenues(root.optJSONArray("items"))
-                        KnowledgePackType.EVENTS -> events += parseEvents(root.optJSONArray("items"))
-                        KnowledgePackType.HOLIDAYS -> holidays += parseHolidays(root.optJSONArray("items"))
-                        null -> Unit
+        fun ingestJson(rawText: String) {
+            runCatching {
+                val root = JSONObject(rawText)
+                when (KnowledgePackType.fromWire(root.optString("type"))) {
+                    KnowledgePackType.VENUES -> parseVenues(root.optJSONArray("items")).forEach { venuesById[it.id] = it }
+                    KnowledgePackType.EVENTS -> parseEvents(root.optJSONArray("items")).forEach { eventsById[it.id] = it }
+                    KnowledgePackType.HOLIDAYS -> parseHolidays(root.optJSONArray("items")).forEach { holidaysById[it.id] = it }
+                    null -> Unit
+                }
+            }
+        }
+
+        // 1. 先載入 APK 內建的出廠種子包（離線冷啟動即有基本節日／地標推斷能力）
+        runCatching {
+            context.assets.list("knowledge_seed")?.forEach { name ->
+                if (name.endsWith(".json")) {
+                    context.assets.open("knowledge_seed/$name").bufferedReader().use { reader ->
+                        ingestJson(reader.readText())
                     }
                 }
             }
+        }
+
+        // 2. 再載入已下載的遠端新版知識包，同 ID 自動覆蓋升級
+        packDir.listFiles()
+            ?.filter { it.isFile && it.extension == "json" && it.name != versionFile.name }
+            ?.forEach { file -> ingestJson(file.readText()) }
 
         return KnowledgeSnapshot(
-            venuesById = venues.associateBy { it.id },
-            venues = venues,
-            events = events,
-            holidays = holidays,
+            venuesById = venuesById,
+            venues = venuesById.values.toList(),
+            events = eventsById.values.toList(),
+            holidays = holidaysById.values.toList(),
             installedPackVersions = versions
         )
     }

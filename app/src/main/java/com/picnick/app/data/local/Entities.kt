@@ -12,6 +12,7 @@ import androidx.room.PrimaryKey
         Index(value = ["bucketName"]),
         Index(value = ["categoryKey"]),
         Index(value = ["indexedAtMillis"]),
+        Index(value = ["embeddingVersion"]),
         Index(value = ["cityName"])
     ]
 )
@@ -37,7 +38,9 @@ data class PhotoEntity(
     val categoryScore: Float = 0f,
     /** L2-normalized embedding 以 int16 量化儲存（512 維約 1 KB） */
     val embedding: ByteArray? = null,
-    /** 0 表示尚未由 AI 模型與 OCR 完成索引 */
+    /** 目前向量對應的端側模型版本號；0 表示尚未產生向量 */
+    val embeddingVersion: Int = 0,
+    /** 0 表示尚未完成 OCR 與 EXIF 索引 */
     val indexedAtMillis: Long = 0L,
     val indexErrorCount: Int = 0
 ) {
@@ -48,6 +51,7 @@ data class PhotoEntity(
             dateModifiedSeconds == other.dateModifiedSeconds &&
             isFavorite == other.isFavorite &&
             indexedAtMillis == other.indexedAtMillis &&
+            embeddingVersion == other.embeddingVersion &&
             categoryKey == other.categoryKey &&
             ocrText == other.ocrText
     }

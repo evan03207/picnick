@@ -71,6 +71,10 @@ class ModelManager(private val context: Context) {
     val visionModelFile: File get() = File(modelDir, "vision_encoder_int8.onnx")
     val textModelFile: File get() = File(modelDir, "text_encoder_int8.onnx")
     val vocabFile: File get() = File(modelDir, "vocab.txt")
+    val configFile: File get() = File(modelDir, "model_config.json")
+    val tradToSimpFile: File get() = File(modelDir, "t2s.tsv")
+
+    fun loadModelConfig(): ModelConfig = ModelConfig.loadOrDefault(configFile)
 
     fun isModelReady(): Boolean =
         visionModelFile.exists() && visionModelFile.length() > 0L &&
