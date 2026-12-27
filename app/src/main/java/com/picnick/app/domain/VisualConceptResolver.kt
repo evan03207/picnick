@@ -9,6 +9,12 @@ data class ResolvedSemanticPrompt(
     val usedLexicon: Boolean = false
 )
 
+data class WhitelistPromptEntry(
+    val lexiconNamespace: String,
+    val finalPromptNormalized: String,
+    val rawPrompt: String
+)
+
 /**
  * 離線視覺概念詞表解析器：
  * - 僅針對「單一且無歧義」的完整精準別名進行查詢提示詞對齊（絕不改寫「火車站」「台北跨年」等複合詞）。
@@ -17,6 +23,23 @@ data class ResolvedSemanticPrompt(
  */
 object VisualConceptResolver {
     const val PROMPT_VERSION = 2
+    const val MAX_WHITELIST_PROMPTS = 100
+
+    private val BUILT_IN_CANONICAL_QUERIES = listOf(
+        "人物", "美食", "cosplay", "風景", "貓", "狗", "夜景", "旅遊", "腳踏車"
+    )
+
+    private val BUILT_IN_HIGH_FREQ_ALIASES = listOf(
+        "貓咪", "狗狗", "自拍", "合照", "人像", "人",
+        "食物", "聚餐", "海邊", "日落", "單車",
+        "cat", "dog", "food", "people", "travel", "night"
+    )
+
+    private val BUILT_IN_EXTRA_ALIASES = listOf(
+        "朋友", "person", "portrait", "吃飯", "餐點", "料理", "飲料", "meal",
+        "cos", "coser", "動漫", "角色", "山", "海", "天空", "landscape", "nature",
+        "夜晚", "街景", "建築", "自行車"
+    )
 
     private val NEGATION_MARKERS_ZH = listOf("不是", "不要", "沒有", "不含", "別")
     private val NEGATION_PREFIXES_ZH = listOf("無", "非")
@@ -24,6 +47,56 @@ object VisualConceptResolver {
 
     fun cacheNamespace(snapshot: KnowledgeSnapshot, lexiconEnabled: Boolean): String =
         "v${PROMPT_VERSION}_lex${if (lexiconEnabled) snapshot.visualConceptsVersion else 0}"
+
+    fun buildBuiltInWhitelist(lexiconEnabled: Boolean = true): List<WhitelistPromptEntry> =
+        buildWhitelist(KnowledgeSnapshot(), lexiconEnabled)
+
+    fun buildWhitelist(
+        snapshot: KnowledgeSnapshot,
+        lexiconEnabled: Boolean
+    ): List<WhitelistPromptEntry> {
+        val result = ArrayList<WhitelistPromptEntry>(MAX_WHITELIST_PROMPTS)
+        val seen = HashSet<Pair<String, String>>(MAX_WHITELIST_PROMPTS * 2)
+
+        fun appendQuery(query: String) {
+            if (result.size >= MAX_WHITELIST_PROMPTS) return
+            val resolved = resolve(query, snapshot, lexiconEnabled)
+            val norm = resolved.prompt.trim().lowercase()
+            if (norm.isEmpty()) return
+            val dedupKey = resolved.cacheNamespace to norm
+            if (seen.add(dedupKey)) {
+                result.add(
+                    WhitelistPromptEntry(
+                        lexiconNamespace = resolved.cacheNamespace,
+                        finalPromptNormalized = norm,
+                        rawPrompt = resolved.prompt
+                    )
+                )
+            }
+        }
+
+        // 1. Built-in canonical prompts first, followed by high-frequency built-in aliases in fixed order
+        BUILT_IN_CANONICAL_QUERIES.forEach(::appendQuery)
+        BUILT_IN_HIGH_FREQ_ALIASES.forEach(::appendQuery)
+
+        // 2. Validated non-ambiguous visualConcepts primary/canonical aliases in snapshot order
+        if (lexiconEnabled) {
+            for (entry in snapshot.visualConcepts) {
+                if (result.size >= MAX_WHITELIST_PROMPTS) break
+                if (entry.ambiguous || entry.enCanonical.isBlank()) continue
+                val primaryAlias = entry.zhAliases.firstOrNull { it.isNotBlank() } ?: continue
+                if (collidesWithKnowledgeEntity(primaryAlias, snapshot)) continue
+                appendQuery(primaryAlias)
+            }
+        }
+
+        // 3. Fill remaining capacity (e.g. when lexicon is disabled) with extra built-in aliases
+        if (result.size < MAX_WHITELIST_PROMPTS) {
+            BUILT_IN_EXTRA_ALIASES.forEach(::appendQuery)
+        }
+
+        return result.take(MAX_WHITELIST_PROMPTS)
+    }
 
     fun resolve(
         target: String,

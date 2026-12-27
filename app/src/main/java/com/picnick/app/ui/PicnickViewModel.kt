@@ -1,7 +1,13 @@
 package com.picnick.app.ui
 
 import android.app.Application
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.net.Uri
+import android.os.BatteryManager
+import android.os.Build
+import android.os.PowerManager
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -38,6 +44,7 @@ import com.picnick.app.domain.SearchTelemetryContext
 import com.picnick.app.domain.SearchTelemetrySnapshot
 import com.picnick.app.domain.SearchTimingRecord
 import com.picnick.app.domain.TimeRangeFilter
+import com.picnick.app.domain.VisualConceptResolver
 import com.picnick.app.indexing.IndexCoordinator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -174,11 +181,13 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
 
     internal var elapsedMsProvider: () -> Long = { SystemClock.elapsedRealtime() }
     internal var nanoTimeProvider: () -> Long = { SystemClock.elapsedRealtimeNanos() }
+    internal var prewarmResourceConstrainedProvider: (() -> Boolean)? = null
 
     private var searchJob: Job? = null
     private var stageTimerJob: Job? = null
     private var placeResolveJob: Job? = null
     private var accessSyncJob: Job? = null
+    private var conceptPrewarmJob: Job? = null
     private var currentQuerySeq: Long = 0L
     private var lastRetryAction: (() -> Unit)? = null
     private var lastObservedAccessLevel: MediaAccessLevel? = null
@@ -201,22 +210,69 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
                 container.visualConceptLexiconEnabled = prefs.enableVisualConceptLexicon
                 lastLexiconEnabled = prefs.enableVisualConceptLexicon
                 if (prevLexicon != null && prevLexicon != prefs.enableVisualConceptLexicon) {
-                    container.embedder.clearTextCache()
+                    container.embedder.notifyWhitelistEnvironmentChanged()
                 }
                 _indexingPrefs.value = prefs
                 _prefsReady.value = true
+                if (prevLexicon == null) {
+                    prewarmSearchEngine()
+                }
             }
         }
-        prewarmSearchEngine()
     }
 
     private fun prewarmSearchEngine() {
-        viewModelScope.launch(Dispatchers.IO) {
+        conceptPrewarmJob?.cancel()
+        conceptPrewarmJob = viewModelScope.launch(Dispatchers.IO) {
             if (container.modelManager.isTextReady()) {
-                container.embedder.prewarmForSearch()
+                container.embedder.prewarmConceptCacheFromDisk()
                 container.searchEngine.prewarmEmbeddingCache()
+                val entries = VisualConceptResolver.buildWhitelist(
+                    snapshot = container.knowledgePackManager.snapshot.value,
+                    lexiconEnabled = container.visualConceptLexiconEnabled
+                )
+                container.embedder.prewarmWhitelist(
+                    entries = entries,
+                    shouldPause = { container.foregroundSearchCoordinator.isForegroundSearchActive.value },
+                    isResourceConstrained = { isPrewarmResourceConstrained() }
+                )
             }
         }
+    }
+
+    private fun isPrewarmResourceConstrained(): Boolean {
+        prewarmResourceConstrainedProvider?.let { return it() }
+        val modelDir = container.modelManager.modelDir
+        if (modelDir.exists()) {
+            val freeBytes = runCatching { modelDir.usableSpace }.getOrDefault(Long.MAX_VALUE)
+            if (freeBytes < MIN_PREWARM_FREE_BYTES) return true
+        }
+
+        val powerManager = runCatching {
+            appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        }.getOrNull()
+        if (powerManager?.isPowerSaveMode == true) return true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && powerManager != null) {
+            val thermal = runCatching { powerManager.currentThermalStatus }
+                .getOrDefault(PowerManager.THERMAL_STATUS_NONE)
+            if (thermal >= PowerManager.THERMAL_STATUS_MODERATE) return true
+        }
+
+        val batteryIntent = runCatching {
+            appContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        }.getOrNull()
+        if (batteryIntent != null) {
+            val status = batteryIntent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+            val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                status == BatteryManager.BATTERY_STATUS_FULL
+            val level = batteryIntent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+            val scale = batteryIntent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+            if (!isCharging && level >= 0 && scale > 0) {
+                val pct = (level * 100) / scale
+                if (pct < 20) return true
+            }
+        }
+        return false
     }
 
     fun onPermissionGranted() {
@@ -402,10 +458,11 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     fun setEnableVisualConceptLexicon(enabled: Boolean) {
         container.visualConceptLexiconEnabled = enabled
         lastLexiconEnabled = enabled
-        container.embedder.clearTextCache()
+        container.embedder.notifyWhitelistEnvironmentChanged()
         viewModelScope.launch {
             container.preferences.setEnableVisualConceptLexicon(enabled)
         }
+        prewarmSearchEngine()
         if (_searchState.value.filter.hasActiveConstraints) {
             triggerSearch(debounceMs = 0L)
         }
@@ -1137,8 +1194,22 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun deleteModels() {
-        container.modelManager.deleteModels()
-        _embedderError.value = null
+        val prewarmToCancel = conceptPrewarmJob
+        conceptPrewarmJob = null
+        prewarmToCancel?.cancel()
+        container.embedder.clearPersistentConceptCache()
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { prewarmToCancel?.join() }
+            container.embedder.unloadAllModels()
+            container.modelManager.deleteModels()
+            _embedderError.value = null
+        }
+    }
+
+    fun clearConceptTextCache() {
+        conceptPrewarmJob?.cancel()
+        conceptPrewarmJob = null
+        container.embedder.clearPersistentConceptCache()
     }
 
     fun setAutoUpdateKnowledgePacks(enabled: Boolean) {
@@ -1154,7 +1225,10 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
 
     fun checkKnowledgePackUpdateNow() {
         viewModelScope.launch {
-            container.knowledgePackManager.checkAndUpdate()
+            val res = container.knowledgePackManager.checkAndUpdate()
+            if ((res.getOrNull() ?: 0) > 0) {
+                prewarmSearchEngine()
+            }
         }
     }
 
@@ -1478,5 +1552,9 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
                 container.foregroundSearchCoordinator.endForegroundSearch(seq)
             }
         }
+    }
+
+    companion object {
+        private const val MIN_PREWARM_FREE_BYTES = 64L * 1024L * 1024L
     }
 }

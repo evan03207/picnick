@@ -18,6 +18,7 @@ import com.picnick.app.data.settings.AppPreferences
 import com.picnick.app.domain.ForegroundSearchCoordinator
 import com.picnick.app.domain.HybridSearchEngine
 import com.picnick.app.domain.SearchTelemetryTracker
+import com.picnick.app.domain.VisualConceptResolver
 import com.picnick.app.ui.MediaStoreThumbFetcher
 import com.picnick.app.ui.VisibilityGuardInterceptor
 import com.picnick.app.ui.screens.TimelineGroupCache
@@ -36,13 +37,25 @@ class AppContainer(context: Context) {
     val foregroundSearchCoordinator = ForegroundSearchCoordinator()
     val searchTelemetry = SearchTelemetryTracker()
     val modelManager = ModelManager(appContext)
-    val embedder: MultimodalEmbedder = OnnxMultimodalEmbedder(modelManager)
-    val knowledgePackManager = KnowledgePackManager(
-        context = appContext,
-        onSnapshotUpdated = { embedder.clearTextCache() }
-    )
     @Volatile
     var visualConceptLexiconEnabled: Boolean = true
+    lateinit var knowledgePackManager: KnowledgePackManager
+        private set
+    val embedder: MultimodalEmbedder = OnnxMultimodalEmbedder(
+        modelManager = modelManager,
+        whitelistProvider = {
+            VisualConceptResolver.buildWhitelist(
+                snapshot = knowledgePackManager.snapshot.value,
+                lexiconEnabled = visualConceptLexiconEnabled
+            )
+        }
+    )
+    init {
+        knowledgePackManager = KnowledgePackManager(
+            context = appContext,
+            onSnapshotUpdated = { embedder.notifyWhitelistEnvironmentChanged() }
+        )
+    }
     val ocrEngine = OcrEngine()
     val faceQualityAnalyzer = FaceQualityAnalyzer()
     @Volatile

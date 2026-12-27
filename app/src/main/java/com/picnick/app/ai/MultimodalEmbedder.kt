@@ -10,10 +10,17 @@ import android.os.SystemClock
 import android.util.Half
 import com.picnick.app.data.local.EmbeddingCodec
 import com.picnick.app.domain.SearchTelemetryContext
+import com.picnick.app.domain.VisualConceptResolver
+import com.picnick.app.domain.WhitelistPromptEntry
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import kotlin.coroutines.coroutineContext
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -27,6 +34,7 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.nio.LongBuffer
 import java.nio.ShortBuffer
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class CategoryDefinition(
     val key: String,
@@ -61,11 +69,20 @@ interface MultimodalEmbedder {
     suspend fun ensureVisionLoaded(): Boolean = ensureLoaded()
     suspend fun ensureTextLoaded(): Boolean = ensureLoaded()
     suspend fun prewarmForSearch(): Boolean = ensureTextLoaded()
+    suspend fun prewarmConceptCacheFromDisk(): Boolean = false
+    suspend fun prewarmWhitelist(
+        entries: List<WhitelistPromptEntry>,
+        shouldPause: () -> Boolean = { false },
+        isResourceConstrained: () -> Boolean = { false }
+    ): Int = 0
     suspend fun unloadTextModel() {}
+    suspend fun unloadAllModels() { unloadTextModel() }
     suspend fun encodeImage(bitmap: Bitmap): FloatArray?
     suspend fun encodeText(query: String): FloatArray?
     suspend fun encodeText(query: String, cacheNamespace: String): FloatArray? = encodeText(query)
     fun clearTextCache() {}
+    fun clearPersistentConceptCache() {}
+    fun notifyWhitelistEnvironmentChanged() { clearTextCache() }
     suspend fun classifyImageEmbedding(imageEmbedding: FloatArray): Pair<String, Float>?
 }
 
@@ -78,7 +95,9 @@ interface MultimodalEmbedder {
  */
 class OnnxMultimodalEmbedder @JvmOverloads constructor(
     private val modelManager: ModelManager,
-    private val nanoTimeProvider: () -> Long = { SystemClock.elapsedRealtimeNanos() }
+    private val nanoTimeProvider: () -> Long = { SystemClock.elapsedRealtimeNanos() },
+    private val conceptTextCache: ConceptTextCache = ConceptTextCache(modelManager.conceptTextCacheFile),
+    private val whitelistProvider: () -> List<WhitelistPromptEntry> = { VisualConceptResolver.buildBuiltInWhitelist() }
 ) : MultimodalEmbedder {
 
     private val visionLoadMutex = Mutex()
@@ -87,10 +106,13 @@ class OnnxMultimodalEmbedder @JvmOverloads constructor(
     private val visionRunMutex = Mutex()
     private val textRunMutex = Mutex()
     private val textCacheLock = Any()
+    private val inFlightLock = Any()
+    private val inFlightTextRequests = HashMap<String, CompletableDeferred<FloatArray?>>()
     private val textEmbeddingCache = object : LinkedHashMap<String, FloatArray>(96, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, FloatArray>?): Boolean =
             size > 96
     }
+    private val configRefreshed = AtomicBoolean(false)
 
     private val env: OrtEnvironment by lazy { OrtEnvironment.getEnvironment() }
 
@@ -123,8 +145,37 @@ class OnnxMultimodalEmbedder @JvmOverloads constructor(
     override var lastError: String? = null
         private set
 
+    internal var onEnsureTextLoadedAttempt: (() -> Unit)? = null
+    internal var ensureTextLoadedOverride: (suspend () -> Boolean)? = null
+    internal var textInferenceOverride: (suspend (String) -> FloatArray?)? = null
+
     override val isReady: Boolean
-        get() = visionSession != null || textSession != null
+        get() = visionSession != null || textSession != null || modelManager.isTextReady()
+
+    private fun ensureConfigRefreshed(): ModelConfig {
+        if (!configRefreshed.get()) {
+            val loaded = modelManager.loadModelConfig()
+            config = loaded
+            configRefreshed.set(true)
+            return loaded
+        }
+        return config
+    }
+
+    private fun buildTokenizerStamp(cfg: ModelConfig): String {
+        val tokFile = modelManager.tokenizerFile
+        val len = if (tokFile.exists()) tokFile.length() else 0L
+        val mtime = if (tokFile.exists()) tokFile.lastModified() else 0L
+        return "${len}_${mtime}_${cfg.maxTextTokens}_${cfg.convertTraditionalToSimplified}"
+    }
+
+    private fun buildCacheHeader(cfg: ModelConfig): ConceptTextCache.CacheHeaderKey =
+        ConceptTextCache.CacheHeaderKey(
+            modelVersion = cfg.version,
+            tokenizerStamp = buildTokenizerStamp(cfg),
+            promptVersion = VisualConceptResolver.PROMPT_VERSION,
+            expectedDim = cfg.expectedEmbeddingDim
+        )
 
     /**
      * 確保視覺模型與分類原型向量就緒（供索引啟動與下載完成檢查使用）。
@@ -146,6 +197,7 @@ class OnnxMultimodalEmbedder @JvmOverloads constructor(
             if (visionSession != null) return@withContext true
             try {
                 config = modelManager.loadModelConfig()
+                configRefreshed.set(true)
                 OrtSession.SessionOptions().use { options ->
                     options.setIntraOpNumThreads(4)
                     options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
@@ -163,6 +215,8 @@ class OnnxMultimodalEmbedder @JvmOverloads constructor(
 
     override suspend fun ensureTextLoaded(): Boolean = withContext(Dispatchers.IO) {
         if (textSession != null && tokenizer != null) return@withContext true
+        onEnsureTextLoadedAttempt?.invoke()
+        ensureTextLoadedOverride?.let { return@withContext it.invoke() }
         if (!modelManager.isTextReady()) return@withContext false
 
         val collector = coroutineContext[SearchTelemetryContext]?.collector
@@ -175,6 +229,7 @@ class OnnxMultimodalEmbedder @JvmOverloads constructor(
             collector?.incrementModelReloadCount()
             try {
                 config = modelManager.loadModelConfig()
+                configRefreshed.set(true)
                 if (config.convertTraditionalToSimplified && t2sConverter == null) {
                     t2sConverter = TradToSimpConverter(modelManager.tradToSimpFile)
                 }
@@ -207,6 +262,7 @@ class OnnxMultimodalEmbedder @JvmOverloads constructor(
     /**
      * 釋放文字編碼器與分詞器記憶體，讓批次索引大量照片時僅保留視覺模型與分類原型向量，避免 OOM。
      * 下次語意搜尋呼叫 [encodeText] 時會透過 [ensureTextLoaded] 自動按需重新載入。
+     * 注意：僅清除 RAM 工作階段與 LRU，保留磁碟上已驗證的白名單持久快取 `concept_text_cache_v1.bin`。
      */
     override suspend fun unloadTextModel(): Unit = withContext(Dispatchers.IO) {
         textLoadMutex.withLock {
@@ -220,6 +276,111 @@ class OnnxMultimodalEmbedder @JvmOverloads constructor(
                 }
             }
         }
+    }
+
+    override suspend fun unloadAllModels(): Unit = withContext(Dispatchers.IO) {
+        conceptTextCache.incrementGen()
+        visionLoadMutex.withLock {
+            visionRunMutex.withLock {
+                runCatching { visionSession?.close() }
+                visionSession = null
+                reusablePixels = null
+                reusableImageBuffer = null
+                reusableImageHalfBuffer = null
+                reusableImageSize = 0
+            }
+        }
+        textLoadMutex.withLock {
+            textRunMutex.withLock {
+                runCatching { textSession?.close() }
+                textSession = null
+                tokenizer = null
+                t2sConverter = null
+                synchronized(textCacheLock) {
+                    textEmbeddingCache.clear()
+                }
+            }
+        }
+        prototypeLoadMutex.withLock {
+            categoryPrototypes = emptyMap()
+        }
+        configRefreshed.set(false)
+        conceptTextCache.clearAll(incrementGen = true)
+    }
+
+    override fun clearPersistentConceptCache() {
+        synchronized(textCacheLock) {
+            textEmbeddingCache.clear()
+        }
+        conceptTextCache.clearAll(incrementGen = true)
+    }
+
+    override fun notifyWhitelistEnvironmentChanged() {
+        synchronized(textCacheLock) {
+            textEmbeddingCache.clear()
+        }
+        configRefreshed.set(false)
+        conceptTextCache.incrementGen()
+    }
+
+    override suspend fun prewarmConceptCacheFromDisk(): Boolean = withContext(Dispatchers.IO) {
+        val cfg = ensureConfigRefreshed()
+        val header = buildCacheHeader(cfg)
+        conceptTextCache.loadIntoMemoryIfValid(header)
+    }
+
+    override suspend fun prewarmWhitelist(
+        entries: List<WhitelistPromptEntry>,
+        shouldPause: () -> Boolean,
+        isResourceConstrained: () -> Boolean
+    ): Int = withContext(Dispatchers.IO) {
+        if (!modelManager.isTextReady()) return@withContext 0
+        if (shouldPause() || isResourceConstrained()) return@withContext 0
+
+        val cfg = ensureConfigRefreshed()
+        val header = buildCacheHeader(cfg)
+        conceptTextCache.loadIntoMemoryIfValid(header)
+
+        val capped = entries.take(VisualConceptResolver.MAX_WHITELIST_PROMPTS)
+        val whitelistKeys = capped.map { it.lexiconNamespace to it.finalPromptNormalized }.toSet()
+        val genAtStart = conceptTextCache.currentGen()
+
+        val missing = capped.filter { entry ->
+            conceptTextCache.get(header, entry.lexiconNamespace, entry.finalPromptNormalized) == null
+        }
+        if (missing.isEmpty()) return@withContext 0
+
+        var warmed = 0
+        for (batch in missing.chunked(PREWARM_BATCH_SIZE)) {
+            currentCoroutineContext().ensureActive()
+            if (conceptTextCache.currentGen() != genAtStart) break
+            if (shouldPause() || isResourceConstrained()) break
+
+            val computedBatch = ArrayList<Triple<String, String, FloatArray>>(batch.size)
+            for (entry in batch) {
+                currentCoroutineContext().ensureActive()
+                if (conceptTextCache.currentGen() != genAtStart) break
+                if (shouldPause() || isResourceConstrained()) break
+                if (conceptTextCache.get(header, entry.lexiconNamespace, entry.finalPromptNormalized) != null) continue
+
+                val vec = computeTextEmbeddingViaOnnx(entry.rawPrompt) ?: continue
+                if (conceptTextCache.currentGen() != genAtStart) break
+                synchronized(textCacheLock) {
+                    textEmbeddingCache["${cfg.version}:${entry.lexiconNamespace}:${entry.finalPromptNormalized}"] = vec
+                }
+                computedBatch.add(Triple(entry.lexiconNamespace, entry.finalPromptNormalized, vec))
+            }
+            if (computedBatch.isNotEmpty() && conceptTextCache.currentGen() == genAtStart) {
+                warmed += conceptTextCache.putBatchAndPersist(
+                    header = header,
+                    batch = computedBatch,
+                    whitelistKeys = whitelistKeys,
+                    expectedGen = genAtStart
+                )
+            }
+            yield()
+        }
+        warmed
     }
 
     override suspend fun encodeImage(bitmap: Bitmap): FloatArray? = withContext(Dispatchers.Default) {
@@ -276,17 +437,109 @@ class OnnxMultimodalEmbedder @JvmOverloads constructor(
         val normalizedKey = query.trim().lowercase()
         if (normalizedKey.isEmpty()) return@withContext null
         val collector = coroutineContext[SearchTelemetryContext]?.collector
-        val cacheKey = "${config.version}:$cacheNamespace:$normalizedKey"
-        val cacheLookupStart = nanoTimeProvider()
-        val cached = synchronized(textCacheLock) {
-            textEmbeddingCache[cacheKey]
+        val cfg = ensureConfigRefreshed()
+        val header = buildCacheHeader(cfg)
+        val memCacheKey = "${cfg.version}:$cacheNamespace:$normalizedKey"
+
+        // 1. 記憶體 96 筆 LRU
+        val memLookupStart = nanoTimeProvider()
+        val memCached = synchronized(textCacheLock) {
+            textEmbeddingCache[memCacheKey]
         }
-        collector?.addTextCacheLookupNs(nanoTimeProvider() - cacheLookupStart)
-        if (cached != null) {
+        collector?.addTextCacheLookupNs(nanoTimeProvider() - memLookupStart)
+        if (memCached != null) {
             collector?.recordMemoryCacheHit()
-            return@withContext cached
+            return@withContext memCached
         }
 
+        // 2. 版本化持久白名單概念快取（命中時直接回溫記憶體並返回，絕不載入 270MB 文字模型）
+        val diskLookupStart = nanoTimeProvider()
+        val diskCached = conceptTextCache.get(header, cacheNamespace, normalizedKey)
+        collector?.addTextCacheLookupNs(nanoTimeProvider() - diskLookupStart)
+        if (diskCached != null) {
+            synchronized(textCacheLock) {
+                textEmbeddingCache[memCacheKey] = diskCached
+            }
+            collector?.recordDiskCacheHit()
+            return@withContext diskCached
+        }
+
+        // 3. Single-flight 去重：相同複合鍵並行請求共用單次 ONNX 文字推論
+        val compositeKey = "${cfg.version}:${header.tokenizerStamp}:${header.promptVersion}:$cacheNamespace:$normalizedKey"
+        var isLeader = false
+        val flight = synchronized(inFlightLock) {
+            inFlightTextRequests[compositeKey] ?: CompletableDeferred<FloatArray?>().also {
+                inFlightTextRequests[compositeKey] = it
+                isLeader = true
+            }
+        }
+        if (!isLeader) {
+            return@withContext flight.await()
+        }
+
+        val genAtStart = conceptTextCache.currentGen()
+        try {
+            val recheckedMem = synchronized(textCacheLock) { textEmbeddingCache[memCacheKey] }
+            if (recheckedMem != null) {
+                flight.complete(recheckedMem)
+                return@withContext recheckedMem
+            }
+            val recheckedDisk = conceptTextCache.get(header, cacheNamespace, normalizedKey)
+            if (recheckedDisk != null) {
+                synchronized(textCacheLock) {
+                    textEmbeddingCache[memCacheKey] = recheckedDisk
+                }
+                flight.complete(recheckedDisk)
+                return@withContext recheckedDisk
+            }
+
+            val encoded = computeTextEmbeddingViaOnnx(query)
+            if (encoded != null && conceptTextCache.currentGen() == genAtStart) {
+                synchronized(textCacheLock) {
+                    textEmbeddingCache[memCacheKey] = encoded
+                }
+                val whitelistKeys = whitelistProvider()
+                    .map { it.lexiconNamespace to it.finalPromptNormalized }
+                    .toSet()
+                conceptTextCache.putAndPersistIfWhitelisted(
+                    header = header,
+                    lexiconNamespace = cacheNamespace,
+                    promptNormalized = normalizedKey,
+                    vector = encoded,
+                    whitelistKeys = whitelistKeys,
+                    expectedGen = genAtStart
+                )
+            }
+            flight.complete(encoded)
+            encoded
+        } catch (ce: CancellationException) {
+            flight.complete(null)
+            throw ce
+        } catch (t: Throwable) {
+            lastError = "文字向量推論失敗：${t.message ?: t.javaClass.simpleName}"
+            flight.complete(null)
+            null
+        } finally {
+            synchronized(inFlightLock) {
+                if (inFlightTextRequests[compositeKey] === flight) {
+                    inFlightTextRequests.remove(compositeKey)
+                }
+            }
+        }
+    }
+
+    private suspend fun computeTextEmbeddingViaOnnx(query: String): FloatArray? {
+        val collector = coroutineContext[SearchTelemetryContext]?.collector
+        textInferenceOverride?.let { overrideFn ->
+            if (!ensureTextLoaded()) return null
+            val infStart = nanoTimeProvider()
+            return try {
+                overrideFn(query)
+            } finally {
+                collector?.addTextInferenceNs(nanoTimeProvider() - infStart)
+                collector?.incrementTextInferenceCount()
+            }
+        }
         for (attempt in 0 until 2) {
             var missingModel = false
             try {
@@ -345,23 +598,20 @@ class OnnxMultimodalEmbedder @JvmOverloads constructor(
                     }
                 }
                 if (!missingModel) {
-                    if (encoded != null) {
-                        synchronized(textCacheLock) {
-                            textEmbeddingCache["${config.version}:$cacheNamespace:$normalizedKey"] = encoded
-                        }
-                    }
-                    return@withContext encoded
+                    return encoded
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (t: Throwable) {
                 lastError = "文字向量推論失敗：${t.message ?: t.javaClass.simpleName}"
-                return@withContext null
+                return null
             }
 
             if (attempt == 0 && !ensureTextLoaded()) {
-                return@withContext null
+                return null
             }
         }
-        null
+        return null
     }
 
     override suspend fun classifyImageEmbedding(imageEmbedding: FloatArray): Pair<String, Float>? {
@@ -608,5 +858,6 @@ class OnnxMultimodalEmbedder @JvmOverloads constructor(
 
     companion object {
         private const val PROTOTYPE_CACHE_MAGIC = 0x504E4332 // "PNC2"
+        private const val PREWARM_BATCH_SIZE = 10
     }
 }

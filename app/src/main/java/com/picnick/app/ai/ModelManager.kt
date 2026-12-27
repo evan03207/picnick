@@ -91,6 +91,7 @@ class ModelManager(private val context: Context) {
     val tokenizerFile: File get() = File(modelDir, TOKENIZER_FILE)
     val tokenizerCacheFile: File get() = File(modelDir, TOKENIZER_CACHE_FILE)
     val categoryPrototypesCacheFile: File get() = File(modelDir, "category_prototypes_v2.bin")
+    val conceptTextCacheFile: File get() = File(modelDir, CONCEPT_TEXT_CACHE_FILE)
     val configFile: File get() = File(modelDir, "model_config.json")
     val tradToSimpFile: File get() = File(modelDir, "t2s.tsv")
 
@@ -232,6 +233,7 @@ class ModelManager(private val context: Context) {
                 }
                 add(TOKENIZER_CACHE_FILE)
                 add("category_prototypes_v2.bin")
+                add(CONCEPT_TEXT_CACHE_FILE)
             }
             modelDir.listFiles()?.forEach { file ->
                 val name = file.name
@@ -311,5 +313,6 @@ class ModelManager(private val context: Context) {
         const val TEXT_MODEL_FILE = "text_model_int8.onnx"
         const val TOKENIZER_FILE = "tokenizer.json"
         const val TOKENIZER_CACHE_FILE = "tokenizer_cache_v2.bin"
+        const val CONCEPT_TEXT_CACHE_FILE = "concept_text_cache_v1.bin"
     }
 }

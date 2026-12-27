@@ -62,7 +62,8 @@ fun IndexSettingsSheet(
     hasMediaAccess: Boolean = true,
     onRequestMediaPermission: (() -> Unit)? = null,
     onOpenAppSettings: (() -> Unit)? = null,
-    onSelectSearchDebounceMs: (Long) -> Unit = {}
+    onSelectSearchDebounceMs: (Long) -> Unit = {},
+    onClearConceptTextCache: () -> Unit = {}
 ) {
     val progress = if (stats.totalCount > 0) {
         stats.indexedCount.toFloat() / stats.totalCount.toFloat()
@@ -173,7 +174,10 @@ fun IndexSettingsSheet(
                 }
                 is ModelDownloadState.Ready -> {
                     Text("模型已就緒，目前 100% 離線運作。", style = MaterialTheme.typography.bodySmall)
-                    OutlinedButton(onClick = onDeleteModels) { Text("移除本機模型快取") }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = onClearConceptTextCache) { Text("清除常用詞向量快取") }
+                        OutlinedButton(onClick = onDeleteModels) { Text("移除本機模型快取") }
+                    }
                 }
                 is ModelDownloadState.Error -> {
                     Text(

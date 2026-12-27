@@ -266,7 +266,8 @@ internal fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                     photoPermissionLauncher.launch(photoPermissions)
                 },
                 onOpenAppSettings = ::openAppSystemSettings,
-                onSelectSearchDebounceMs = vm::setSearchDebounceMs
+                onSelectSearchDebounceMs = vm::setSearchDebounceMs,
+                onClearConceptTextCache = vm::clearConceptTextCache
             )
         }
     }
