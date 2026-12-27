@@ -12,9 +12,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         PhotoEntity::class,
         SmartAlbumEntity::class,
         RecentSearchEntity::class,
-        EventLabelEntity::class
+        EventLabelEntity::class,
+        ClutterDismissalEntity::class
     ],
-    version = 7,
+    version = 8,
     exportSchema = true
 )
 abstract class PicnickDatabase : RoomDatabase() {
@@ -22,6 +23,7 @@ abstract class PicnickDatabase : RoomDatabase() {
     abstract fun smartAlbumDao(): SmartAlbumDao
     abstract fun recentSearchDao(): RecentSearchDao
     abstract fun eventLabelDao(): EventLabelDao
+    abstract fun clutterDismissalDao(): ClutterDismissalDao
 
     companion object {
         @Volatile
@@ -85,6 +87,30 @@ abstract class PicnickDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE photos ADD COLUMN fileSizeBytes INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE photos ADD COLUMN manualCategoryKey TEXT")
+                db.execSQL("ALTER TABLE photos ADD COLUMN faceCount INTEGER NOT NULL DEFAULT -1")
+                db.execSQL("ALTER TABLE photos ADD COLUMN qualityScore REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE photos ADD COLUMN blurScore REAL NOT NULL DEFAULT -1.0")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_photos_isFavorite ON photos (isFavorite)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_photos_manualCategoryKey ON photos (manualCategoryKey)")
+                db.execSQL("ALTER TABLE smart_albums ADD COLUMN onlyFavorites INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE smart_albums ADD COLUMN categoryFilter TEXT")
+                db.execSQL("ALTER TABLE event_labels ADD COLUMN coverUri TEXT")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS clutter_dismissals (
+                        mediaId INTEGER NOT NULL PRIMARY KEY,
+                        reasonKey TEXT NOT NULL,
+                        dismissedAtMillis INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: Context): PicnickDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -92,7 +118,13 @@ abstract class PicnickDatabase : RoomDatabase() {
                     PicnickDatabase::class.java,
                     "picnick.db"
                 )
-                    .addMigrations(MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
+                    .addMigrations(
+                        MIGRATION_3_4,
+                        MIGRATION_4_5,
+                        MIGRATION_5_6,
+                        MIGRATION_6_7,
+                        MIGRATION_7_8
+                    )
                     .build()
                     .also { instance = it }
             }

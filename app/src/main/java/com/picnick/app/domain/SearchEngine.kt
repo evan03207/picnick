@@ -8,14 +8,18 @@ import com.picnick.app.data.local.EmbeddingCodec
 import com.picnick.app.data.local.EventLabelDao
 import com.picnick.app.data.local.PhotoDao
 import com.picnick.app.data.local.PhotoEntity
+import com.picnick.app.data.local.PhotoSearchRow
 import com.picnick.app.data.local.PhotoSourceType
 import com.picnick.app.data.local.SmartAlbumEntity
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
+import kotlin.math.sqrt
 
 enum class SearchScope(val label: String) {
     ALL("全部"),
@@ -78,7 +82,7 @@ data class SearchFilter(
     val timeRange: TimeRangeFilter = TimeRangeFilter.ALL,
     val customStartMillis: Long? = null,
     val customEndMillis: Long? = null,
-    val minSimilarity: Float = 0.10f,
+    val minSimilarity: Float = 0.055f,
     val dismissedInferenceKeys: Set<String> = emptySet()
 ) {
     val hasActiveConstraints: Boolean
@@ -118,6 +122,92 @@ class HybridSearchEngine(
     private val knowledgePackManager: KnowledgePackManager,
     private val eventLabelDao: EventLabelDao
 ) {
+    private class EmbeddingMatrix(
+        val version: Int,
+        val dim: Int,
+        val count: Int,
+        val idToIndex: HashMap<Long, Int>,
+        val packedVectors: ShortArray
+    ) {
+        fun dot(query: FloatArray, mediaId: Long): Float? {
+            if (query.size != dim) return null
+            val idx = idToIndex[mediaId] ?: return null
+            val base = idx * dim
+            var sum = 0f
+            for (i in 0 until dim) {
+                sum += query[i] * (packedVectors[base + i] * INV_INT16_SCALE)
+            }
+            return sum
+        }
+    }
+
+    private val matrixMutex = Mutex()
+
+    @Volatile
+    private var cachedMatrix: EmbeddingMatrix? = null
+
+    suspend fun prewarmEmbeddingCache() = withContext(Dispatchers.IO) {
+        val version = embedder.config.version
+        if (version <= 0) return@withContext
+        ensureEmbeddingMatrix(version)
+    }
+
+    private suspend fun ensureEmbeddingMatrix(version: Int): EmbeddingMatrix? {
+        val dbCount = photoDao.countEmbeddedByVersion(version)
+        if (dbCount <= 0) {
+            cachedMatrix = null
+            return null
+        }
+        val current = cachedMatrix
+        if (current != null && current.version == version && current.count == dbCount) {
+            return current
+        }
+        return matrixMutex.withLock {
+            val freshCount = photoDao.countEmbeddedByVersion(version)
+            if (freshCount <= 0) {
+                cachedMatrix = null
+                return@withLock null
+            }
+            val latest = cachedMatrix
+            if (latest != null && latest.version == version && latest.count == freshCount) {
+                return@withLock latest
+            }
+            val rows = photoDao.getEmbeddingsByVersion(version)
+            if (rows.isEmpty()) {
+                cachedMatrix = null
+                return@withLock null
+            }
+            val dim = rows.first().embedding.size / 2
+            if (dim <= 0) {
+                cachedMatrix = null
+                return@withLock null
+            }
+            val validRows = rows.filter { it.embedding.size == dim * 2 }
+            val count = validRows.size
+            val idToIndex = HashMap<Long, Int>((count / 0.75f).toInt() + 16)
+            val packed = ShortArray(count * dim)
+            var outPos = 0
+            validRows.forEachIndexed { rowIdx, row ->
+                idToIndex[row.mediaId] = rowIdx
+                val bytes = row.embedding
+                var byteIdx = 0
+                for (d in 0 until dim) {
+                    val lo = bytes[byteIdx].toInt() and 0xFF
+                    val hi = bytes[byteIdx + 1].toInt() shl 8
+                    packed[outPos++] = (hi or lo).toShort()
+                    byteIdx += 2
+                }
+            }
+            EmbeddingMatrix(
+                version = version,
+                dim = dim,
+                count = count,
+                idToIndex = idToIndex,
+                packedVectors = packed
+            ).also { cachedMatrix = it }
+        }
+    }
+
     suspend fun search(filter: SearchFilter): SearchResponse = withContext(Dispatchers.Default) {
         val syntax = parseDiscordPrefixes(filter.query)
 
@@ -158,7 +248,7 @@ class HybridSearchEngine(
             customEnd = effectiveEnd
         )
 
-        val rawCandidates = photoDao.filterPhotos(
+        val rawCandidates: List<PhotoSearchRow> = photoDao.filterPhotosLite(
             onlyScreenshots = effectiveScreenshots,
             onlyWithText = effectiveWithText,
             cityName = daoCityFilter,
@@ -184,7 +274,7 @@ class HybridSearchEngine(
         }
 
         val residualText = syntax.residualQuery.trim()
-        val parsed = if (effectiveScope == SearchScope.ALL || effectiveScope == SearchScope.EVENT_PLACE) {
+        val parsedBase = if (effectiveScope == SearchScope.ALL || effectiveScope == SearchScope.EVENT_PLACE) {
             OfflineQueryParser.parse(
                 rawQuery = residualText,
                 snapshot = knowledgePackManager.snapshot.value,
@@ -196,15 +286,97 @@ class HybridSearchEngine(
 
         if (residualText.isBlank()) {
             return@withContext SearchResponse(
-                items = candidates.map { SearchResultItem(photo = it, score = 1f, matchReason = "") },
-                parsedQuery = parsed,
+                items = candidates.map { SearchResultItem(photo = it.toLightPhotoEntity(), score = 1f, matchReason = "") },
+                parsedQuery = parsedBase,
                 highlightTerms = emptyList()
             )
         }
 
+        val extraChips = mutableListOf<InferredChip>()
+
+        // Fast-path A：整句精準為來源詞（例如「截圖」「螢幕截圖」），< 5 ms 直接回傳，不走語意模型
+        if (effectiveScope == SearchScope.ALL && effectiveSourceType == null) {
+            val fastSource = QueryIntentDetector.resolveExactSourceType(residualText)
+            if (fastSource != null) {
+                val chipKey = "auto_source_${fastSource.key}"
+                if (chipKey !in filter.dismissedInferenceKeys) {
+                    val matched = candidates.filter { row ->
+                        row.sourceType == fastSource.key ||
+                            (fastSource == PhotoSourceType.SCREENSHOT && row.isScreenshot)
+                    }
+                    extraChips += InferredChip(chipKey, "已直接篩選：${fastSource.label}")
+                    return@withContext SearchResponse(
+                        items = matched.map {
+                            SearchResultItem(
+                                photo = it.toLightPhotoEntity(),
+                                score = 1.0f,
+                                matchReason = fastSource.label
+                            )
+                        },
+                        parsedQuery = parsedBase.copy(chips = parsedBase.chips + extraChips),
+                        highlightTerms = emptyList()
+                    )
+                }
+            }
+        }
+
         val queryTerms = splitExactTerms(
-            if (parsed.hasInferences && parsed.residualQuery.isNotBlank()) parsed.residualQuery else residualText
+            if (parsedBase.hasInferences && parsedBase.residualQuery.isNotBlank()) parsedBase.residualQuery else residualText
         )
+
+        // Fast-path B：偵測純地點查詢或複合「地點 + 內容」查詢（如「雲林」「雲林 美食」）
+        val knownPlaces = rememberKnownPlaces(candidates)
+        var skipSemanticForPurePlace = false
+        var placeStrippedSemanticTarget: String? = null
+        val scored = HashMap<Long, MutableScore>()
+
+        if (effectiveScope == SearchScope.ALL && rawCityOrVenue == null) {
+            val fullPlace = QueryIntentDetector.resolveExactPlace(residualText, knownPlaces)
+            val fullPlaceKey = fullPlace?.let { "auto_loc_$it" }
+            if (fullPlace != null && fullPlaceKey !in filter.dismissedInferenceKeys) {
+                val displayPlace = PlaceNameLocalizer.toChineseLabel(fullPlace).ifBlank { fullPlace }
+                extraChips += InferredChip(fullPlaceKey!!, "📍 地點：$displayPlace")
+                skipSemanticForPurePlace = true
+                for (photo in candidates) {
+                    if (PlaceNameLocalizer.matchesLocation(photo.cityName, fullPlace) ||
+                        PlaceNameLocalizer.matchesLocation(photo.countryName, fullPlace)
+                    ) {
+                        val entry = scored.getOrPut(photo.mediaId) { MutableScore() }
+                        entry.locationScore = maxOf(entry.locationScore, 0.95f)
+                    }
+                }
+            } else if (queryTerms.size >= 2) {
+                val placeTerms = queryTerms.filter { QueryIntentDetector.resolveExactPlace(it, knownPlaces) != null }
+                val contentTerms = queryTerms.filterNot { it in placeTerms }
+                if (placeTerms.isNotEmpty() && contentTerms.isNotEmpty()) {
+                    val activePlaceTerms = placeTerms.filter { "auto_loc_$it" !in filter.dismissedInferenceKeys }
+                    if (activePlaceTerms.isNotEmpty()) {
+                        for (pt in activePlaceTerms) {
+                            val displayPlace = PlaceNameLocalizer.toChineseLabel(pt).ifBlank { pt }
+                            extraChips += InferredChip("auto_loc_$pt", "📍 地點：$displayPlace")
+                        }
+                        for (photo in candidates) {
+                            val hitAllPlaces = activePlaceTerms.all { pt ->
+                                PlaceNameLocalizer.matchesLocation(photo.cityName, pt) ||
+                                    PlaceNameLocalizer.matchesLocation(photo.countryName, pt)
+                            }
+                            if (hitAllPlaces) {
+                                val entry = scored.getOrPut(photo.mediaId) { MutableScore() }
+                                entry.locationScore = maxOf(entry.locationScore, 0.65f)
+                            }
+                        }
+                        placeStrippedSemanticTarget = contentTerms.joinToString(" ")
+                    }
+                }
+            }
+        }
+
+        val parsed = if (extraChips.isNotEmpty()) {
+            parsedBase.copy(chips = parsedBase.chips + extraChips)
+        } else {
+            parsedBase
+        }
+
         val highlightTerms = if (effectiveScope == SearchScope.ALL || effectiveScope == SearchScope.TEXT) {
             queryTerms
         } else {
@@ -212,7 +384,6 @@ class HybridSearchEngine(
         }
 
         val candidateMap = candidates.associateBy { it.mediaId }
-        val scored = HashMap<Long, MutableScore>()
 
         // 0. 使用者自訂命名的「事件膠囊」直接比對（例：搜「FF48外拍」「燒肉局」直接整場叫出）
         if (effectiveScope == SearchScope.ALL || effectiveScope == SearchScope.EVENT_PLACE) {
@@ -262,8 +433,8 @@ class HybridSearchEngine(
 
                 if (timeBoost > 0f || locBoost > 0f) {
                     val entry = scored.getOrPut(photo.mediaId) { MutableScore() }
-                    entry.timeScore = timeBoost
-                    entry.locationScore = locBoost
+                    entry.timeScore = maxOf(entry.timeScore, timeBoost)
+                    entry.locationScore = maxOf(entry.locationScore, locBoost)
                 }
             }
         }
@@ -308,42 +479,69 @@ class HybridSearchEngine(
             }
         }
 
-        // 4. 端側多模態語意向量＋預設分類檢索
-        if (effectiveScope == SearchScope.ALL || effectiveScope == SearchScope.CONTENT) {
-            val semanticTarget = if (parsed.hasInferences) parsed.residualQuery else residualText
+        // 4. 端側多模態語意向量＋預設分類檢索（扁平 ShortArray 記憶體索引 + 多提示詞集成 + 自適應 Z-score 截斷）
+        if (!skipSemanticForPurePlace && (effectiveScope == SearchScope.ALL || effectiveScope == SearchScope.CONTENT)) {
+            val semanticTarget = placeStrippedSemanticTarget
+                ?: if (parsed.hasInferences) parsed.residualQuery else residualText
             if (semanticTarget.isNotBlank()) {
-                // 先比對已歸類主題顯示名稱（獨立欄位 categoryScore，不再硬塞 42% 假語意分數）
+                val semanticTerms = splitExactTerms(semanticTarget)
+                // 先比對已歸類主題顯示名稱（獨立欄位 categoryScore）
                 for (photo in candidates) {
                     val catKey = photo.categoryKey ?: continue
                     val catLabel = DefaultCategories.displayNameFor(catKey)
-                    if (queryTerms.any { catLabel.contains(it, ignoreCase = true) || catKey.equals(it, ignoreCase = true) }) {
+                    if (semanticTerms.any { catLabel.contains(it, ignoreCase = true) || catKey.equals(it, ignoreCase = true) }) {
                         val entry = scored.getOrPut(photo.mediaId) { MutableScore() }
                         entry.categoryScore = maxOf(entry.categoryScore, 0.38f)
                     }
                 }
 
-                val queryVector = embedder.encodeText(semanticTarget)
+                val queryVector = encodeSemanticQuery(semanticTarget)
                 if (queryVector != null) {
                     val cfg = embedder.config
-                    val threshold = maxOf(filter.minSimilarity, cfg.minSimilarity)
-                    val semanticHits = ArrayList<Pair<Long, Float>>()
-                    var maxSemantic = 0f
+                    val matrix = ensureEmbeddingMatrix(cfg.version)
+                    if (matrix != null) {
+                        val threshold = maxOf(filter.minSimilarity, cfg.minSimilarity)
+                        val simIds = LongArray(candidates.size)
+                        val simVals = FloatArray(candidates.size)
+                        var simCount = 0
+                        var maxSemantic = Float.NEGATIVE_INFINITY
+                        var sumSim = 0.0
+                        var sumSq = 0.0
 
-                    for (photo in candidates) {
-                        if (photo.embeddingVersion != cfg.version) continue
-                        val bytes = photo.embedding ?: continue
-                        val sim = EmbeddingCodec.cosineSimilarity(queryVector, bytes)
-                        if (sim >= threshold) {
-                            semanticHits.add(photo.mediaId to sim)
+                        for (photo in candidates) {
+                            if (photo.embeddingVersion != cfg.version) continue
+                            val sim = matrix.dot(queryVector, photo.mediaId) ?: continue
+                            simIds[simCount] = photo.mediaId
+                            simVals[simCount] = sim
+                            simCount++
+                            sumSim += sim
+                            sumSq += (sim * sim).toDouble()
                             if (sim > maxSemantic) maxSemantic = sim
                         }
-                    }
 
-                    val relativeCutoff = maxOf(threshold, maxSemantic * cfg.relativeScoreRatio)
-                    for ((mediaId, sim) in semanticHits) {
-                        if (sim >= relativeCutoff) {
-                            val entry = scored.getOrPut(mediaId) { MutableScore() }
-                            entry.semanticScore = maxOf(entry.semanticScore, sim)
+                        if (simCount > 0 && maxSemantic >= 0.060f) {
+                            val mean = (sumSim / simCount).toFloat()
+                            val variance = (sumSq / simCount - (mean * mean)).coerceAtLeast(0.0)
+                            val std = sqrt(variance).toFloat()
+                            val relativeCutoff = maxSemantic * cfg.relativeScoreRatio
+                            val statisticalCutoff = if (simCount >= 25) {
+                                mean + 1.30f * std
+                            } else {
+                                0f
+                            }
+                            val cutoff = maxOf(threshold, relativeCutoff, statisticalCutoff)
+                            val highCutoff = maxOf(cutoff, maxSemantic * 0.85f)
+
+                            for (i in 0 until simCount) {
+                                val sim = simVals[i]
+                                if (sim >= cutoff) {
+                                    val entry = scored.getOrPut(simIds[i]) { MutableScore() }
+                                    entry.semanticScore = maxOf(entry.semanticScore, sim)
+                                    if (sim >= highCutoff) {
+                                        entry.isHighSemantic = true
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -355,7 +553,7 @@ class HybridSearchEngine(
                 val photo = candidateMap[id] ?: return@mapNotNull null
                 val total = s.ocrScore + s.semanticScore + s.categoryScore + s.timeScore + s.locationScore
                 SearchResultItem(
-                    photo = photo,
+                    photo = photo.toLightPhotoEntity(),
                     score = total,
                     matchReason = buildMatchReason(s),
                     matchedSnippet = s.snippet
@@ -373,11 +571,76 @@ class HybridSearchEngine(
         )
     }
 
+    private fun rememberKnownPlaces(candidates: List<PhotoSearchRow>): Set<String> {
+        val set = HashSet<String>()
+        for (c in candidates) {
+            c.cityName?.takeIf { it.isNotBlank() }?.let { set.add(it) }
+            c.countryName?.takeIf { it.isNotBlank() }?.let { set.add(it) }
+        }
+        return set
+    }
+
+    private suspend fun encodeSemanticQuery(target: String): FloatArray? {
+        val trimmed = target.trim()
+        if (trimmed.isEmpty()) return null
+        val prompts = LinkedHashSet<String>()
+        prompts.add(trimmed)
+
+        val hasCjk = trimmed.any { it.code in 0x3400..0x9FFF }
+        if (hasCjk) {
+            prompts.add("一張${trimmed}的照片")
+        } else {
+            prompts.add("a photo of $trimmed")
+        }
+
+        val lower = trimmed.lowercase()
+        when {
+            lower in setOf("人", "人物", "合照", "人像", "自拍", "朋友", "people", "person", "portrait") -> {
+                prompts.add("a photo of people, person, portrait")
+            }
+            lower in setOf("美食", "食物", "聚餐", "吃飯", "餐點", "料理", "飲料", "food", "meal") -> {
+                prompts.add("delicious food, meal, dining")
+            }
+            lower in setOf("cosplay", "cos", "coser", "動漫", "角色") -> {
+                prompts.add("cosplay costume anime character portrait")
+            }
+            lower in setOf("風景", "山", "海", "海邊", "日落", "天空", "landscape", "nature") -> {
+                prompts.add("scenic landscape nature view")
+            }
+            lower in setOf("貓", "貓咪", "cat") -> {
+                prompts.add("a cute cat")
+            }
+            lower in setOf("狗", "狗狗", "dog") -> {
+                prompts.add("a cute dog")
+            }
+            lower in setOf("夜景", "夜晚", "night") -> {
+                prompts.add("night city lights view")
+            }
+            lower in setOf("旅遊", "街景", "建築", "travel") -> {
+                prompts.add("travel landmark street")
+            }
+        }
+
+        val vectors = prompts.mapNotNull { embedder.encodeText(it) }
+        if (vectors.isEmpty()) return null
+        if (vectors.size == 1) return vectors.first()
+
+        val dim = vectors.first().size
+        val sum = FloatArray(dim)
+        var count = 0
+        for (v in vectors) {
+            if (v.size != dim) continue
+            for (i in 0 until dim) sum[i] += v[i]
+            count++
+        }
+        return if (count > 0) EmbeddingCodec.normalize(sum) else null
+    }
+
     suspend fun evaluateSmartAlbum(album: SmartAlbumEntity): SearchResponse {
         val scope = runCatching { SearchScope.valueOf(album.scopeName) }.getOrDefault(SearchScope.ALL)
         val sourceType = PhotoSourceType.fromKey(album.sourceFilter)
             ?: if (album.onlyScreenshots) PhotoSourceType.SCREENSHOT else null
-        val effectiveMinSimilarity = if (embedder.config.version >= 2 && album.minSimilarity >= 0.25f) {
+        val effectiveMinSimilarity = if (embedder.config.version >= 2 && album.minSimilarity >= 0.095f) {
             embedder.config.minSimilarity
         } else {
             album.minSimilarity
@@ -423,13 +686,13 @@ class HybridSearchEngine(
     ): List<SearchResultItem> = withContext(Dispatchers.Default) {
         val targetVersion = embedder.config.version
         if (anchor.embeddingVersion != targetVersion) return@withContext emptyList()
-        val anchorBytes = anchor.embedding ?: return@withContext emptyList()
+        val anchorBytes = anchor.embedding ?: photoDao.getPhoto(anchor.mediaId)?.embedding ?: return@withContext emptyList()
         val anchorVec = EmbeddingCodec.decode(anchorBytes)
-        val rows = photoDao.getEmbeddingsByVersion(targetVersion)
-        val matches = rows.mapNotNull { row ->
-            if (row.mediaId == anchor.mediaId) return@mapNotNull null
-            val sim = EmbeddingCodec.cosineSimilarity(anchorVec, row.embedding)
-            if (sim >= minCosine) row.mediaId to sim else null
+        val matrix = ensureEmbeddingMatrix(targetVersion) ?: return@withContext emptyList()
+        val matches = matrix.idToIndex.keys.mapNotNull { mediaId ->
+            if (mediaId == anchor.mediaId) return@mapNotNull null
+            val sim = matrix.dot(anchorVec, mediaId) ?: return@mapNotNull null
+            if (sim >= minCosine) mediaId to sim else null
         }.sortedByDescending { it.second }.take(topK)
 
         if (matches.isEmpty()) return@withContext emptyList()
@@ -475,8 +738,8 @@ class HybridSearchEngine(
             if (s.categoryScore > 0f) add("主題相符")
             if (s.semanticScore > 0f) {
                 val label = when {
-                    s.semanticScore >= 0.17f -> "高度相符"
-                    s.semanticScore >= 0.13f -> "內容相符"
+                    s.isHighSemantic || s.semanticScore >= 0.14f -> "高度相符"
+                    s.semanticScore >= 0.095f -> "內容相符"
                     else -> "內容相關"
                 }
                 add(label)
@@ -650,9 +913,14 @@ class HybridSearchEngine(
     private data class MutableScore(
         var ocrScore: Float = 0f,
         var semanticScore: Float = 0f,
+        var isHighSemantic: Boolean = false,
         var categoryScore: Float = 0f,
         var timeScore: Float = 0f,
         var locationScore: Float = 0f,
         var snippet: String = ""
     )
+
+    companion object {
+        private const val INV_INT16_SCALE = 1f / 32767f
+    }
 }

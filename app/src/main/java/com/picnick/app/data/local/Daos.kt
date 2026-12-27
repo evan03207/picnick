@@ -26,7 +26,13 @@ data class SourceCount(
 
 data class CityCount(
     val cityName: String,
-    val count: Int
+    val count: Int,
+    val coverUri: String = ""
+)
+
+data class FavoriteAlbumStats(
+    val count: Int,
+    val coverUri: String?
 )
 
 data class IndexProgressStats(
@@ -42,7 +48,9 @@ data class TimelinePhotoRow(
     val dateTakenMillis: Long,
     val isFavorite: Boolean,
     val width: Int,
-    val height: Int
+    val height: Int,
+    val sourceType: String = PhotoSourceType.CAMERA.key,
+    val isScreenshot: Boolean = false
 )
 
 data class MediaModifiedRow(
@@ -56,7 +64,8 @@ data class MediaSyncRow(
     val sourceType: String,
     val isScreenshot: Boolean,
     val width: Int,
-    val height: Int
+    val height: Int,
+    val fileSizeBytes: Long = 0L
 )
 
 data class EventCandidateRow(
@@ -82,11 +91,72 @@ data class PhotoGpsRow(
     val countryName: String?
 )
 
+data class PhotoSearchRow(
+    val mediaId: Long,
+    val contentUri: String,
+    val displayName: String,
+    val bucketName: String,
+    val dateTakenMillis: Long,
+    val dateModifiedSeconds: Long,
+    val width: Int,
+    val height: Int,
+    val isScreenshot: Boolean,
+    val isFavorite: Boolean,
+    val latitude: Double?,
+    val longitude: Double?,
+    val cityName: String?,
+    val countryName: String?,
+    val ocrText: String,
+    val categoryKey: String?,
+    val categoryScore: Float,
+    val embeddingVersion: Int,
+    val indexedAtMillis: Long,
+    val indexErrorCount: Int,
+    val sourceType: String,
+    val fileSizeBytes: Long,
+    val manualCategoryKey: String?,
+    val faceCount: Int,
+    val qualityScore: Float,
+    val blurScore: Float
+) {
+    fun toLightPhotoEntity(): PhotoEntity = PhotoEntity(
+        mediaId = mediaId,
+        contentUri = contentUri,
+        displayName = displayName,
+        bucketName = bucketName,
+        dateTakenMillis = dateTakenMillis,
+        dateModifiedSeconds = dateModifiedSeconds,
+        width = width,
+        height = height,
+        isScreenshot = isScreenshot,
+        isFavorite = isFavorite,
+        latitude = latitude,
+        longitude = longitude,
+        cityName = cityName,
+        countryName = countryName,
+        ocrText = ocrText,
+        ocrSearchTokens = "",
+        ocrBoxesJson = "",
+        categoryKey = categoryKey,
+        categoryScore = categoryScore,
+        embedding = null,
+        embeddingVersion = embeddingVersion,
+        indexedAtMillis = indexedAtMillis,
+        indexErrorCount = indexErrorCount,
+        sourceType = sourceType,
+        fileSizeBytes = fileSizeBytes,
+        manualCategoryKey = manualCategoryKey,
+        faceCount = faceCount,
+        qualityScore = qualityScore,
+        blurScore = blurScore
+    )
+}
+
 @Dao
 interface PhotoDao {
     @Query(
         """
-        SELECT mediaId, contentUri, displayName, dateTakenMillis, isFavorite, width, height
+        SELECT mediaId, contentUri, displayName, dateTakenMillis, isFavorite, width, height, sourceType, isScreenshot
         FROM photos
         ORDER BY dateTakenMillis DESC
         """
@@ -111,7 +181,7 @@ interface PhotoDao {
     @Query("SELECT mediaId, dateModifiedSeconds FROM photos")
     suspend fun getMediaModifiedRows(): List<MediaModifiedRow>
 
-    @Query("SELECT mediaId, dateModifiedSeconds, sourceType, isScreenshot, width, height FROM photos")
+    @Query("SELECT mediaId, dateModifiedSeconds, sourceType, isScreenshot, width, height, fileSizeBytes FROM photos")
     suspend fun getMediaSyncRows(): List<MediaSyncRow>
 
     @Query("UPDATE photos SET sourceType = :sourceType, isScreenshot = :isScreenshot WHERE mediaId = :mediaId")
@@ -119,6 +189,9 @@ interface PhotoDao {
 
     @Query("UPDATE photos SET width = :width, height = :height WHERE mediaId = :mediaId")
     suspend fun updateDimensions(mediaId: Long, width: Int, height: Int)
+
+    @Query("UPDATE photos SET fileSizeBytes = :fileSizeBytes WHERE mediaId = :mediaId")
+    suspend fun updateFileSize(mediaId: Long, fileSizeBytes: Long)
 
     @Query("SELECT * FROM photos WHERE dateTakenMillis BETWEEN :startMillis AND :endMillis ORDER BY dateTakenMillis ASC")
     suspend fun getPhotosInTimeWindow(startMillis: Long, endMillis: Long): List<PhotoEntity>
@@ -132,6 +205,22 @@ interface PhotoDao {
         """
     )
     suspend fun getPhotosInTimeWindowNoScreenshots(startMillis: Long, endMillis: Long): List<PhotoEntity>
+
+    @Query(
+        """
+        SELECT * FROM photos
+        WHERE dateTakenMillis BETWEEN :startMillis AND :endMillis
+          AND isScreenshot = 0
+        ORDER BY dateTakenMillis ASC
+        """
+    )
+    fun observePhotosInTimeWindowNoScreenshots(startMillis: Long, endMillis: Long): Flow<List<PhotoEntity>>
+
+    @Query("SELECT MIN(dateTakenMillis) FROM photos WHERE isScreenshot = 0")
+    suspend fun getEarliestNonScreenshotMillis(): Long?
+
+    @Query("SELECT * FROM photos ORDER BY dateTakenMillis DESC LIMIT :limit OFFSET :offset")
+    suspend fun getPhotosPaged(limit: Int, offset: Int): List<PhotoEntity>
 
     @Query("SELECT * FROM photos WHERE latitude IS NOT NULL AND longitude IS NOT NULL")
     suspend fun getPhotosWithGps(): List<PhotoEntity>
@@ -217,9 +306,19 @@ interface PhotoDao {
     @Query("SELECT mediaId, embedding FROM photos WHERE embedding IS NOT NULL AND embeddingVersion = :version")
     suspend fun getEmbeddingsByVersion(version: Int): List<PhotoEmbeddingRow>
 
+    @Query("SELECT COUNT(*) FROM photos WHERE indexedAtMillis > 0 AND (embedding IS NULL OR embeddingVersion < :targetVersion) AND indexErrorCount < 3")
+    suspend fun countNeedingEmbedding(targetVersion: Int): Int
+
+    @Query("SELECT COUNT(*) FROM photos WHERE embedding IS NOT NULL AND embeddingVersion = :version")
+    suspend fun countEmbeddedByVersion(version: Int): Int
+
     @Query(
         """
-        SELECT * FROM photos
+        SELECT mediaId, contentUri, displayName, bucketName, dateTakenMillis, dateModifiedSeconds,
+               width, height, isScreenshot, isFavorite, latitude, longitude, cityName, countryName,
+               ocrText, categoryKey, categoryScore, embeddingVersion, indexedAtMillis, indexErrorCount,
+               sourceType, fileSizeBytes, manualCategoryKey, faceCount, qualityScore, blurScore
+        FROM photos
         WHERE (:onlyScreenshots = 0 OR isScreenshot = 1)
           AND (:onlyWithText = 0 OR length(trim(ocrText)) > 0)
           AND (:cityName IS NULL OR cityName LIKE '%' || :cityName || '%' OR countryName LIKE '%' || :cityName || '%')
@@ -231,7 +330,7 @@ interface PhotoDao {
         ORDER BY dateTakenMillis DESC
         """
     )
-    suspend fun filterPhotos(
+    suspend fun filterPhotosLite(
         onlyScreenshots: Boolean = false,
         onlyWithText: Boolean = false,
         cityName: String? = null,
@@ -240,15 +339,59 @@ interface PhotoDao {
         fromMillis: Long? = null,
         toMillis: Long? = null,
         sourceType: String? = null
+    ): List<PhotoSearchRow>
+
+    @Query(
+        """
+        SELECT * FROM photos
+        WHERE (:onlyScreenshots = 0 OR isScreenshot = 1)
+          AND (:onlyWithText = 0 OR length(trim(ocrText)) > 0)
+          AND (:onlyFavorites = 0 OR isFavorite = 1)
+          AND (:cityName IS NULL OR cityName LIKE '%' || :cityName || '%' OR countryName LIKE '%' || :cityName || '%')
+          AND (:bucketName IS NULL OR bucketName = :bucketName)
+          AND (:categoryKey IS NULL OR COALESCE(manualCategoryKey, categoryKey) = :categoryKey)
+          AND (:fromMillis IS NULL OR dateTakenMillis >= :fromMillis)
+          AND (:toMillis IS NULL OR dateTakenMillis <= :toMillis)
+          AND (:sourceType IS NULL OR sourceType = :sourceType)
+          AND (:faceMode IS NULL
+               OR (:faceMode = 'solo' AND faceCount = 1)
+               OR (:faceMode = 'group' AND faceCount >= 2))
+        ORDER BY dateTakenMillis DESC
+        """
+    )
+    suspend fun filterPhotos(
+        onlyScreenshots: Boolean = false,
+        onlyWithText: Boolean = false,
+        cityName: String? = null,
+        bucketName: String? = null,
+        categoryKey: String? = null,
+        fromMillis: Long? = null,
+        toMillis: Long? = null,
+        sourceType: String? = null,
+        onlyFavorites: Boolean = false,
+        faceMode: String? = null
     ): List<PhotoEntity>
 
     @Query(
         """
-        SELECT categoryKey, COUNT(*) AS count,
-               (SELECT contentUri FROM photos p2 WHERE p2.categoryKey = p1.categoryKey ORDER BY dateTakenMillis DESC LIMIT 1) AS coverUri
+        SELECT COUNT(*) AS count,
+               (SELECT contentUri FROM photos WHERE isFavorite = 1 ORDER BY dateTakenMillis DESC LIMIT 1) AS coverUri
+        FROM photos
+        WHERE isFavorite = 1
+        """
+    )
+    fun observeFavoriteStats(): Flow<FavoriteAlbumStats>
+
+    @Query(
+        """
+        SELECT COALESCE(manualCategoryKey, categoryKey) AS categoryKey,
+               COUNT(*) AS count,
+               (SELECT contentUri FROM photos p2
+                WHERE COALESCE(p2.manualCategoryKey, p2.categoryKey) = COALESCE(p1.manualCategoryKey, p1.categoryKey)
+                ORDER BY dateTakenMillis DESC LIMIT 1) AS coverUri
         FROM photos p1
-        WHERE categoryKey IS NOT NULL
-        GROUP BY categoryKey
+        WHERE COALESCE(manualCategoryKey, categoryKey) IS NOT NULL
+        GROUP BY COALESCE(manualCategoryKey, categoryKey)
         ORDER BY count DESC
         """
     )
@@ -281,8 +424,9 @@ interface PhotoDao {
 
     @Query(
         """
-        SELECT cityName, COUNT(*) AS count
-        FROM photos
+        SELECT cityName, COUNT(*) AS count,
+               (SELECT contentUri FROM photos p2 WHERE p2.cityName = p1.cityName ORDER BY dateTakenMillis DESC LIMIT 1) AS coverUri
+        FROM photos p1
         WHERE cityName IS NOT NULL
         GROUP BY cityName
         ORDER BY count DESC, cityName ASC
@@ -308,6 +452,9 @@ interface PhotoDao {
             cityName = :cityName,
             countryName = :countryName,
             indexedAtMillis = :indexedAtMillis,
+            faceCount = :faceCount,
+            blurScore = :blurScore,
+            qualityScore = :qualityScore,
             indexErrorCount = 0
         WHERE mediaId = :mediaId
         """
@@ -325,7 +472,10 @@ interface PhotoDao {
         longitude: Double?,
         cityName: String?,
         countryName: String?,
-        indexedAtMillis: Long
+        indexedAtMillis: Long,
+        faceCount: Int = -1,
+        blurScore: Float = -1f,
+        qualityScore: Float = 0f
     )
 
     @Query(
@@ -347,11 +497,38 @@ interface PhotoDao {
         categoryScore: Float
     )
 
+    @Query("SELECT COUNT(*) FROM photos WHERE indexedAtMillis > 0 AND indexErrorCount < 3 AND (blurScore < 0 OR (isScreenshot = 0 AND faceCount = -1))")
+    suspend fun countPhotosNeedingQualityOrFace(): Int
+
+    @Query(
+        """
+        SELECT * FROM photos
+        WHERE indexedAtMillis > 0
+          AND indexErrorCount < 3
+          AND (blurScore < 0 OR (isScreenshot = 0 AND faceCount = -1))
+        ORDER BY dateTakenMillis DESC
+        LIMIT :limit
+        """
+    )
+    suspend fun getPhotosNeedingQualityOrFace(limit: Int): List<PhotoEntity>
+
+    @Query("UPDATE photos SET faceCount = :faceCount, blurScore = :blurScore, qualityScore = :qualityScore WHERE mediaId = :mediaId")
+    suspend fun updateQualityAndFace(mediaId: Long, faceCount: Int, blurScore: Float, qualityScore: Float)
+
     @Query("UPDATE photos SET indexErrorCount = indexErrorCount + 1 WHERE mediaId = :mediaId")
     suspend fun incrementIndexError(mediaId: Long)
 
     @Query("UPDATE photos SET isFavorite = :isFavorite WHERE mediaId = :mediaId")
     suspend fun setFavorite(mediaId: Long, isFavorite: Boolean)
+
+    @Query("UPDATE photos SET isFavorite = :isFavorite WHERE mediaId IN (:ids)")
+    suspend fun setFavoriteBatch(ids: List<Long>, isFavorite: Boolean)
+
+    @Query("UPDATE photos SET manualCategoryKey = :manualCategoryKey WHERE mediaId = :mediaId")
+    suspend fun setManualCategory(mediaId: Long, manualCategoryKey: String?)
+
+    @Query("UPDATE photos SET manualCategoryKey = :manualCategoryKey WHERE mediaId IN (:ids)")
+    suspend fun setManualCategoryBatch(ids: List<Long>, manualCategoryKey: String?)
 
     @Query("DELETE FROM photos WHERE mediaId IN (:ids)")
     suspend fun deleteByIds(ids: List<Long>)
@@ -398,9 +575,30 @@ interface EventLabelDao {
     @Query("SELECT * FROM event_labels")
     suspend fun getAll(): List<EventLabelEntity>
 
+    @Query("SELECT * FROM event_labels WHERE eventKey = :eventKey LIMIT 1")
+    suspend fun getByKey(eventKey: String): EventLabelEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(label: EventLabelEntity)
 
     @Query("DELETE FROM event_labels WHERE eventKey = :eventKey")
     suspend fun deleteByKey(eventKey: String)
+}
+
+@Dao
+interface ClutterDismissalDao {
+    @Query("SELECT mediaId FROM clutter_dismissals")
+    fun observeDismissedIds(): Flow<List<Long>>
+
+    @Query("SELECT mediaId FROM clutter_dismissals")
+    suspend fun getAllDismissedIds(): List<Long>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun dismissAll(items: List<ClutterDismissalEntity>)
+
+    @Query("DELETE FROM clutter_dismissals WHERE mediaId IN (:ids)")
+    suspend fun deleteByIds(ids: List<Long>)
+
+    @Query("DELETE FROM clutter_dismissals")
+    suspend fun clearAll()
 }

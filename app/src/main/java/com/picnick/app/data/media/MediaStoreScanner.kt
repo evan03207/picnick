@@ -8,9 +8,11 @@ import android.graphics.Matrix
 import android.net.Uri
 import android.provider.MediaStore
 import androidx.exifinterface.media.ExifInterface
+import androidx.room.withTransaction
 import com.picnick.app.data.local.PhotoDao
 import com.picnick.app.data.local.PhotoEntity
 import com.picnick.app.data.local.PhotoSourceType
+import com.picnick.app.data.local.PicnickDatabase
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.InputStream
@@ -23,7 +25,8 @@ data class ExifLocation(val lat: Double, val lon: Double)
  */
 class MediaStoreScanner(
     private val context: Context,
-    private val photoDao: PhotoDao
+    private val photoDao: PhotoDao,
+    private val database: PicnickDatabase? = null
 ) {
     suspend fun syncMediaStore(): Int = withContext(Dispatchers.IO) {
         val projection = arrayOf(
@@ -37,7 +40,8 @@ class MediaStoreScanner(
             MediaStore.Images.Media.HEIGHT,
             MediaStore.Images.Media.ORIENTATION,
             MediaStore.Images.Media.MIME_TYPE,
-            MediaStore.Images.Media.RELATIVE_PATH
+            MediaStore.Images.Media.RELATIVE_PATH,
+            MediaStore.Images.Media.SIZE
         )
 
         val selection = "${MediaStore.Images.Media.MIME_TYPE} != ?"
@@ -64,6 +68,7 @@ class MediaStoreScanner(
             val heightCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.HEIGHT)
             val orientationCol = cursor.getColumnIndex(MediaStore.Images.Media.ORIENTATION)
             val pathCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.RELATIVE_PATH)
+            val sizeCol = cursor.getColumnIndex(MediaStore.Images.Media.SIZE)
 
             while (cursor.moveToNext()) {
                 val id = cursor.getLong(idCol)
@@ -77,6 +82,7 @@ class MediaStoreScanner(
                 val orientation = if (orientationCol >= 0) cursor.getInt(orientationCol) else 0
                 val (width, height) = applyOrientation(rawWidth, rawHeight, orientation)
                 val relativePath = cursor.getString(pathCol) ?: ""
+                val fileSizeBytes = if (sizeCol >= 0) cursor.getLong(sizeCol).coerceAtLeast(0L) else 0L
 
                 val timestamp = if (taken > 0L) taken else added * 1000L
                 val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
@@ -99,7 +105,8 @@ class MediaStoreScanner(
                         width = width,
                         height = height,
                         isScreenshot = isScreenshot,
-                        sourceType = sourceType.key
+                        sourceType = sourceType.key,
+                        fileSizeBytes = fileSizeBytes
                     )
                 )
             }
@@ -107,35 +114,46 @@ class MediaStoreScanner(
 
         val existingRows = photoDao.getMediaSyncRows()
         val existingMap = existingRows.associateBy { it.mediaId }
+        val removedIds = existingMap.keys.filterNot { it in activeIds }
 
-        if (scanned.isNotEmpty()) {
-            scanned.chunked(300).forEach { batch ->
-                photoDao.insertIgnore(batch)
+        val applyChanges: suspend () -> Unit = {
+            if (scanned.isNotEmpty()) {
+                scanned.chunked(300).forEach { batch ->
+                    photoDao.insertIgnore(batch)
+                }
+                // 外部修圖或旋轉造成 dateModifiedSeconds 變新時，標記重跑 OCR 與向量；
+                // 來源分類、方向寬高或檔案大小異動則就地同步，不重置 indexedAtMillis / embeddingVersion
+                for (photo in scanned) {
+                    val prev = existingMap[photo.mediaId] ?: continue
+                    if (photo.dateModifiedSeconds > prev.dateModifiedSeconds) {
+                        photoDao.resetForReindex(photo.mediaId, photo.dateModifiedSeconds)
+                    }
+                    if (photo.sourceType != prev.sourceType || photo.isScreenshot != prev.isScreenshot) {
+                        photoDao.updateSourceType(photo.mediaId, photo.sourceType, photo.isScreenshot)
+                    }
+                    if (photo.width > 0 && photo.height > 0 &&
+                        (photo.width != prev.width || photo.height != prev.height)
+                    ) {
+                        photoDao.updateDimensions(photo.mediaId, photo.width, photo.height)
+                    }
+                    if (photo.fileSizeBytes != prev.fileSizeBytes) {
+                        photoDao.updateFileSize(photo.mediaId, photo.fileSizeBytes)
+                    }
+                }
             }
-            // 外部修圖或旋轉造成 dateModifiedSeconds 變新時，標記重跑 OCR 與向量；
-            // 來源分類或方向寬高異動則就地同步，不重置 indexedAtMillis / embeddingVersion
-            for (photo in scanned) {
-                val prev = existingMap[photo.mediaId] ?: continue
-                if (photo.dateModifiedSeconds > prev.dateModifiedSeconds) {
-                    photoDao.resetForReindex(photo.mediaId, photo.dateModifiedSeconds)
-                }
-                if (photo.sourceType != prev.sourceType || photo.isScreenshot != prev.isScreenshot) {
-                    photoDao.updateSourceType(photo.mediaId, photo.sourceType, photo.isScreenshot)
-                }
-                if (photo.width > 0 && photo.height > 0 &&
-                    (photo.width != prev.width || photo.height != prev.height)
-                ) {
-                    photoDao.updateDimensions(photo.mediaId, photo.width, photo.height)
+
+            // 清理已在系統相簿被刪除的記錄
+            if (removedIds.isNotEmpty()) {
+                removedIds.chunked(300).forEach { batch ->
+                    photoDao.deleteByIds(batch)
                 }
             }
         }
 
-        // 清理已在系統相簿被刪除的記錄
-        val removedIds = existingMap.keys.filterNot { it in activeIds }
-        if (removedIds.isNotEmpty()) {
-            removedIds.chunked(300).forEach { batch ->
-                photoDao.deleteByIds(batch)
-            }
+        if (database != null) {
+            database.withTransaction { applyChanges() }
+        } else {
+            applyChanges()
         }
 
         scanned.size

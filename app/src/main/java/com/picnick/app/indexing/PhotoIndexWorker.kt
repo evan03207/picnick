@@ -15,8 +15,10 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.picnick.app.PicnickApp
+import com.picnick.app.ai.FaceQualityResult
 import com.picnick.app.data.geo.OfflineGeoResolver
 import com.picnick.app.data.local.EmbeddingCodec
+import com.picnick.app.domain.SearchTextNormalizer
 import kotlinx.coroutines.flow.first
 
 /**
@@ -43,14 +45,32 @@ class PhotoIndexWorker(
         }
 
         container.mediaStoreScanner.syncMediaStore()
+        val pendingOcr = container.photoDao.countUnindexed()
+        val targetCfg = container.modelManager.loadModelConfig()
+        val pendingEmbed = if (container.modelManager.isVisionReady()) {
+            container.photoDao.countNeedingEmbedding(targetCfg.version)
+        } else {
+            0
+        }
+        if (pendingOcr == 0 && pendingEmbed == 0) {
+            if (isQuickStart) {
+                container.preferences.markQuickStartCompleted()
+                IndexCoordinator.enqueueBackgroundRemaining(
+                    applicationContext,
+                    requireChargingIdle = prefs.backgroundOnlyWhenChargingAndIdle
+                )
+            }
+            return Result.success()
+        }
+
         val modelReady = container.embedder.ensureLoaded()
-        if (modelReady) {
-            // ensureLoaded() 已確保 category_prototypes_v2.bin 就緒，隨即卸載文字模型以降低索引期記憶體壓力
+        if (modelReady && (pendingOcr + pendingEmbed) >= 80) {
+            // 僅在大量批次索引時卸載文字模型以降低記憶體壓力；日常少量新增照片保留溫熱的搜尋文字模型
             container.embedder.unloadTextModel()
         }
         val modelVersion = if (modelReady) container.embedder.config.version else 0
 
-        val totalPending = container.photoDao.countUnindexed()
+        val totalPending = pendingOcr
         var processed = 0
         // 階段 A：針對尚未做過 OCR/EXIF 的照片執行完整索引（預設連續索引全部）
         while (processed < maxCount && !isStopped) {
@@ -71,7 +91,11 @@ class PhotoIndexWorker(
 
                     val ocrResult = container.ocrEngine.recognizeWithBoxes(bitmap)
                     val ocrText = ocrResult.fullText
+                    val ocrSearchTokens = SearchTextNormalizer.normalize(ocrText)
                     val rawEmbedding = if (modelReady) container.embedder.encodeImage(bitmap) else null
+                    val fqResult = runCatching {
+                        container.faceQualityAnalyzer.analyze(bitmap, photo.isScreenshot)
+                    }.getOrDefault(FaceQualityResult(faceCount = 0, blurScore = 0.5f, qualityScore = 0.5f))
                     bitmap.recycle()
 
                     val encodedEmbedding = rawEmbedding?.let { EmbeddingCodec.encode(it) }
@@ -88,7 +112,7 @@ class PhotoIndexWorker(
                     container.photoDao.updateIndexResult(
                         mediaId = photo.mediaId,
                         ocrText = ocrText,
-                        ocrSearchTokens = "",
+                        ocrSearchTokens = ocrSearchTokens,
                         ocrBoxesJson = ocrResult.boxesJson,
                         categoryKey = categoryPair?.first,
                         categoryScore = categoryPair?.second ?: 0f,
@@ -98,7 +122,10 @@ class PhotoIndexWorker(
                         longitude = location?.lon,
                         cityName = place?.cityName,
                         countryName = place?.countryName,
-                        indexedAtMillis = System.currentTimeMillis()
+                        indexedAtMillis = System.currentTimeMillis(),
+                        faceCount = fqResult.faceCount,
+                        blurScore = fqResult.blurScore,
+                        qualityScore = fqResult.qualityScore
                     )
                     processed++
                     if (isQuickStart && processed % 15 == 0) {
@@ -155,6 +182,50 @@ class PhotoIndexWorker(
                     } catch (_: Throwable) {
                         container.photoDao.incrementIndexError(photo.mediaId)
                     }
+                }
+            }
+        }
+
+        // 階段 C：針對已完成索引但尚未分析清晰度與人臉的既有照片補齊品質與人臉欄位
+        val stageCTotal = container.photoDao.countPhotosNeedingQualityOrFace()
+        var stageCProcessed = 0
+        while (processed < maxCount && !isStopped) {
+            if (container.preferences.preferences.first().isIndexingPaused) break
+            val batchLimit = minOf(BATCH_SIZE, maxCount - processed)
+            val qualityBatch = container.photoDao.getPhotosNeedingQualityOrFace(batchLimit)
+            if (qualityBatch.isEmpty()) break
+
+            for (photo in qualityBatch) {
+                if (isStopped || container.preferences.preferences.first().isIndexingPaused) break
+                try {
+                    val bitmap = container.mediaStoreScanner.decodeSampledBitmap(
+                        photo.contentUri,
+                        maxDimension = 512
+                    )
+                    if (bitmap == null) {
+                        container.photoDao.incrementIndexError(photo.mediaId)
+                        continue
+                    }
+                    val fqResult = runCatching {
+                        container.faceQualityAnalyzer.analyze(bitmap, photo.isScreenshot)
+                    }.getOrDefault(FaceQualityResult(faceCount = 0, blurScore = 0.5f, qualityScore = 0.5f))
+                    bitmap.recycle()
+
+                    container.photoDao.updateQualityAndFace(
+                        mediaId = photo.mediaId,
+                        faceCount = fqResult.faceCount,
+                        blurScore = fqResult.blurScore,
+                        qualityScore = fqResult.qualityScore
+                    )
+                    processed++
+                    stageCProcessed++
+                    if (isQuickStart && stageCProcessed % 15 == 0) {
+                        runCatching {
+                            setForeground(createForegroundInfo("已補充分析 $stageCProcessed / $stageCTotal 張照片"))
+                        }
+                    }
+                } catch (_: Throwable) {
+                    container.photoDao.incrementIndexError(photo.mediaId)
                 }
             }
         }

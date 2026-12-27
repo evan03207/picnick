@@ -1,9 +1,14 @@
 package com.picnick.app.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -14,17 +19,21 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -80,8 +89,11 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
@@ -90,6 +102,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
@@ -102,11 +115,16 @@ import com.picnick.app.data.local.CityCount
 import com.picnick.app.data.local.PhotoSourceType
 import com.picnick.app.data.local.RecentSearchEntity
 import com.picnick.app.data.local.SmartAlbumEntity
+import com.picnick.app.data.local.SourceCount
+import com.picnick.app.domain.QueryIntentDetector
 import com.picnick.app.domain.SearchFilter
 import com.picnick.app.domain.SearchResultItem
 import com.picnick.app.domain.SearchScope
+import com.picnick.app.domain.SuggestedTag
 import com.picnick.app.domain.TimeRangeFilter
 import com.picnick.app.ui.SearchUiState
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -145,6 +163,7 @@ fun SearchScreen(
     smartAlbums: List<SmartAlbumEntity>,
     cities: List<String>,
     cityCounts: List<CityCount> = emptyList(),
+    sourceCounts: List<SourceCount> = emptyList(),
     venues: List<String>,
     buckets: List<BucketCount>,
     modelState: ModelDownloadState,
@@ -470,6 +489,84 @@ fun SearchScreen(
                             selectedLeadingIconColor = MaterialTheme.colorScheme.onTertiaryContainer,
                             selectedTrailingIconColor = MaterialTheme.colorScheme.onTertiaryContainer
                         )
+                    )
+                }
+            }
+        }
+
+        // 智慧關鍵字推薦標籤列（偵測「截圖」、地點、資料夾、年份等，一鍵轉成結構化篩選）
+        val suggestedTags = remember(fieldValue.text, state.filter, cityCounts, venues, buckets, sourceCounts) {
+            QueryIntentDetector.detect(
+                rawQuery = fieldValue.text,
+                currentFilter = state.filter,
+                cityCounts = cityCounts,
+                venues = venues,
+                buckets = buckets,
+                sourceCounts = sourceCounts
+            )
+        }
+        if (suggestedTags.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "推薦標籤：",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                suggestedTags.forEach { tag ->
+                    val tagIcon = when (tag) {
+                        is SuggestedTag.Source -> when (tag.sourceType) {
+                            PhotoSourceType.CAMERA -> Icons.Default.PhotoCamera
+                            PhotoSourceType.DOWNLOADED -> Icons.Default.Download
+                            PhotoSourceType.SCREENSHOT -> Icons.Default.Screenshot
+                        }
+                        is SuggestedTag.WithText -> Icons.Default.TextFields
+                        is SuggestedTag.Location -> Icons.Default.LocationOn
+                        is SuggestedTag.Bucket -> Icons.Default.Folder
+                        is SuggestedTag.TimePreset, is SuggestedTag.TimeYear -> Icons.Default.DateRange
+                    }
+                    FilterChip(
+                        selected = false,
+                        onClick = {
+                            val remaining = QueryIntentDetector.stripMatchedTerm(fieldValue.text, tag.matchedTerm)
+                            fieldValue = TextFieldValue(remaining, TextRange(remaining.length))
+                            onQueryChange(remaining)
+                            when (tag) {
+                                is SuggestedTag.Source -> onSelectSourceType(tag.sourceType)
+                                is SuggestedTag.WithText -> if (!state.filter.onlyWithText) onToggleWithText()
+                                is SuggestedTag.Location -> onSelectCity(tag.placeName)
+                                is SuggestedTag.Bucket -> onSelectBucket(tag.bucketName)
+                                is SuggestedTag.TimePreset -> onSelectTimeRange(tag.range)
+                                is SuggestedTag.TimeYear -> onSelectCustomDateRange(tag.startMillis, tag.endMillis)
+                            }
+                            if (remaining.isBlank()) {
+                                isFilterDrawerExpanded = false
+                                isAutocompleteDismissed = true
+                                focusManager.clearFocus()
+                            }
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = tagIcon,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        },
+                        label = {
+                            Text(
+                                text = tag.label,
+                                maxLines = 1,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
                     )
                 }
             }
@@ -916,10 +1013,11 @@ fun SearchScreen(
                     modifier = Modifier.fillMaxSize()
                 ) {
                     items(state.results, key = { it.photo.mediaId }) { item ->
-                        val thumbReq = remember(item.photo.contentUri) {
+                        val thumbReq = remember(item.photo.mediaId, item.photo.contentUri) {
                             ImageRequest.Builder(context)
                                 .data(item.photo.contentUri)
                                 .size(256)
+                                .memoryCacheKey("thumb_256_${item.photo.mediaId}")
                                 .crossfade(false)
                                 .build()
                         }
@@ -990,7 +1088,7 @@ fun SearchScreen(
     }
 
     if (showDatePicker) {
-        TapYearMonthDateDialog(
+        SketchDatePickerDialog(
             initialStartMillis = state.filter.customStartMillis,
             initialEndMillis = state.filter.customEndMillis,
             onDismiss = {
@@ -1001,6 +1099,9 @@ fun SearchScreen(
                 removeTokenFromField(pendingRemoveToken)
                 pendingRemoveToken = null
                 onSelectCustomDateRange(localStart, localEnd)
+                isFilterDrawerExpanded = false
+                isAutocompleteDismissed = true
+                focusManager.clearFocus()
                 showDatePicker = false
             }
         )
@@ -1120,219 +1221,645 @@ private val QUICK_SCALE_PRESETS = listOf(
     QuickScalePreset("近 9 年", 108)
 )
 
-@OptIn(ExperimentalLayoutApi::class)
+private enum class PickerStage { OVERVIEW, MONTH_GRID, YEAR_WHEEL, DAY_GRID }
+private enum class DateScopeMode(val label: String) { YEAR("整年"), MONTH("整月"), DAY("單日") }
+
+private data class SimpleDateValue(val year: Int, val month: Int, val day: Int) {
+    fun clampedDay(): SimpleDateValue {
+        val maxDay = maxDaysInMonth(year, month)
+        return if (day > maxDay) copy(day = maxDay) else this
+    }
+}
+
+private fun maxDaysInMonth(year: Int, month: Int): Int =
+    Calendar.getInstance().apply {
+        set(Calendar.YEAR, year)
+        set(Calendar.MONTH, (month - 1).coerceIn(0, 11))
+        set(Calendar.DAY_OF_MONTH, 1)
+    }.getActualMaximum(Calendar.DAY_OF_MONTH)
+
+private fun dayBounds(year: Int, month: Int, day: Int): Pair<Long, Long> {
+    val safeDay = day.coerceIn(1, maxDaysInMonth(year, month))
+    val s = Calendar.getInstance().apply {
+        set(year, month - 1, safeDay, 0, 0, 0)
+        set(Calendar.MILLISECOND, 0)
+    }.timeInMillis
+    val e = Calendar.getInstance().apply {
+        set(year, month - 1, safeDay, 23, 59, 59)
+        set(Calendar.MILLISECOND, 999)
+    }.timeInMillis
+    return s to e
+}
+
+private fun yearBoundsLocal(year: Int): Pair<Long, Long> {
+    val (s, _) = monthBounds(year, 1)
+    val (_, e) = monthBounds(year, 12)
+    return s to e
+}
+
+private fun millisToSimpleDate(millis: Long): SimpleDateValue {
+    val cal = Calendar.getInstance().apply { timeInMillis = millis }
+    return SimpleDateValue(
+        year = cal.get(Calendar.YEAR),
+        month = cal.get(Calendar.MONTH) + 1,
+        day = cal.get(Calendar.DAY_OF_MONTH)
+    )
+}
+
+/**
+ * 依手繪示意圖設計的三段式日期點選器：
+ * 1. 總覽卡（預設顯示今天）：依序點擊 `年份`、`月份`、`日期` 三列
+ * 2. 點月份：展開 `1~12 月` 3×4 格狀選擇＋「不限月份（整年）」
+ * 3. 點年份：垂直卷軸滾輪（Snap 對齊＋右側可拖曳捲動軸，2024 / 2025 / 2026 漸層層級）
+ * 4. 支援切換「指定日期／年月」與「起迄區間」兩種模式
+ */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun TapYearMonthDateDialog(
+private fun SketchDatePickerDialog(
     initialStartMillis: Long?,
     initialEndMillis: Long?,
     onDismiss: () -> Unit,
     onApply: (Long, Long) -> Unit
 ) {
     val nowCal = remember { Calendar.getInstance() }
-    val currentYear = remember { nowCal.get(Calendar.YEAR) }
-    val years = remember(currentYear) { ((currentYear - 8)..currentYear).toList() }
-    val minPoint = remember(currentYear) { YearMonthPoint(currentYear - 8, 1) }
-    val maxPoint = remember(currentYear) { YearMonthPoint(currentYear, 12) }
-
-    val initialPair = remember(initialStartMillis, initialEndMillis, currentYear) {
-        val s = initialStartMillis?.let { millisToYearMonthPoint(it).coerceIn(minPoint, maxPoint) }
-        val e = initialEndMillis?.let { millisToYearMonthPoint(it).coerceIn(minPoint, maxPoint) }
-        when {
-            s != null && e != null -> minOf(s, e) to maxOf(s, e)
-            s != null -> s to s
-            e != null -> e to e
-            else -> null
-        }
-    }
-
-    var focusedYear by remember(initialPair, currentYear) {
-        mutableStateOf(initialPair?.second?.year ?: currentYear)
-    }
-    var firstTap by remember(initialPair) {
-        mutableStateOf(initialPair?.first)
-    }
-    var secondTap by remember(initialPair) {
-        mutableStateOf(
-            if (initialPair != null && initialPair.second != initialPair.first) {
-                initialPair.second
-            } else {
-                null
-            }
+    val today = remember {
+        SimpleDateValue(
+            year = nowCal.get(Calendar.YEAR),
+            month = nowCal.get(Calendar.MONTH) + 1,
+            day = nowCal.get(Calendar.DAY_OF_MONTH)
         )
     }
+    val years = remember(today.year) { ((today.year - 14)..today.year).toList() }
 
-    val selectedRange = remember(firstTap, secondTap) {
-        when {
-            firstTap == null -> null
-            secondTap == null -> firstTap!! to firstTap!!
-            else -> minOf(firstTap!!, secondTap!!) to maxOf(firstTap!!, secondTap!!)
+    val initStart = remember(initialStartMillis) { initialStartMillis?.let(::millisToSimpleDate) ?: today }
+    val initEnd = remember(initialEndMillis) { initialEndMillis?.let(::millisToSimpleDate) ?: today }
+
+    var isRangeMode by remember { mutableStateOf(false) }
+    var editingEnd by remember { mutableStateOf(false) }
+    var stage by remember { mutableStateOf(PickerStage.OVERVIEW) }
+    var scopeMode by remember { mutableStateOf(DateScopeMode.MONTH) }
+
+    var startDate by remember { mutableStateOf(initStart) }
+    var endDate by remember { mutableStateOf(initEnd) }
+
+    val activeDate = if (isRangeMode && editingEnd) endDate else startDate
+    fun updateActiveDate(next: SimpleDateValue) {
+        val clamped = next.clampedDay()
+        if (isRangeMode && editingEnd) {
+            endDate = clamped
+        } else {
+            startDate = clamped
         }
     }
 
-    val previewText = remember(selectedRange) {
-        val range = selectedRange ?: return@remember "請點選下方月份（最小 1 個月，可跨年選取最長 9 年）"
-        val (s, e) = range
-        if (s == e) {
-            String.format(Locale.US, "%d年%02d月（1 個月）", s.year, s.month)
+    val previewLabel = remember(isRangeMode, scopeMode, startDate, endDate) {
+        if (!isRangeMode) {
+            when (scopeMode) {
+                DateScopeMode.YEAR -> "${startDate.year} 年（整年）"
+                DateScopeMode.MONTH -> "${startDate.year} 年 ${startDate.month} 月（整月）"
+                DateScopeMode.DAY -> "${startDate.year} 年 ${startDate.month} 月 ${startDate.day} 日（單日）"
+            }
         } else {
-            val totalMonths = (e.year - s.year) * 12 + (e.month - s.month) + 1
-            String.format(Locale.US, "%d年%02d月 ～ %d年%02d月（共 %d 個月）", s.year, s.month, e.year, e.month, totalMonths)
+            val sStr = when (scopeMode) {
+                DateScopeMode.YEAR -> "${startDate.year}"
+                DateScopeMode.MONTH -> String.format(Locale.US, "%d/%02d", startDate.year, startDate.month)
+                DateScopeMode.DAY -> String.format(Locale.US, "%d/%02d/%02d", startDate.year, startDate.month, startDate.day)
+            }
+            val eStr = when (scopeMode) {
+                DateScopeMode.YEAR -> "${endDate.year}"
+                DateScopeMode.MONTH -> String.format(Locale.US, "%d/%02d", endDate.year, endDate.month)
+                DateScopeMode.DAY -> String.format(Locale.US, "%d/%02d/%02d", endDate.year, endDate.month, endDate.day)
+            }
+            "$sStr ～ $eStr"
         }
     }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("點選時間尺標（9 年 ～ 1 個月）") },
+        title = { Text("選擇日期") },
         text = {
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                // 1. 快速尺標（一鍵套用）
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = "快速尺標（點一下直接套用）",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                // 模式切換：指定日期／年月 vs 起迄區間
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = !isRangeMode,
+                        onClick = {
+                            isRangeMode = false
+                            editingEnd = false
+                            stage = PickerStage.OVERVIEW
+                        },
+                        label = { Text("指定日期／年月", maxLines = 1) },
+                        modifier = Modifier.weight(1f)
                     )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        QUICK_SCALE_PRESETS.forEach { preset ->
-                            AssistChip(
-                                onClick = {
-                                    val (s, e) = rollingScaleBounds(preset.months)
-                                    onApply(s, e)
-                                },
-                                label = { Text(preset.label) }
-                            )
-                        }
-                    }
+                    FilterChip(
+                        selected = isRangeMode,
+                        onClick = {
+                            isRangeMode = true
+                            stage = PickerStage.OVERVIEW
+                        },
+                        label = { Text("起迄區間", maxLines = 1) },
+                        modifier = Modifier.weight(1f)
+                    )
                 }
 
-                HorizontalDivider()
-
-                // 2. 近 9 年選擇器（3x3 格狀）＋ 整年一鍵套用
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (isRangeMode) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text(
-                            text = "選擇年份（${years.first()} ～ ${years.last()}）",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        TextButton(
+                        FilterChip(
+                            selected = !editingEnd,
                             onClick = {
-                                val (s, _) = monthBounds(focusedYear, 1)
-                                val (_, e) = monthBounds(focusedYear, 12)
-                                onApply(s, e)
+                                editingEnd = false
+                                stage = PickerStage.OVERVIEW
                             },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                        ) {
-                            Text("整年 ($focusedYear)")
-                        }
-                    }
-                    years.chunked(3).forEach { rowYears ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            rowYears.forEach { year ->
-                                val isFocused = year == focusedYear
-                                val hasSelectedInYear = selectedRange != null &&
-                                    year in selectedRange.first.year..selectedRange.second.year
-                                FilterChip(
-                                    selected = isFocused,
-                                    onClick = { focusedYear = year },
-                                    label = {
-                                        Text(
-                                            text = if (hasSelectedInYear && !isFocused) "$year •" else "$year",
-                                            maxLines = 1
-                                        )
-                                    },
-                                    modifier = Modifier.weight(1f)
+                            label = {
+                                Text(
+                                    "起 ${startDate.year}/${startDate.month}/${startDate.day}",
+                                    maxLines = 1
                                 )
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                        FilterChip(
+                            selected = editingEnd,
+                            onClick = {
+                                editingEnd = true
+                                stage = PickerStage.OVERVIEW
+                            },
+                            label = {
+                                Text(
+                                    "迄 ${endDate.year}/${endDate.month}/${endDate.day}",
+                                    maxLines = 1
+                                )
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+
+                Crossfade(targetState = stage, label = "date_picker_stage") { currentStage ->
+                    when (currentStage) {
+                        PickerStage.OVERVIEW -> {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                // 對應手繪圖左側方框：上 Year、中 月、下 日
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable { stage = PickerStage.YEAR_WHEEL }
+                                                .padding(horizontal = 18.dp, vertical = 14.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = "${activeDate.year} 年",
+                                                fontSize = 26.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                            Text(
+                                                text = "滑動選年 ▸",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable { stage = PickerStage.MONTH_GRID }
+                                                .padding(horizontal = 18.dp, vertical = 14.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = if (scopeMode == DateScopeMode.YEAR) "全部月份" else "${activeDate.month} 月",
+                                                fontSize = 24.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (scopeMode == DateScopeMode.YEAR) {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurface
+                                                }
+                                            )
+                                            Text(
+                                                text = "1~12月 ▸",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable { stage = PickerStage.DAY_GRID }
+                                                .padding(horizontal = 18.dp, vertical = 14.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = when (scopeMode) {
+                                                    DateScopeMode.DAY -> "${activeDate.day} 日"
+                                                    DateScopeMode.MONTH -> "整月（不限日）"
+                                                    DateScopeMode.YEAR -> "不限日期"
+                                                },
+                                                fontSize = if (scopeMode == DateScopeMode.DAY) 22.sp else 18.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = if (scopeMode == DateScopeMode.DAY) {
+                                                    MaterialTheme.colorScheme.onSurface
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
+                                                }
+                                            )
+                                            Text(
+                                                text = "選日／整月 ▸",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+
+                                // 粒度快捷鍵：整年 / 整月 / 單日
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    FilterChip(
+                                        selected = scopeMode == DateScopeMode.YEAR,
+                                        onClick = { scopeMode = DateScopeMode.YEAR },
+                                        label = { Text("整年", maxLines = 1) },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    FilterChip(
+                                        selected = scopeMode == DateScopeMode.MONTH,
+                                        onClick = { scopeMode = DateScopeMode.MONTH },
+                                        label = { Text("整月", maxLines = 1) },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    FilterChip(
+                                        selected = scopeMode == DateScopeMode.DAY,
+                                        onClick = { scopeMode = DateScopeMode.DAY },
+                                        label = { Text("單日", maxLines = 1) },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                        }
+
+                        PickerStage.MONTH_GRID -> {
+                            // 對應手繪圖中間方框：1~12 月排開
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    TextButton(
+                                        onClick = { stage = PickerStage.OVERVIEW },
+                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+                                    ) {
+                                        Text("← 返回")
+                                    }
+                                    Text(
+                                        text = "${activeDate.year} 年 · 選擇月份",
+                                        style = MaterialTheme.typography.labelLarge
+                                    )
+                                }
+                                (1..12).chunked(3).forEach { rowMonths ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        rowMonths.forEach { m ->
+                                            val isSelected = scopeMode != DateScopeMode.YEAR && m == activeDate.month
+                                            if (isSelected) {
+                                                FilledTonalButton(
+                                                    onClick = {
+                                                        updateActiveDate(activeDate.copy(month = m))
+                                                        if (scopeMode == DateScopeMode.YEAR) scopeMode = DateScopeMode.MONTH
+                                                        stage = PickerStage.OVERVIEW
+                                                    },
+                                                    colors = ButtonDefaults.filledTonalButtonColors(
+                                                        containerColor = MaterialTheme.colorScheme.primary,
+                                                        contentColor = MaterialTheme.colorScheme.onPrimary
+                                                    ),
+                                                    contentPadding = PaddingValues(vertical = 10.dp),
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    Text("${m}月", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                                                }
+                                            } else {
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        updateActiveDate(activeDate.copy(month = m))
+                                                        if (scopeMode == DateScopeMode.YEAR) scopeMode = DateScopeMode.MONTH
+                                                        stage = PickerStage.OVERVIEW
+                                                    },
+                                                    contentPadding = PaddingValues(vertical = 10.dp),
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    Text("${m}月", fontSize = 15.sp)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                FilledTonalButton(
+                                    onClick = {
+                                        scopeMode = DateScopeMode.YEAR
+                                        stage = PickerStage.OVERVIEW
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("不限月份（搜尋 ${activeDate.year} 整年）")
+                                }
+                            }
+                        }
+
+                        PickerStage.YEAR_WHEEL -> {
+                            // 對應手繪圖右側方框：垂直卷軸年份滾輪＋右側可拖曳滑動軸
+                            val initialIdx = years.indexOf(activeDate.year).coerceIn(0, years.lastIndex)
+                            val listState = rememberLazyListState(initialFirstVisibleItemIndex = initialIdx)
+                            val snapBehavior = rememberSnapFlingBehavior(lazyListState = listState)
+                            val density = LocalDensity.current
+                            val itemHeightDp = 44.dp
+                            val wheelHeightDp = 220.dp
+                            val thumbHeightDp = 38.dp
+                            val trackHeightPx = remember(density) { with(density) { (wheelHeightDp - 16.dp).toPx() } }
+                            val thumbHeightPx = remember(density) { with(density) { thumbHeightDp.toPx() } }
+                            val usableTravelPx = (trackHeightPx - thumbHeightPx).coerceAtLeast(1f)
+
+                            var pendingScrollIdx by remember { mutableStateOf<Int?>(null) }
+                            var dragFraction by remember { mutableStateOf<Float?>(null) }
+
+                            val centeredIndex by remember {
+                                androidx.compose.runtime.derivedStateOf {
+                                    listState.firstVisibleItemIndex.coerceIn(0, years.lastIndex)
+                                }
+                            }
+
+                            LaunchedEffect(centeredIndex) {
+                                val yearVal = years.getOrNull(centeredIndex) ?: return@LaunchedEffect
+                                if (yearVal != activeDate.year) {
+                                    updateActiveDate(activeDate.copy(year = yearVal))
+                                }
+                            }
+
+                            LaunchedEffect(pendingScrollIdx) {
+                                val target = pendingScrollIdx ?: return@LaunchedEffect
+                                listState.scrollToItem(target.coerceIn(0, years.lastIndex))
+                                pendingScrollIdx = null
+                            }
+
+                            val displayFraction = dragFraction
+                                ?: (centeredIndex.toFloat() / years.lastIndex.coerceAtLeast(1).toFloat())
+
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    TextButton(
+                                        onClick = { stage = PickerStage.OVERVIEW },
+                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+                                    ) {
+                                        Text("← 返回")
+                                    }
+                                    Text(
+                                        text = "上下滑動選擇年份",
+                                        style = MaterialTheme.typography.labelLarge
+                                    )
+                                }
+
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(wheelHeightDp)
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f))
+                                ) {
+                                    // 中央選取高亮帶
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.Center)
+                                            .fillMaxWidth()
+                                            .padding(start = 16.dp, end = 44.dp)
+                                            .height(itemHeightDp)
+                                            .background(
+                                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                                                RoundedCornerShape(12.dp)
+                                            )
+                                    )
+
+                                    // 垂直卷軸列表
+                                    LazyColumn(
+                                        state = listState,
+                                        flingBehavior = snapBehavior,
+                                        contentPadding = PaddingValues(vertical = 88.dp),
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(end = 36.dp)
+                                    ) {
+                                        items(years.size, key = { years[it] }) { idx ->
+                                            val year = years[idx]
+                                            val dist = abs(idx - centeredIndex)
+                                            val fontSize = when (dist) {
+                                                0 -> 28.sp
+                                                1 -> 20.sp
+                                                else -> 15.sp
+                                            }
+                                            val alpha = when (dist) {
+                                                0 -> 1f
+                                                1 -> 0.72f
+                                                else -> 0.40f
+                                            }
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(itemHeightDp)
+                                                    .clickable {
+                                                        updateActiveDate(activeDate.copy(year = year))
+                                                        stage = PickerStage.OVERVIEW
+                                                    },
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text(
+                                                    text = year.toString(),
+                                                    fontSize = fontSize,
+                                                    fontWeight = if (dist == 0) FontWeight.Bold else FontWeight.Medium,
+                                                    color = if (dist == 0) {
+                                                        MaterialTheme.colorScheme.primary
+                                                    } else {
+                                                        MaterialTheme.colorScheme.onSurface.copy(alpha = alpha)
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    // 右側垂直滑動軌道與可拖曳滑塊（對應手繪圖右側拉桿）
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.CenterEnd)
+                                            .padding(vertical = 8.dp, horizontal = 6.dp)
+                                            .width(28.dp)
+                                            .fillMaxHeight()
+                                            .pointerInput(years.size) {
+                                                detectTapGestures { offset ->
+                                                    val f = ((offset.y - thumbHeightPx / 2f) / usableTravelPx).coerceIn(0f, 1f)
+                                                    dragFraction = f
+                                                    val idx = (f * years.lastIndex).roundToInt().coerceIn(0, years.lastIndex)
+                                                    pendingScrollIdx = idx
+                                                    dragFraction = null
+                                                }
+                                            }
+                                            .pointerInput(years.size) {
+                                                detectVerticalDragGestures(
+                                                    onDragStart = { offset ->
+                                                        val f = ((offset.y - thumbHeightPx / 2f) / usableTravelPx).coerceIn(0f, 1f)
+                                                        dragFraction = f
+                                                        pendingScrollIdx = (f * years.lastIndex).roundToInt().coerceIn(0, years.lastIndex)
+                                                    },
+                                                    onVerticalDrag = { change, _ ->
+                                                        change.consume()
+                                                        val f = ((change.position.y - thumbHeightPx / 2f) / usableTravelPx).coerceIn(0f, 1f)
+                                                        dragFraction = f
+                                                        pendingScrollIdx = (f * years.lastIndex).roundToInt().coerceIn(0, years.lastIndex)
+                                                    },
+                                                    onDragEnd = { dragFraction = null },
+                                                    onDragCancel = { dragFraction = null }
+                                                )
+                                            }
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.Center)
+                                                .width(3.dp)
+                                                .fillMaxHeight()
+                                                .background(
+                                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.25f),
+                                                    RoundedCornerShape(2.dp)
+                                                )
+                                        )
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.TopCenter)
+                                                .offset { IntOffset(0, (usableTravelPx * displayFraction).roundToInt()) }
+                                                .width(12.dp)
+                                                .height(thumbHeightDp)
+                                                .background(
+                                                    MaterialTheme.colorScheme.primary,
+                                                    RoundedCornerShape(6.dp)
+                                                )
+                                        )
+                                    }
+                                }
+
+                                FilledTonalButton(
+                                    onClick = { stage = PickerStage.OVERVIEW },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("確定（${activeDate.year} 年）")
+                                }
+                            }
+                        }
+
+                        PickerStage.DAY_GRID -> {
+                            val maxDays = remember(activeDate.year, activeDate.month) {
+                                maxDaysInMonth(activeDate.year, activeDate.month)
+                            }
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    TextButton(
+                                        onClick = { stage = PickerStage.OVERVIEW },
+                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+                                    ) {
+                                        Text("← 返回")
+                                    }
+                                    Text(
+                                        text = "${activeDate.year} / ${activeDate.month} 月 · 選日",
+                                        style = MaterialTheme.typography.labelLarge
+                                    )
+                                }
+                                FilledTonalButton(
+                                    onClick = {
+                                        scopeMode = DateScopeMode.MONTH
+                                        stage = PickerStage.OVERVIEW
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("不限日期（搜尋 ${activeDate.month} 月整月）")
+                                }
+                                (1..maxDays).chunked(7).forEach { weekDays ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        weekDays.forEach { d ->
+                                            val isSelected = scopeMode == DateScopeMode.DAY && d == activeDate.day
+                                            Surface(
+                                                shape = CircleShape,
+                                                color = if (isSelected) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .aspectRatio(1f)
+                                                    .clip(CircleShape)
+                                                    .clickable {
+                                                        updateActiveDate(activeDate.copy(day = d))
+                                                        scopeMode = DateScopeMode.DAY
+                                                        stage = PickerStage.OVERVIEW
+                                                    }
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    Text(
+                                                        text = "$d",
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                                        color = if (isSelected) {
+                                                            MaterialTheme.colorScheme.onPrimary
+                                                        } else {
+                                                            MaterialTheme.colorScheme.onSurface
+                                                        }
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        repeat(7 - weekDays.size) {
+                                            Spacer(modifier = Modifier.weight(1f))
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
 
-                // 3. 12 個月點選格（4x3）：第 1 下選單月、第 2 下跨年範圍、第 3 下重選
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = "${focusedYear} 年月份（點 1 下單月、點 2 下區間）",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    (1..12).chunked(4).forEach { rowMonths ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            rowMonths.forEach { month ->
-                                val point = YearMonthPoint(focusedYear, month)
-                                val isEndpoint = selectedRange != null &&
-                                    (point == selectedRange.first || point == selectedRange.second)
-                                val isInRange = selectedRange != null &&
-                                    point > selectedRange.first && point < selectedRange.second
-                                val onMonthTap = {
-                                    if (firstTap == null || secondTap != null) {
-                                        firstTap = point
-                                        secondTap = null
-                                    } else {
-                                        secondTap = point
-                                    }
-                                }
-                                when {
-                                    isEndpoint -> FilledTonalButton(
-                                        onClick = onMonthTap,
-                                        colors = ButtonDefaults.filledTonalButtonColors(
-                                            containerColor = MaterialTheme.colorScheme.primary,
-                                            contentColor = MaterialTheme.colorScheme.onPrimary
-                                        ),
-                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
-                                        modifier = Modifier.weight(1f)
-                                    ) {
-                                        Text("${month}月", maxLines = 1, fontSize = 13.sp)
-                                    }
-                                    isInRange -> FilledTonalButton(
-                                        onClick = onMonthTap,
-                                        colors = ButtonDefaults.filledTonalButtonColors(
-                                            containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                                        ),
-                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
-                                        modifier = Modifier.weight(1f)
-                                    ) {
-                                        Text("${month}月", maxLines = 1, fontSize = 13.sp)
-                                    }
-                                    else -> OutlinedButton(
-                                        onClick = onMonthTap,
-                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
-                                        modifier = Modifier.weight(1f)
-                                    ) {
-                                        Text("${month}月", maxLines = 1, fontSize = 13.sp)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 4. 即時區間預覽
+                // 底部套用預覽
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = previewText,
+                        text = "套用範圍：$previewLabel",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
@@ -1342,12 +1869,20 @@ private fun TapYearMonthDateDialog(
         },
         confirmButton = {
             TextButton(
-                enabled = selectedRange != null,
                 onClick = {
-                    val range = selectedRange ?: return@TextButton
-                    val (startMillis, _) = monthBounds(range.first.year, range.first.month)
-                    val (_, endMillis) = monthBounds(range.second.year, range.second.month)
-                    onApply(startMillis, endMillis)
+                    fun boundsFor(d: SimpleDateValue): Pair<Long, Long> = when (scopeMode) {
+                        DateScopeMode.YEAR -> yearBoundsLocal(d.year)
+                        DateScopeMode.MONTH -> monthBounds(d.year, d.month)
+                        DateScopeMode.DAY -> dayBounds(d.year, d.month, d.day)
+                    }
+                    if (!isRangeMode) {
+                        val (s, e) = boundsFor(startDate)
+                        onApply(s, e)
+                    } else {
+                        val (s1, e1) = boundsFor(startDate)
+                        val (s2, e2) = boundsFor(endDate)
+                        onApply(minOf(s1, s2), maxOf(e1, e2))
+                    }
                 }
             ) { Text("套用") }
         },

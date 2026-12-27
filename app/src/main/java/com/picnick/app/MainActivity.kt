@@ -272,6 +272,7 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                         smartAlbums = smartAlbums,
                         cities = cities,
                         cityCounts = cityCounts,
+                        sourceCounts = sourceCounts,
                         venues = venues,
                         buckets = buckets,
                         modelState = modelState,

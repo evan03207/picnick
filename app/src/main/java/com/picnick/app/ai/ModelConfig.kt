@@ -21,10 +21,10 @@ data class ModelConfig(
     val stdR: Float = 0.5f,
     val stdG: Float = 0.5f,
     val stdB: Float = 0.5f,
-    val minSimilarity: Float = 0.10f,
+    val minSimilarity: Float = 0.055f,
     /** 相對最高語意分數的截斷比例（過濾長尾低相關結果） */
-    val relativeScoreRatio: Float = 0.80f,
-    val minCategoryScore: Float = 0.10f,
+    val relativeScoreRatio: Float = 0.58f,
+    val minCategoryScore: Float = 0.08f,
     /** SigLIP 2 原生支援繁體中文，預設關閉繁→簡轉換 */
     val convertTraditionalToSimplified: Boolean = false,
     val expectedEmbeddingDim: Int = 768

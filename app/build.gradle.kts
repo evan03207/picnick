@@ -95,6 +95,7 @@ dependencies {
     implementation(libs.onnxruntime.android)
     implementation(libs.mlkit.text.recognition)
     implementation(libs.mlkit.text.recognition.chinese)
+    implementation(libs.mlkit.face.detection)
     implementation(libs.okhttp)
 
     debugImplementation(libs.androidx.compose.ui.tooling)

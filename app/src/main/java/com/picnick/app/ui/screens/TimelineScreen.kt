@@ -66,7 +66,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import android.util.LruCache
 import coil.compose.AsyncImage
+import coil.imageLoader
 import coil.request.ImageRequest
 import com.picnick.app.data.local.TimelinePhotoRow
 import kotlinx.coroutines.Dispatchers
@@ -121,6 +123,20 @@ private data class PendingAnchor(
     val screenY: Float,
     val pivotY: Float
 )
+
+/** 輕量 3 槽分組結果快取（日／月／年各留一份），切回時間軸或切換檢視粒度時 0 ms 呈現 */
+private object TimelineGroupCache {
+    private val cache = LruCache<String, List<TimelineGridItem>>(3)
+
+    fun key(photos: List<TimelinePhotoRow>, granularity: GroupingGranularity): String =
+        "${granularity.name}_${photos.size}_${photos.firstOrNull()?.mediaId}_${photos.lastOrNull()?.mediaId}"
+
+    fun get(key: String): List<TimelineGridItem>? = synchronized(cache) { cache.get(key) }
+
+    fun put(key: String, items: List<TimelineGridItem>) {
+        synchronized(cache) { cache.put(key, items) }
+    }
+}
 
 @Composable
 fun TimelineScreen(
@@ -183,20 +199,79 @@ fun TimelineScreen(
         continuousColumns = target
     }
 
-    // 僅依 photos 與 groupingGranularity 分組（同粒度欄數切換如 4 <-> 3 不重建列表）
+    // 僅依 photos 與 groupingGranularity 分組並透過 3 槽快取命中秒開（同粒度欄數切換如 4 <-> 3 不重建列表）
+    val cacheKey = remember(photos, groupingGranularity) {
+        TimelineGroupCache.key(photos, groupingGranularity)
+    }
+    val cachedItems = remember(cacheKey) { TimelineGroupCache.get(cacheKey) }
     val groupedData by produceState(
-        initialValue = GroupedGridData(granularity = groupingGranularity, items = emptyList()),
-        key1 = photos,
-        key2 = groupingGranularity
+        initialValue = GroupedGridData(
+            granularity = groupingGranularity,
+            items = cachedItems ?: emptyList()
+        ),
+        key1 = cacheKey
     ) {
-        value = withContext(Dispatchers.Default) {
-            GroupedGridData(
-                granularity = groupingGranularity,
-                items = buildGroupedItems(photos, groupingGranularity)
-            )
+        val hit = TimelineGroupCache.get(cacheKey)
+        if (hit != null) {
+            value = GroupedGridData(granularity = groupingGranularity, items = hit)
+            return@produceState
         }
+        val built = withContext(Dispatchers.Default) {
+            buildGroupedItems(photos, groupingGranularity)
+        }
+        TimelineGroupCache.put(cacheKey, built)
+        value = GroupedGridData(granularity = groupingGranularity, items = built)
     }
     val gridItems = groupedData.items
+
+    // 方向性 18 張縮圖預載器：滑動時僅往目前滑動方向預載可視範圍外的 18 張 256px 縮圖
+    val imageLoader = remember(context) { context.imageLoader }
+    val prefetchedIds = remember { LruCache<Long, Boolean>(96) }
+    var lastFirstVisibleIndex by remember { mutableIntStateOf(0) }
+    LaunchedEffect(gridState, gridItems) {
+        snapshotFlow {
+            Triple(
+                gridState.firstVisibleItemIndex,
+                gridState.isScrollInProgress,
+                gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            )
+        }.collectLatest { (firstIdx, scrolling, lastIdx) ->
+            val direction = if (firstIdx >= lastFirstVisibleIndex) 1 else -1
+            lastFirstVisibleIndex = firstIdx
+            if (!scrolling || gridItems.isEmpty()) return@collectLatest
+
+            val toPrefetch = ArrayList<TimelinePhotoRow>(18)
+            if (direction >= 0) {
+                var i = lastIdx + 1
+                while (i < gridItems.size && toPrefetch.size < 18) {
+                    val item = gridItems[i]
+                    if (item is TimelineGridItem.Photo && prefetchedIds.get(item.row.mediaId) == null) {
+                        toPrefetch.add(item.row)
+                    }
+                    i++
+                }
+            } else {
+                var i = firstIdx - 1
+                while (i >= 0 && toPrefetch.size < 18) {
+                    val item = gridItems[i]
+                    if (item is TimelineGridItem.Photo && prefetchedIds.get(item.row.mediaId) == null) {
+                        toPrefetch.add(item.row)
+                    }
+                    i--
+                }
+            }
+            for (row in toPrefetch) {
+                prefetchedIds.put(row.mediaId, true)
+                val req = ImageRequest.Builder(context)
+                    .data(row.contentUri)
+                    .size(UNIFIED_THUMB_PX)
+                    .memoryCacheKey("thumb_${UNIFIED_THUMB_PX}_${row.mediaId}")
+                    .crossfade(false)
+                    .build()
+                imageLoader.enqueue(req)
+            }
+        }
+    }
 
     val latestContainerSize by rememberUpdatedState(containerSize)
 
@@ -443,10 +518,11 @@ fun TimelineScreen(
                         val isSingleColumn = activeColumns == 1
                         // 2..8 欄統一固定 256px 縮圖鍵值，切欄數命中同一份記憶體快取；1 欄大圖用 800px
                         val targetPx = if (isSingleColumn) DETAIL_THUMB_PX else UNIFIED_THUMB_PX
-                        val request = remember(photo.contentUri, targetPx) {
+                        val request = remember(photo.mediaId, photo.contentUri, targetPx) {
                             ImageRequest.Builder(context)
                                 .data(photo.contentUri)
                                 .size(targetPx)
+                                .memoryCacheKey("thumb_${targetPx}_${photo.mediaId}")
                                 .crossfade(false)
                                 .build()
                         }

@@ -1,0 +1,146 @@
+package com.picnick.app.ui
+
+import android.content.ContentUris
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.drawable.BitmapDrawable
+import android.net.Uri
+import android.util.Size
+import coil.ImageLoader
+import coil.decode.DataSource
+import coil.fetch.DrawableResult
+import coil.fetch.FetchResult
+import coil.fetch.Fetcher
+import coil.request.Options
+import coil.size.Dimension
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * 輕量有界縮圖磁碟快取 Fetcher（上限 48 MB，專供時間軸／搜尋 256px 格狀縮圖）：
+ * - 命中磁碟快取時直接以 `RGB_565` 解碼 12~15KB JPEG，耗時 < 1 ms。
+ * - 未命中時呼叫 Android 10+ 原生 `ContentResolver.loadThumbnail()`，避免解碼 1200 萬畫素原圖。
+ * - 大於 320px 的單欄細節圖或全螢幕檢視圖自動交還給 Coil 預設 Fetcher，不占用縮圖快取空間。
+ */
+class MediaStoreThumbFetcher(
+    private val context: Context,
+    private val uri: Uri,
+    private val mediaId: Long,
+    private val targetPx: Int,
+    private val cacheDir: File
+) : Fetcher {
+
+    override suspend fun fetch(): FetchResult? {
+        val cacheFile = File(cacheDir, "t_${mediaId}_${targetPx}.jpg")
+
+        // 1. 磁碟命中：直接以 RGB_565 解碼小 JPEG
+        if (cacheFile.exists() && cacheFile.length() > 0L) {
+            val decodeOpts = BitmapFactory.Options().apply {
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            val cached = BitmapFactory.decodeFile(cacheFile.absolutePath, decodeOpts)
+            if (cached != null) {
+                return DrawableResult(
+                    drawable = BitmapDrawable(context.resources, cached),
+                    isSampled = true,
+                    dataSource = DataSource.DISK
+                )
+            } else {
+                runCatching { cacheFile.delete() }
+            }
+        }
+
+        // 2. 磁碟未命中：透過系統原生縮圖 API 讀取（比解碼原圖快數倍且省記憶體）
+        val thumb = runCatching {
+            context.contentResolver.loadThumbnail(uri, Size(targetPx, targetPx), null)
+        }.getOrNull() ?: return null
+
+        // 3. 原子寫入壓縮 JPEG 並每 40 次寫入檢查一次 48 MB 容量上限
+        writeThumbToDisk(thumb, cacheFile)
+        if (writeCounter.incrementAndGet() % TRIM_INTERVAL == 0) {
+            trimCacheIfNeeded(cacheDir)
+        }
+
+        return DrawableResult(
+            drawable = BitmapDrawable(context.resources, thumb),
+            isSampled = true,
+            dataSource = DataSource.DISK
+        )
+    }
+
+    private fun writeThumbToDisk(bitmap: Bitmap, target: File) {
+        val tmp = File(target.parentFile, "${target.name}.tmp")
+        runCatching {
+            if (!cacheDir.exists()) cacheDir.mkdirs()
+            FileOutputStream(tmp).use { out ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
+            }
+            if (target.exists()) target.delete()
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+        }.onFailure {
+            runCatching { tmp.delete() }
+        }
+    }
+
+    class Factory(context: Context) : Fetcher.Factory<Uri> {
+        private val appContext = context.applicationContext
+        private val cacheDir = File(appContext.cacheDir, CACHE_DIR_NAME).apply { mkdirs() }
+
+        override fun create(data: Uri, options: Options, imageLoader: ImageLoader): Fetcher? {
+            if (data.scheme != "content" || data.authority != "media") return null
+            val mediaId = runCatching { ContentUris.parseId(data) }.getOrNull() ?: return null
+            if (mediaId <= 0L) return null
+
+            val widthPx = (options.size.width as? Dimension.Pixels)?.px ?: return null
+            val heightPx = (options.size.height as? Dimension.Pixels)?.px ?: return null
+            val maxDim = maxOf(widthPx, heightPx)
+            if (maxDim !in MIN_THUMB_PX..MAX_THUMB_PX) return null
+
+            return MediaStoreThumbFetcher(
+                context = appContext,
+                uri = data,
+                mediaId = mediaId,
+                targetPx = maxDim,
+                cacheDir = cacheDir
+            )
+        }
+    }
+
+    companion object {
+        private const val CACHE_DIR_NAME = "thumb_256_cache"
+        private const val MIN_THUMB_PX = 64
+        private const val MAX_THUMB_PX = 320
+        private const val JPEG_QUALITY = 82
+        private const val MAX_CACHE_BYTES = 48L * 1024L * 1024L
+        private const val TRIM_TARGET_BYTES = 38L * 1024L * 1024L
+        private const val TRIM_INTERVAL = 40
+
+        private val writeCounter = AtomicInteger(0)
+        private val trimLock = Any()
+
+        private fun trimCacheIfNeeded(dir: File) {
+            synchronized(trimLock) {
+                runCatching {
+                    val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".jpg") } ?: return
+                    var total = 0L
+                    for (f in files) total += f.length()
+                    if (total <= MAX_CACHE_BYTES) return
+
+                    files.sortBy { it.lastModified() }
+                    for (f in files) {
+                        if (total <= TRIM_TARGET_BYTES) break
+                        val len = f.length()
+                        if (f.delete()) {
+                            total -= len
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -24,7 +24,9 @@ enum class PhotoSourceType(val key: String, val label: String) {
         Index(value = ["indexedAtMillis"]),
         Index(value = ["embeddingVersion"]),
         Index(value = ["cityName"]),
-        Index(value = ["sourceType"])
+        Index(value = ["sourceType"]),
+        Index(value = ["isFavorite"]),
+        Index(value = ["manualCategoryKey"])
     ]
 )
 data class PhotoEntity(
@@ -56,8 +58,19 @@ data class PhotoEntity(
     /** 0 表示尚未完成 OCR 與 EXIF 索引 */
     val indexedAtMillis: Long = 0L,
     val indexErrorCount: Int = 0,
-    val sourceType: String = PhotoSourceType.CAMERA.key
+    val sourceType: String = PhotoSourceType.CAMERA.key,
+    val fileSizeBytes: Long = 0L,
+    val manualCategoryKey: String? = null,
+    /** -1 = 尚未分析；0 = 無人臉；1 = 單人；>= 2 = 合照 */
+    val faceCount: Int = -1,
+    /** 0f..1f 綜合品質分數（清晰度 + 張眼 + 微笑） */
+    val qualityScore: Float = 0f,
+    /** -1f = 尚未分析；0f..1f 正規化 256px Laplacian 清晰度 */
+    val blurScore: Float = -1f
 ) {
+    val effectiveCategoryKey: String?
+        get() = manualCategoryKey ?: categoryKey
+
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is PhotoEntity) return false
@@ -65,13 +78,19 @@ data class PhotoEntity(
             dateModifiedSeconds == other.dateModifiedSeconds &&
             width == other.width &&
             height == other.height &&
+            fileSizeBytes == other.fileSizeBytes &&
             isScreenshot == other.isScreenshot &&
             sourceType == other.sourceType &&
             isFavorite == other.isFavorite &&
             indexedAtMillis == other.indexedAtMillis &&
             embeddingVersion == other.embeddingVersion &&
             categoryKey == other.categoryKey &&
+            manualCategoryKey == other.manualCategoryKey &&
+            faceCount == other.faceCount &&
+            qualityScore == other.qualityScore &&
+            blurScore == other.blurScore &&
             ocrText == other.ocrText &&
+            ocrSearchTokens == other.ocrSearchTokens &&
             ocrBoxesJson == other.ocrBoxesJson
     }
 
@@ -90,7 +109,9 @@ data class SmartAlbumEntity(
     val bucketFilter: String? = null,
     val minSimilarity: Float = 0.28f,
     val createdAtMillis: Long = System.currentTimeMillis(),
-    val sourceFilter: String? = null
+    val sourceFilter: String? = null,
+    val onlyFavorites: Boolean = false,
+    val categoryFilter: String? = null
 )
 
 @Entity(tableName = "recent_searches")
@@ -105,5 +126,13 @@ data class EventLabelEntity(
     val customTitle: String,
     val startMillis: Long,
     val endMillis: Long,
-    val updatedAtMillis: Long = System.currentTimeMillis()
+    val updatedAtMillis: Long = System.currentTimeMillis(),
+    val coverUri: String? = null
+)
+
+@Entity(tableName = "clutter_dismissals")
+data class ClutterDismissalEntity(
+    @PrimaryKey val mediaId: Long,
+    val reasonKey: String,
+    val dismissedAtMillis: Long = System.currentTimeMillis()
 )

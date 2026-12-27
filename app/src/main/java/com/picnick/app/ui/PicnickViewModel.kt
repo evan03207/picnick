@@ -140,6 +140,19 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     private var searchJob: Job? = null
     private var placeResolveJob: Job? = null
 
+    init {
+        prewarmSearchEngine()
+    }
+
+    private fun prewarmSearchEngine() {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (container.modelManager.isTextReady()) {
+                container.embedder.prewarmForSearch()
+                container.searchEngine.prewarmEmbeddingCache()
+            }
+        }
+    }
+
     fun onPermissionGranted() {
         viewModelScope.launch {
             container.mediaStoreScanner.syncMediaStore()
@@ -312,7 +325,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
                 onlyWithText = album.onlyWithText,
                 cityName = album.cityFilter,
                 bucketName = album.bucketFilter,
-                minSimilarity = if (container.embedder.config.version >= 2 && album.minSimilarity >= 0.25f) container.embedder.config.minSimilarity else album.minSimilarity
+                minSimilarity = if (container.embedder.config.version >= 2 && album.minSimilarity >= 0.095f) container.embedder.config.minSimilarity else album.minSimilarity
             ),
             activeHeaderTitle = "智慧相簿：${album.title}"
         )
@@ -560,6 +573,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
                 if (loaded) {
                     container.photoDao.resetFailedIndex()
                     _failedIndexCount.value = 0
+                    prewarmSearchEngine()
                     if (!indexingPrefs.value.isIndexingPaused) {
                         IndexCoordinator.enqueueQuickStart(appContext, limit = Int.MAX_VALUE, replaceExisting = true)
                     }

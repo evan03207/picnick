@@ -57,6 +57,7 @@ interface MultimodalEmbedder {
     suspend fun ensureLoaded(): Boolean
     suspend fun ensureVisionLoaded(): Boolean = ensureLoaded()
     suspend fun ensureTextLoaded(): Boolean = ensureLoaded()
+    suspend fun prewarmForSearch(): Boolean = ensureTextLoaded()
     suspend fun unloadTextModel() {}
     suspend fun encodeImage(bitmap: Bitmap): FloatArray?
     suspend fun encodeText(query: String): FloatArray?
@@ -79,6 +80,11 @@ class OnnxMultimodalEmbedder(
     private val prototypeLoadMutex = Mutex()
     private val visionRunMutex = Mutex()
     private val textRunMutex = Mutex()
+    private val textCacheLock = Any()
+    private val textEmbeddingCache = object : LinkedHashMap<String, FloatArray>(96, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, FloatArray>?): Boolean =
+            size > 96
+    }
 
     private val env: OrtEnvironment by lazy { OrtEnvironment.getEnvironment() }
 
@@ -170,7 +176,7 @@ class OnnxMultimodalEmbedder(
                 if (textSession == null) {
                     OrtSession.SessionOptions().use { options ->
                         options.setIntraOpNumThreads(4)
-                        options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                        options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
                         textSession = env.createSession(modelManager.textModelFile.absolutePath, options)
                     }
                 }
@@ -195,6 +201,9 @@ class OnnxMultimodalEmbedder(
                 textSession = null
                 tokenizer = null
                 t2sConverter = null
+                synchronized(textCacheLock) {
+                    textEmbeddingCache.clear()
+                }
             }
         }
     }
@@ -241,7 +250,12 @@ class OnnxMultimodalEmbedder(
     }
 
     override suspend fun encodeText(query: String): FloatArray? = withContext(Dispatchers.Default) {
-        if (query.isBlank()) return@withContext null
+        val normalizedKey = query.trim().lowercase()
+        if (normalizedKey.isEmpty()) return@withContext null
+        val cacheKey = "${config.version}:$normalizedKey"
+        synchronized(textCacheLock) {
+            textEmbeddingCache[cacheKey]?.let { return@withContext it }
+        }
 
         for (attempt in 0 until 2) {
             var missingModel = false
@@ -293,6 +307,11 @@ class OnnxMultimodalEmbedder(
                     }
                 }
                 if (!missingModel) {
+                    if (encoded != null) {
+                        synchronized(textCacheLock) {
+                            textEmbeddingCache["${config.version}:$normalizedKey"] = encoded
+                        }
+                    }
                     return@withContext encoded
                 }
             } catch (t: Throwable) {
