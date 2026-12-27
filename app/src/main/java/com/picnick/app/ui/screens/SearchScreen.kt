@@ -193,7 +193,10 @@ fun SearchScreen(
     onOpenSettings: () -> Unit,
     onPhotoClick: (mediaId: Long, orderedIds: List<Long>) -> Unit,
     onCancelSearch: () -> Unit = {},
-    onRetrySearch: () -> Unit = {}
+    onRetrySearch: () -> Unit = {},
+    onQueryStateChange: ((String, Boolean) -> Unit)? = null,
+    onFirstThumbVisible: ((Long) -> Unit)? = null,
+    onFirstScreenComplete: ((Long) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
@@ -211,7 +214,7 @@ fun SearchScreen(
         mutableStateOf(TextFieldValue(state.filter.query, TextRange(state.filter.query.length)))
     }
     LaunchedEffect(state.filter.query) {
-        if (state.filter.query != fieldValue.text) {
+        if (fieldValue.composition == null && state.filter.query != fieldValue.text) {
             fieldValue = TextFieldValue(state.filter.query, TextRange(state.filter.query.length))
         }
     }
@@ -383,7 +386,12 @@ fun SearchScreen(
             onValueChange = { next ->
                 isAutocompleteDismissed = false
                 fieldValue = next
-                onQueryChange(next.text)
+                val isComposing = next.composition != null
+                if (onQueryStateChange != null) {
+                    onQueryStateChange(next.text, isComposing)
+                } else if (!isComposing) {
+                    onQueryChange(next.text)
+                }
             },
             modifier = Modifier
                 .fillMaxWidth()
@@ -1133,6 +1141,9 @@ fun SearchScreen(
                     } else {
                         val resultGridState = rememberLazyGridState()
                         val orderedIds = remember(state.results) { state.results.map { it.photo.mediaId } }
+                        var reportedFirstThumbSeq by remember { mutableStateOf(-1L) }
+                        var reportedFirstScreenSeq by remember { mutableStateOf(-1L) }
+                        val loadedThumbIdsForSeq = remember(state.querySeq) { HashSet<Long>() }
                         LaunchedEffect(state.filter, state.activeHeaderTitle) {
                             if (state.results.isNotEmpty()) {
                                 resultGridState.scrollToItem(0)
@@ -1190,6 +1201,26 @@ fun SearchScreen(
                                         model = thumbReq,
                                         contentDescription = item.photo.displayName,
                                         contentScale = ContentScale.Crop,
+                                        onSuccess = {
+                                            if (reportedFirstThumbSeq != state.querySeq) {
+                                                reportedFirstThumbSeq = state.querySeq
+                                                onFirstThumbVisible?.invoke(state.querySeq)
+                                            }
+                                            loadedThumbIdsForSeq.add(item.photo.mediaId)
+                                            if (reportedFirstScreenSeq != state.querySeq) {
+                                                val visibleKeys = resultGridState.layoutInfo.visibleItemsInfo
+                                                    .mapNotNull { it.key as? Long }
+                                                val screenComplete = if (visibleKeys.isNotEmpty()) {
+                                                    visibleKeys.all { it in loadedThumbIdsForSeq }
+                                                } else {
+                                                    loadedThumbIdsForSeq.size >= minOf(state.results.size, 9)
+                                                }
+                                                if (screenComplete) {
+                                                    reportedFirstScreenSeq = state.querySeq
+                                                    onFirstScreenComplete?.invoke(state.querySeq)
+                                                }
+                                            }
+                                        },
                                         modifier = Modifier.fillMaxSize()
                                     )
                                     // 純淨照片牆：只有 OCR 命中（matchedSnippet 非空）才在底部顯示高亮摘錄

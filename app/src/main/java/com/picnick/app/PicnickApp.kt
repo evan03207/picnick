@@ -15,7 +15,9 @@ import com.picnick.app.data.knowledge.KnowledgePackManager
 import com.picnick.app.data.local.PicnickDatabase
 import com.picnick.app.data.media.MediaStoreScanner
 import com.picnick.app.data.settings.AppPreferences
+import com.picnick.app.domain.ForegroundSearchCoordinator
 import com.picnick.app.domain.HybridSearchEngine
+import com.picnick.app.domain.SearchTelemetryTracker
 import com.picnick.app.ui.MediaStoreThumbFetcher
 import com.picnick.app.ui.VisibilityGuardInterceptor
 import com.picnick.app.ui.screens.TimelineGroupCache
@@ -31,6 +33,8 @@ class AppContainer(context: Context) {
     val clutterDismissalDao = database.clutterDismissalDao()
 
     val preferences = AppPreferences(appContext)
+    val foregroundSearchCoordinator = ForegroundSearchCoordinator()
+    val searchTelemetry = SearchTelemetryTracker()
     val modelManager = ModelManager(appContext)
     val embedder: MultimodalEmbedder = OnnxMultimodalEmbedder(modelManager)
     val knowledgePackManager = KnowledgePackManager(

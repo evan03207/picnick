@@ -265,7 +265,8 @@ internal fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                     awaitingPhotoPermissionResult = true
                     photoPermissionLauncher.launch(photoPermissions)
                 },
-                onOpenAppSettings = ::openAppSystemSettings
+                onOpenAppSettings = ::openAppSystemSettings,
+                onSelectSearchDebounceMs = vm::setSearchDebounceMs
             )
         }
     }
@@ -514,7 +515,10 @@ internal fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                         onOpenSettings = { showSettings = true },
                         onPhotoClick = ::openPhotoViewer,
                         onCancelSearch = vm::cancelActiveSearch,
-                        onRetrySearch = vm::retrySearch
+                        onRetrySearch = vm::retrySearch,
+                        onQueryStateChange = vm::updateQuery,
+                        onFirstThumbVisible = vm::reportFirstThumbVisible,
+                        onFirstScreenComplete = vm::reportFirstScreenComplete
                     )
 
                     MainTab.ALBUMS -> AlbumsScreen(

@@ -3,6 +3,8 @@ package com.picnick.app.ui.screens
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -13,6 +15,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -31,7 +34,7 @@ import com.picnick.app.data.local.IndexProgressStats
 import com.picnick.app.data.settings.IndexingPreferences
 import com.picnick.app.ui.PlaceResolveState
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun IndexSettingsSheet(
     stats: IndexProgressStats,
@@ -58,7 +61,8 @@ fun IndexSettingsSheet(
     onReplayOnboarding: () -> Unit = {},
     hasMediaAccess: Boolean = true,
     onRequestMediaPermission: (() -> Unit)? = null,
-    onOpenAppSettings: (() -> Unit)? = null
+    onOpenAppSettings: (() -> Unit)? = null,
+    onSelectSearchDebounceMs: (Long) -> Unit = {}
 ) {
     val progress = if (stats.totalCount > 0) {
         stats.indexedCount.toFloat() / stats.totalCount.toFloat()
@@ -299,6 +303,37 @@ fun IndexSettingsSheet(
                 } else {
                     OutlinedButton(onClick = onReResolvePlaces, enabled = hasMediaAccess) {
                         Text("精準重解析地點")
+                    }
+                }
+            }
+
+            HorizontalDivider()
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("搜尋輸入防抖延遲", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "調整停止打字後觸發自動搜尋的等待時間（可隨時切回預設 380 ms）",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                val debouncePresets = listOf(
+                    380L to "380 ms (預設)",
+                    250L to "250 ms",
+                    220L to "220 ms",
+                    200L to "200 ms",
+                    150L to "150 ms"
+                )
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    debouncePresets.forEach { (ms, label) ->
+                        FilterChip(
+                            selected = prefs.searchDebounceMs == ms,
+                            onClick = { onSelectSearchDebounceMs(ms) },
+                            label = { Text(label) }
+                        )
                     }
                 }
             }

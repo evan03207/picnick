@@ -1,5 +1,6 @@
 package com.picnick.app.domain
 
+import android.os.SystemClock
 import com.picnick.app.ai.DefaultCategories
 import com.picnick.app.ai.MultimodalEmbedder
 import com.picnick.app.data.geo.PlaceNameLocalizer
@@ -21,6 +22,7 @@ import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.coroutineContext
 import kotlin.math.sqrt
 
 enum class SearchScope(val label: String) {
@@ -118,12 +120,13 @@ data class SearchResultItem(
  * - 支援 SearchScope（全部 / 僅文字 / 僅內容 / 活動／地點）
  * - OCR 改採完整詞組 AND 精準匹配，徹底消除單字 OR 造成的無關雜訊
  */
-class HybridSearchEngine(
+class HybridSearchEngine @JvmOverloads constructor(
     private val photoDao: PhotoDao,
     private val embedder: MultimodalEmbedder,
     private val knowledgePackManager: KnowledgePackManager,
     private val eventLabelDao: EventLabelDao,
-    private val isVisualConceptLexiconEnabled: () -> Boolean = { true }
+    private val isVisualConceptLexiconEnabled: () -> Boolean = { true },
+    private val nanoTimeProvider: () -> Long = { SystemClock.elapsedRealtimeNanos() }
 ) {
     private class EmbeddingMatrix(
         val version: Int,
@@ -314,6 +317,8 @@ class HybridSearchEngine(
         onPreliminaryCount: (suspend (Int) -> Unit)? = null,
         onSearchPathResolved: (suspend (Boolean) -> Unit)? = null
     ): SearchResponse = withContext(Dispatchers.Default) {
+        val collector = coroutineContext[SearchTelemetryContext]?.collector
+        val nonSemanticStartNs = nanoTimeProvider()
         val syntax = parseDiscordPrefixes(filter.query)
 
         val effectiveScope = syntax.scope ?: filter.scope
@@ -394,8 +399,12 @@ class HybridSearchEngine(
             val rawItems = candidates.map {
                 SearchResultItem(photo = it.toLightPhotoEntity(), score = 1f, matchReason = "")
             }
+            collector?.addDbAndNonSemanticNs(nanoTimeProvider() - nonSemanticStartNs)
+            val verifyStartNs = nanoTimeProvider()
+            val verified = verifyVisibleStamps(rawItems)
+            collector?.addFinalVerificationNs(nanoTimeProvider() - verifyStartNs)
             return@withContext SearchResponse(
-                items = verifyVisibleStamps(rawItems),
+                items = verified,
                 parsedQuery = parsedBase,
                 highlightTerms = emptyList()
             )
@@ -422,8 +431,12 @@ class HybridSearchEngine(
                             matchReason = fastSource.label
                         )
                     }
+                    collector?.addDbAndNonSemanticNs(nanoTimeProvider() - nonSemanticStartNs)
+                    val verifyStartNs = nanoTimeProvider()
+                    val verified = verifyVisibleStamps(rawItems)
+                    collector?.addFinalVerificationNs(nanoTimeProvider() - verifyStartNs)
                     return@withContext SearchResponse(
-                        items = verifyVisibleStamps(rawItems),
+                        items = verified,
                         parsedQuery = parsedBase.copy(chips = parsedBase.chips + extraChips),
                         highlightTerms = emptyList()
                     )
@@ -600,6 +613,8 @@ class HybridSearchEngine(
         val willRunSemantic = semanticTarget.isNotBlank() && embedder.isReady
         onSearchPathResolved?.invoke(willRunSemantic)
 
+        var nonSemanticRecorded = false
+        var vectorStartNs = 0L
         if (!skipSemanticForPurePlace && (effectiveScope == SearchScope.ALL || effectiveScope == SearchScope.CONTENT)) {
             if (semanticTarget.isNotBlank()) {
                 val semanticTerms = splitExactTerms(semanticTarget)
@@ -621,7 +636,10 @@ class HybridSearchEngine(
                     }
                 }
 
+                collector?.addDbAndNonSemanticNs(nanoTimeProvider() - nonSemanticStartNs)
+                nonSemanticRecorded = true
                 val queryVector = encodeSemanticQuery(semanticTarget)
+                vectorStartNs = nanoTimeProvider()
                 if (queryVector != null) {
                     val cfg = embedder.config
                     val matrix = ensureEmbeddingMatrix(cfg.version)
@@ -673,6 +691,10 @@ class HybridSearchEngine(
                 }
             }
         }
+        if (!nonSemanticRecorded) {
+            collector?.addDbAndNonSemanticNs(nanoTimeProvider() - nonSemanticStartNs)
+            vectorStartNs = nanoTimeProvider()
+        }
 
         val resultsRaw = scored.entries
             .mapNotNull { (id, s) ->
@@ -689,9 +711,12 @@ class HybridSearchEngine(
                 compareByDescending<SearchResultItem> { it.score }
                     .thenByDescending { it.photo.dateTakenMillis }
             )
+        collector?.addVectorScanAndRankNs(nanoTimeProvider() - vectorStartNs)
 
         // QA-35：回傳前核對最新可見性、媒體實例身分與內容版本，擋掉撤權、同秒編輯或同 ID 換圖的舊結果
+        val verifyStartNs = nanoTimeProvider()
         val results = verifyVisibleStamps(resultsRaw)
+        collector?.addFinalVerificationNs(nanoTimeProvider() - verifyStartNs)
 
         SearchResponse(
             items = results,
@@ -790,6 +815,8 @@ class HybridSearchEngine(
         anchor: PhotoEntity,
         windowHours: Long = 4L
     ): List<SearchResultItem> = withContext(Dispatchers.Default) {
+        val collector = coroutineContext[SearchTelemetryContext]?.collector
+        val dbStartNs = nanoTimeProvider()
         val delta = windowHours * 60L * 60L * 1000L
         val photos = photoDao.getPhotosInTimeWindow(
             startMillis = anchor.dateTakenMillis - delta,
@@ -802,7 +829,11 @@ class HybridSearchEngine(
                 matchReason = if (photo.mediaId == anchor.mediaId) "目前照片" else "同場拍攝"
             )
         }
-        verifyVisibleStamps(raw)
+        collector?.addDbAndNonSemanticNs(nanoTimeProvider() - dbStartNs)
+        val verifyStartNs = nanoTimeProvider()
+        val verified = verifyVisibleStamps(raw)
+        collector?.addFinalVerificationNs(nanoTimeProvider() - verifyStartNs)
+        verified
     }
 
     /** 順藤摸瓜：複用本機 embedding 找出視覺最相似的照片（排除自己） */
@@ -811,18 +842,35 @@ class HybridSearchEngine(
         topK: Int = 40,
         minCosine: Float = 0.65f
     ): List<SearchResultItem> = withContext(Dispatchers.Default) {
+        val collector = coroutineContext[SearchTelemetryContext]?.collector
+        val dbStartNs = nanoTimeProvider()
         val targetVersion = embedder.config.version
-        if (anchor.embeddingVersion != targetVersion) return@withContext emptyList()
-        val anchorBytes = anchor.embedding ?: photoDao.getPhoto(anchor.mediaId)?.embedding ?: return@withContext emptyList()
+        if (anchor.embeddingVersion != targetVersion) {
+            collector?.addDbAndNonSemanticNs(nanoTimeProvider() - dbStartNs)
+            return@withContext emptyList()
+        }
+        val anchorBytes = anchor.embedding ?: photoDao.getPhoto(anchor.mediaId)?.embedding ?: run {
+            collector?.addDbAndNonSemanticNs(nanoTimeProvider() - dbStartNs)
+            return@withContext emptyList()
+        }
         val anchorVec = EmbeddingCodec.decode(anchorBytes)
-        val matrix = ensureEmbeddingMatrix(targetVersion) ?: return@withContext emptyList()
+        collector?.addDbAndNonSemanticNs(nanoTimeProvider() - dbStartNs)
+
+        val vectorStartNs = nanoTimeProvider()
+        val matrix = ensureEmbeddingMatrix(targetVersion) ?: run {
+            collector?.addVectorScanAndRankNs(nanoTimeProvider() - vectorStartNs)
+            return@withContext emptyList()
+        }
         val matches = matrix.idToIndex.keys.mapNotNull { mediaId ->
             if (mediaId == anchor.mediaId) return@mapNotNull null
             val sim = matrix.dot(anchorVec, mediaId) ?: return@mapNotNull null
             if (sim >= minCosine) mediaId to sim else null
         }.sortedByDescending { it.second }.take(topK)
 
-        if (matches.isEmpty()) return@withContext emptyList()
+        if (matches.isEmpty()) {
+            collector?.addVectorScanAndRankNs(nanoTimeProvider() - vectorStartNs)
+            return@withContext emptyList()
+        }
         val photoMap = photoDao.getPhotosByIds(matches.map { it.first }).associateBy { it.mediaId }
         val raw = matches.mapNotNull { (id, sim) ->
             val photo = photoMap[id] ?: return@mapNotNull null
@@ -833,7 +881,11 @@ class HybridSearchEngine(
             }
             SearchResultItem(photo = photo, score = sim, matchReason = label)
         }
-        verifyVisibleStamps(raw)
+        collector?.addVectorScanAndRankNs(nanoTimeProvider() - vectorStartNs)
+        val verifyStartNs = nanoTimeProvider()
+        val verified = verifyVisibleStamps(raw)
+        collector?.addFinalVerificationNs(nanoTimeProvider() - verifyStartNs)
+        verified
     }
 
     private fun splitExactTerms(raw: String): List<String> =

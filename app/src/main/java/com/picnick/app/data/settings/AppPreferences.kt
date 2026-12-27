@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -17,7 +18,8 @@ data class IndexingPreferences(
     val autoUpdateKnowledgePacks: Boolean = true,
     val onboardingCompletedVersion: Int = 0,
     val enableVisualConceptLexicon: Boolean = true,
-    val onboardingInProgress: Boolean = false
+    val onboardingInProgress: Boolean = false,
+    val searchDebounceMs: Long = AppPreferences.DEFAULT_SEARCH_DEBOUNCE_MS
 )
 
 class AppPreferences(private val context: Context) {
@@ -29,6 +31,7 @@ class AppPreferences(private val context: Context) {
         val ONBOARDING_COMPLETED_VERSION = intPreferencesKey("onboarding_completed_version")
         val ENABLE_VISUAL_CONCEPT_LEXICON = booleanPreferencesKey("enable_visual_concept_lexicon")
         val ONBOARDING_IN_PROGRESS = booleanPreferencesKey("onboarding_in_progress")
+        val SEARCH_DEBOUNCE_MS = longPreferencesKey("search_debounce_ms")
     }
 
     val preferences: Flow<IndexingPreferences> = context.dataStore.data.map { prefs ->
@@ -39,7 +42,8 @@ class AppPreferences(private val context: Context) {
             autoUpdateKnowledgePacks = prefs[Keys.AUTO_UPDATE_KNOWLEDGE] ?: true,
             onboardingCompletedVersion = prefs[Keys.ONBOARDING_COMPLETED_VERSION] ?: 0,
             enableVisualConceptLexicon = prefs[Keys.ENABLE_VISUAL_CONCEPT_LEXICON] ?: true,
-            onboardingInProgress = prefs[Keys.ONBOARDING_IN_PROGRESS] ?: false
+            onboardingInProgress = prefs[Keys.ONBOARDING_IN_PROGRESS] ?: false,
+            searchDebounceMs = (prefs[Keys.SEARCH_DEBOUNCE_MS] ?: DEFAULT_SEARCH_DEBOUNCE_MS).coerceIn(0L, 2_000L)
         )
     }
 
@@ -71,7 +75,12 @@ class AppPreferences(private val context: Context) {
         context.dataStore.edit { it[Keys.ONBOARDING_IN_PROGRESS] = inProgress }
     }
 
+    suspend fun setSearchDebounceMs(ms: Long) {
+        context.dataStore.edit { it[Keys.SEARCH_DEBOUNCE_MS] = ms.coerceIn(0L, 2_000L) }
+    }
+
     companion object {
         const val CURRENT_ONBOARDING_VERSION = 1
+        const val DEFAULT_SEARCH_DEBOUNCE_MS = 380L
     }
 }

@@ -33,6 +33,10 @@ import com.picnick.app.domain.InferredChip
 import com.picnick.app.domain.SearchFilter
 import com.picnick.app.domain.SearchResultItem
 import com.picnick.app.domain.SearchScope
+import com.picnick.app.domain.SearchSpanCollector
+import com.picnick.app.domain.SearchTelemetryContext
+import com.picnick.app.domain.SearchTelemetrySnapshot
+import com.picnick.app.domain.SearchTimingRecord
 import com.picnick.app.domain.TimeRangeFilter
 import com.picnick.app.indexing.IndexCoordinator
 import kotlinx.coroutines.CancellationException
@@ -51,6 +55,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 sealed interface PlaceResolveState {
     data object Idle : PlaceResolveState
@@ -165,7 +170,10 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     private val _embedderError = MutableStateFlow<String?>(null)
     val embedderError: StateFlow<String?> = _embedderError.asStateFlow()
 
+    val searchTelemetry: StateFlow<SearchTelemetrySnapshot> = container.searchTelemetry.snapshotFlow
+
     internal var elapsedMsProvider: () -> Long = { SystemClock.elapsedRealtime() }
+    internal var nanoTimeProvider: () -> Long = { SystemClock.elapsedRealtimeNanos() }
 
     private var searchJob: Job? = null
     private var stageTimerJob: Job? = null
@@ -177,6 +185,14 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     private var lastSyncStartedAtMillis: Long = 0L
     private var lastQuickStartLimitEnqueued: Int = 0
     private var lastLexiconEnabled: Boolean? = null
+    private var explicitDebounceOverrideMs: Long? = null
+    private var isImeComposing: Boolean = false
+    @Volatile
+    private var inFlightLexiconEnabled: Boolean? = null
+    private val formalStartNsLock = Any()
+    private val formalStartNsBySeq = object : LinkedHashMap<Long, Long>(32, 0.75f, false) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, Long>?): Boolean = size > 32
+    }
 
     init {
         viewModelScope.launch {
@@ -395,14 +411,74 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun updateQuery(query: String) {
+    fun getSearchTelemetrySnapshot(): SearchTelemetrySnapshot = container.searchTelemetry.snapshot()
+
+    fun setSearchDebounceMs(ms: Long) {
+        val clamped = ms.coerceIn(0L, 2_000L)
+        explicitDebounceOverrideMs = clamped
+        viewModelScope.launch {
+            container.preferences.setSearchDebounceMs(clamped)
+        }
+    }
+
+    fun reportFirstThumbVisible(querySeq: Long) {
+        if (querySeq != currentQuerySeq) return
+        val startNs = synchronized(formalStartNsLock) { formalStartNsBySeq[querySeq] } ?: return
+        val elapsedMs = ((nanoTimeProvider() - startNs) / 1_000_000L).coerceAtLeast(0L)
+        container.searchTelemetry.recordFirstThumbVisible(querySeq, elapsedMs)
+    }
+
+    fun reportFirstScreenComplete(querySeq: Long) {
+        if (querySeq != currentQuerySeq) return
+        val startNs = synchronized(formalStartNsLock) { formalStartNsBySeq[querySeq] } ?: return
+        val elapsedMs = ((nanoTimeProvider() - startNs) / 1_000_000L).coerceAtLeast(0L)
+        container.searchTelemetry.recordFirstScreenComplete(querySeq, elapsedMs)
+    }
+
+    private fun currentDebounceMs(): Long = explicitDebounceOverrideMs ?: _indexingPrefs.value.searchDebounceMs
+
+    private fun normalizeFilterForDedup(filter: SearchFilter): SearchFilter =
+        filter.copy(query = filter.query.trim())
+
+    fun updateQuery(query: String, isComposing: Boolean = false) {
+        if (isComposing) {
+            isImeComposing = true
+            val prevPhase = _searchState.value.phase
+            if (searchJob?.isActive == true && prevPhase != SearchPhase.IDLE && prevPhase != SearchPhase.CANCELLED) {
+                container.searchTelemetry.recordCancelled()
+            }
+            val seq = ++currentQuerySeq
+            searchJob?.cancel()
+            searchJob = null
+            stageTimerJob?.cancel()
+            stageTimerJob = null
+            lastRetryAction = null
+            inFlightLexiconEnabled = null
+            _searchState.update {
+                it.copy(
+                    filter = it.filter.copy(query = query, dismissedInferenceKeys = emptySet()),
+                    activeHeaderTitle = null,
+                    querySeq = seq,
+                    phase = SearchPhase.IDLE,
+                    results = emptyList(),
+                    inferredChips = emptyList(),
+                    highlightTerms = emptyList(),
+                    preliminaryCount = null,
+                    elapsedMs = 0L,
+                    errorMessage = null,
+                    isSearching = false
+                )
+            }
+            return
+        }
+        isImeComposing = false
         _searchState.update {
             it.copy(
                 filter = it.filter.copy(query = query, dismissedInferenceKeys = emptySet()),
                 activeHeaderTitle = null
             )
         }
-        triggerSearch(debounceMs = 380L)
+        triggerSearch(debounceMs = currentDebounceMs())
     }
 
     fun dismissInferenceChip(key: String) {
@@ -417,8 +493,36 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun submitSearch(query: String) {
+        isImeComposing = false
         val trimmed = query.trim()
-        _searchState.update { it.copy(filter = it.filter.copy(query = trimmed), activeHeaderTitle = null) }
+        val cur = _searchState.value
+        val queryChanged = trimmed != cur.filter.query.trim()
+        val nextDismissed = if (queryChanged) emptySet() else cur.filter.dismissedInferenceKeys
+        val candidateFilter = cur.filter.copy(
+            query = trimmed,
+            dismissedInferenceKeys = nextDismissed
+        )
+        val isFormalInFlight = cur.phase == SearchPhase.SEARCHING_LIGHT ||
+            cur.phase == SearchPhase.SEARCHING_HINT ||
+            cur.phase == SearchPhase.PRELIMINARY_MATCHED ||
+            cur.phase == SearchPhase.SEARCHING_SLOW
+        if (isFormalInFlight &&
+            searchJob?.isActive == true &&
+            cur.activeHeaderTitle == null &&
+            normalizeFilterForDedup(cur.filter) == normalizeFilterForDedup(candidateFilter) &&
+            inFlightLexiconEnabled == container.visualConceptLexiconEnabled
+        ) {
+            return
+        }
+        _searchState.update {
+            it.copy(
+                filter = it.filter.copy(
+                    query = trimmed,
+                    dismissedInferenceKeys = nextDismissed
+                ),
+                activeHeaderTitle = null
+            )
+        }
         if (trimmed.isNotBlank()) {
             viewModelScope.launch {
                 container.recentSearchDao.upsert(RecentSearchEntity(query = trimmed))
@@ -507,7 +611,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
         _searchState.update {
             it.copy(filter = it.filter.copy(query = "$current$sep$prefix"))
         }
-        triggerSearch(debounceMs = 380L)
+        triggerSearch(debounceMs = currentDebounceMs())
     }
 
     fun setCityFilter(city: String?) {
@@ -516,6 +620,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun openCategoryInSearch(categoryKey: String, title: String) {
+        isImeComposing = false
         _searchState.value = SearchUiState(
             filter = SearchFilter(categoryKey = categoryKey),
             activeHeaderTitle = "主題：$title"
@@ -524,6 +629,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun openBucketInSearch(bucketName: String) {
+        isImeComposing = false
         _searchState.value = SearchUiState(
             filter = SearchFilter(bucketName = bucketName),
             activeHeaderTitle = "資料夾：$bucketName"
@@ -532,6 +638,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun openSourceTypeInSearch(sourceType: PhotoSourceType) {
+        isImeComposing = false
         _searchState.value = SearchUiState(
             filter = SearchFilter(
                 sourceType = sourceType,
@@ -543,6 +650,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun openSmartAlbumInSearch(album: SmartAlbumEntity) {
+        isImeComposing = false
         val scope = runCatching { SearchScope.valueOf(album.scopeName) }.getOrDefault(SearchScope.ALL)
         val sourceType = PhotoSourceType.fromKey(album.sourceFilter)
             ?: if (album.onlyScreenshots) PhotoSourceType.SCREENSHOT else null
@@ -600,6 +708,16 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
         retryAction: () -> Unit,
         block: suspend () -> List<SearchResultItem>
     ) {
+        isImeComposing = false
+        val prevPhase = _searchState.value.phase
+        if (searchJob?.isActive == true &&
+            (prevPhase == SearchPhase.SEARCHING_LIGHT ||
+                prevPhase == SearchPhase.SEARCHING_HINT ||
+                prevPhase == SearchPhase.PRELIMINARY_MATCHED ||
+                prevPhase == SearchPhase.SEARCHING_SLOW)
+        ) {
+            container.searchTelemetry.recordCancelled()
+        }
         val seq = ++currentQuerySeq
         searchJob?.cancel()
         searchJob = null
@@ -618,58 +736,137 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
 
         searchJob = viewModelScope.launch {
             val formalStartMs = elapsedMsProvider()
-            val localTimer = launch {
-                delay(150L)
-                if (currentQuerySeq != seq) return@launch
-                val elapsed150 = (elapsedMsProvider() - formalStartMs).coerceAtLeast(150L)
-                _searchState.update { state ->
-                    if (state.querySeq != seq || state.phase != SearchPhase.SEARCHING_LIGHT) return@update state
-                    state.copy(phase = SearchPhase.SEARCHING_HINT, elapsedMs = elapsed150)
-                }
-                delay(2850L)
-                if (currentQuerySeq != seq) return@launch
-                val elapsed3000 = (elapsedMsProvider() - formalStartMs).coerceAtLeast(3000L)
-                _searchState.update { state ->
-                    if (state.querySeq != seq || state.phase != SearchPhase.SEARCHING_HINT) return@update state
-                    state.copy(phase = SearchPhase.SEARCHING_SLOW, elapsedMs = elapsed3000)
-                }
+            val formalStartNs = nanoTimeProvider()
+            synchronized(formalStartNsLock) {
+                formalStartNsBySeq[seq] = formalStartNs
             }
-            stageTimerJob = localTimer
+            val spanCollector = SearchSpanCollector()
+            val indexingActiveAtStart = container.foregroundSearchCoordinator.isIndexingActive.value
+            val configuredDebounce = currentDebounceMs()
+            var firstFeedbackNs: Long? = null
+            container.foregroundSearchCoordinator.beginForegroundSearch(seq)
             try {
-                val items = block()
-                localTimer.cancel()
-                if (stageTimerJob === localTimer) stageTimerJob = null
-                if (currentQuerySeq != seq) return@launch
-                val totalElapsed = (elapsedMsProvider() - formalStartMs).coerceAtLeast(0L)
-                _searchState.update { state ->
-                    if (state.querySeq != seq) return@update state
-                    state.copy(
-                        results = items,
-                        phase = SearchPhase.COMPLETED,
-                        isSearching = false,
-                        elapsedMs = totalElapsed,
-                        errorMessage = null
+                val localTimer = launch {
+                    delay(150L)
+                    if (currentQuerySeq != seq) return@launch
+                    val elapsed150 = (elapsedMsProvider() - formalStartMs).coerceAtLeast(150L)
+                    _searchState.update { state ->
+                        if (state.querySeq != seq || state.phase != SearchPhase.SEARCHING_LIGHT) return@update state
+                        if (firstFeedbackNs == null) firstFeedbackNs = nanoTimeProvider()
+                        state.copy(phase = SearchPhase.SEARCHING_HINT, elapsedMs = elapsed150)
+                    }
+                    delay(2850L)
+                    if (currentQuerySeq != seq) return@launch
+                    val elapsed3000 = (elapsedMsProvider() - formalStartMs).coerceAtLeast(3000L)
+                    _searchState.update { state ->
+                        if (state.querySeq != seq || state.phase != SearchPhase.SEARCHING_HINT) return@update state
+                        if (firstFeedbackNs == null) firstFeedbackNs = nanoTimeProvider()
+                        state.copy(phase = SearchPhase.SEARCHING_SLOW, elapsedMs = elapsed3000)
+                    }
+                }
+                stageTimerJob = localTimer
+                try {
+                    val items = withContext(SearchTelemetryContext(spanCollector)) { block() }
+                    localTimer.cancel()
+                    if (stageTimerJob === localTimer) stageTimerJob = null
+                    if (currentQuerySeq != seq) {
+                        container.searchTelemetry.recordStaleBlocked()
+                        return@launch
+                    }
+                    val totalElapsed = (elapsedMsProvider() - formalStartMs).coerceAtLeast(0L)
+                    val publishStartNs = nanoTimeProvider()
+                    _searchState.update { state ->
+                        if (state.querySeq != seq) return@update state
+                        state.copy(
+                            results = items,
+                            phase = SearchPhase.COMPLETED,
+                            isSearching = false,
+                            elapsedMs = totalElapsed,
+                            errorMessage = null
+                        )
+                    }
+                    val publishEndNs = nanoTimeProvider()
+                    val feedbackNs = firstFeedbackNs ?: publishEndNs
+                    container.searchTelemetry.recordCompleted(
+                        SearchTimingRecord(
+                            querySeq = seq,
+                            debounceWaitMs = 0L,
+                            firstFeedbackMs = ((feedbackNs - formalStartNs) / 1_000_000L).coerceAtLeast(0L),
+                            dbAndNonSemanticMs = spanCollector.dbAndNonSemanticMs(),
+                            modelLockWaitMs = spanCollector.modelLockWaitMs(),
+                            modelLoadMs = spanCollector.modelLoadMs(),
+                            tokenizeMs = spanCollector.tokenizeMs(),
+                            textCacheLookupMs = spanCollector.textCacheLookupMs(),
+                            textInferenceMs = spanCollector.textInferenceMs(),
+                            vectorScanAndRankMs = spanCollector.vectorScanAndRankMs(),
+                            finalVerificationMs = spanCollector.finalVerificationMs(),
+                            statePublishMs = ((publishEndNs - publishStartNs) / 1_000_000L).coerceAtLeast(0L),
+                            totalFormalMs = ((publishEndNs - formalStartNs) / 1_000_000L).coerceAtLeast(0L),
+                            scope = SearchScope.ALL,
+                            finalPhase = SearchPhase.COMPLETED,
+                            cacheHitLevel = spanCollector.resolveCacheHitLevel(),
+                            resultCount = items.size,
+                            textInferenceCount = spanCollector.textInferenceCount,
+                            modelReloadCount = spanCollector.modelReloadCount,
+                            isColdModel = spanCollector.isColdModel,
+                            isIndexingActive = indexingActiveAtStart || container.foregroundSearchCoordinator.isIndexingActive.value,
+                            debounceMsConfig = configuredDebounce
+                        )
+                    )
+                } catch (ce: CancellationException) {
+                    localTimer.cancel()
+                    if (stageTimerJob === localTimer) stageTimerJob = null
+                    throw ce
+                } catch (_: Throwable) {
+                    localTimer.cancel()
+                    if (stageTimerJob === localTimer) stageTimerJob = null
+                    if (currentQuerySeq != seq) {
+                        container.searchTelemetry.recordStaleBlocked()
+                        return@launch
+                    }
+                    val totalElapsed = (elapsedMsProvider() - formalStartMs).coerceAtLeast(0L)
+                    val publishStartNs = nanoTimeProvider()
+                    _searchState.update { state ->
+                        if (state.querySeq != seq) return@update state
+                        state.copy(
+                            results = emptyList(),
+                            phase = SearchPhase.FAILED,
+                            isSearching = false,
+                            elapsedMs = totalElapsed,
+                            errorMessage = "搜尋時發生錯誤，請稍後重試"
+                        )
+                    }
+                    val publishEndNs = nanoTimeProvider()
+                    val feedbackNs = firstFeedbackNs ?: publishEndNs
+                    container.searchTelemetry.recordCompleted(
+                        SearchTimingRecord(
+                            querySeq = seq,
+                            debounceWaitMs = 0L,
+                            firstFeedbackMs = ((feedbackNs - formalStartNs) / 1_000_000L).coerceAtLeast(0L),
+                            dbAndNonSemanticMs = spanCollector.dbAndNonSemanticMs(),
+                            modelLockWaitMs = spanCollector.modelLockWaitMs(),
+                            modelLoadMs = spanCollector.modelLoadMs(),
+                            tokenizeMs = spanCollector.tokenizeMs(),
+                            textCacheLookupMs = spanCollector.textCacheLookupMs(),
+                            textInferenceMs = spanCollector.textInferenceMs(),
+                            vectorScanAndRankMs = spanCollector.vectorScanAndRankMs(),
+                            finalVerificationMs = spanCollector.finalVerificationMs(),
+                            statePublishMs = ((publishEndNs - publishStartNs) / 1_000_000L).coerceAtLeast(0L),
+                            totalFormalMs = ((publishEndNs - formalStartNs) / 1_000_000L).coerceAtLeast(0L),
+                            scope = SearchScope.ALL,
+                            finalPhase = SearchPhase.FAILED,
+                            cacheHitLevel = spanCollector.resolveCacheHitLevel(),
+                            resultCount = 0,
+                            textInferenceCount = spanCollector.textInferenceCount,
+                            modelReloadCount = spanCollector.modelReloadCount,
+                            isColdModel = spanCollector.isColdModel,
+                            isIndexingActive = indexingActiveAtStart || container.foregroundSearchCoordinator.isIndexingActive.value,
+                            debounceMsConfig = configuredDebounce
+                        )
                     )
                 }
-            } catch (ce: CancellationException) {
-                localTimer.cancel()
-                if (stageTimerJob === localTimer) stageTimerJob = null
-                throw ce
-            } catch (_: Throwable) {
-                localTimer.cancel()
-                if (stageTimerJob === localTimer) stageTimerJob = null
-                if (currentQuerySeq != seq) return@launch
-                val totalElapsed = (elapsedMsProvider() - formalStartMs).coerceAtLeast(0L)
-                _searchState.update { state ->
-                    if (state.querySeq != seq) return@update state
-                    state.copy(
-                        results = emptyList(),
-                        phase = SearchPhase.FAILED,
-                        isSearching = false,
-                        elapsedMs = totalElapsed,
-                        errorMessage = "搜尋時發生錯誤，請稍後重試"
-                    )
-                }
+            } finally {
+                container.foregroundSearchCoordinator.endForegroundSearch(seq)
             }
         }
     }
@@ -771,12 +968,18 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun clearSearch() {
+        isImeComposing = false
+        val prevPhase = _searchState.value.phase
+        if (searchJob?.isActive == true && prevPhase != SearchPhase.IDLE && prevPhase != SearchPhase.CANCELLED) {
+            container.searchTelemetry.recordCancelled()
+        }
         val seq = ++currentQuerySeq
         searchJob?.cancel()
         searchJob = null
         stageTimerJob?.cancel()
         stageTimerJob = null
         lastRetryAction = null
+        inFlightLexiconEnabled = null
         _searchState.value = SearchUiState(querySeq = seq, phase = SearchPhase.IDLE)
     }
 
@@ -788,11 +991,13 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
             cur.phase == SearchPhase.PRELIMINARY_MATCHED ||
             cur.phase == SearchPhase.SEARCHING_SLOW
         if (!active) return
+        container.searchTelemetry.recordCancelled()
         val seq = ++currentQuerySeq
         searchJob?.cancel()
         searchJob = null
         stageTimerJob?.cancel()
         stageTimerJob = null
+        inFlightLexiconEnabled = null
         _searchState.update {
             it.copy(
                 querySeq = seq,
@@ -954,6 +1159,45 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun triggerSearch(debounceMs: Long) {
+        if (isImeComposing) {
+            val prevPhase = _searchState.value.phase
+            if (searchJob?.isActive == true && prevPhase != SearchPhase.IDLE && prevPhase != SearchPhase.CANCELLED) {
+                container.searchTelemetry.recordCancelled()
+            }
+            val seq = ++currentQuerySeq
+            searchJob?.cancel()
+            searchJob = null
+            stageTimerJob?.cancel()
+            stageTimerJob = null
+            lastRetryAction = null
+            inFlightLexiconEnabled = null
+            _searchState.update {
+                it.copy(
+                    querySeq = seq,
+                    phase = SearchPhase.IDLE,
+                    results = emptyList(),
+                    inferredChips = emptyList(),
+                    highlightTerms = emptyList(),
+                    preliminaryCount = null,
+                    isAiInferencePath = false,
+                    elapsedMs = 0L,
+                    errorMessage = null,
+                    isSearching = false
+                )
+            }
+            return
+        }
+        val prevPhase = _searchState.value.phase
+        if (searchJob?.isActive == true &&
+            (prevPhase == SearchPhase.SEARCHING_LIGHT ||
+                prevPhase == SearchPhase.SEARCHING_HINT ||
+                prevPhase == SearchPhase.PRELIMINARY_MATCHED ||
+                prevPhase == SearchPhase.SEARCHING_SLOW)
+        ) {
+            container.searchTelemetry.recordCancelled()
+        }
+        val scheduledAtNs = nanoTimeProvider()
+        val prefsReadyAtSchedule = _prefsReady.value
         val seq = ++currentQuerySeq
         searchJob?.cancel()
         searchJob = null
@@ -964,6 +1208,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
         val filter = _searchState.value.filter
         if (!filter.hasActiveConstraints) {
             lastRetryAction = null
+            inFlightLexiconEnabled = null
             _searchState.update {
                 it.copy(
                     querySeq = seq,
@@ -982,6 +1227,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
             return
         }
 
+        inFlightLexiconEnabled = container.visualConceptLexiconEnabled
         val aiPath = container.searchEngine.willAttemptSemanticInference(filter)
         _searchState.update {
             it.copy(
@@ -999,9 +1245,32 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
         }
 
         searchJob = viewModelScope.launch {
+            var effectiveDebounceMs = debounceMs
             if (debounceMs > 0L) {
-                delay(debounceMs)
-                if (currentQuerySeq != seq) return@launch
+                val waitStartNs = nanoTimeProvider()
+                if (!prefsReadyAtSchedule && explicitDebounceOverrideMs == null) {
+                    val persistedMs = if (_prefsReady.value) {
+                        _indexingPrefs.value.searchDebounceMs
+                    } else {
+                        runCatching { container.preferences.preferences.first() }
+                            .getOrNull()
+                            ?.also { if (!_prefsReady.value) _indexingPrefs.value = it }
+                            ?.searchDebounceMs
+                    }
+                    if (persistedMs != null) {
+                        effectiveDebounceMs = explicitDebounceOverrideMs ?: persistedMs
+                    }
+                }
+                val elapsedFetchMs = ((nanoTimeProvider() - waitStartNs) / 1_000_000L).coerceAtLeast(0L)
+                val remainingMs = (effectiveDebounceMs - elapsedFetchMs).coerceAtLeast(0L)
+                if (remainingMs > 0L) {
+                    delay(remainingMs)
+                }
+                if (currentQuerySeq != seq) {
+                    container.searchTelemetry.recordStaleBlocked()
+                    return@launch
+                }
+                inFlightLexiconEnabled = container.visualConceptLexiconEnabled
                 _searchState.update { state ->
                     if (state.querySeq != seq) return@update state
                     state.copy(
@@ -1012,113 +1281,201 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
 
+            val configuredDebounce = if (debounceMs > 0L) effectiveDebounceMs else currentDebounceMs()
             val formalStartMs = elapsedMsProvider()
-            var reached400Ms = false
-            val localTimer = launch {
-                delay(150L)
-                if (currentQuerySeq != seq) return@launch
-                val elapsed150 = (elapsedMsProvider() - formalStartMs).coerceAtLeast(150L)
-                _searchState.update { state ->
-                    if (state.querySeq != seq || state.phase != SearchPhase.SEARCHING_LIGHT) return@update state
-                    state.copy(phase = SearchPhase.SEARCHING_HINT, elapsedMs = elapsed150)
-                }
-
-                delay(250L)
-                if (currentQuerySeq != seq) return@launch
-                reached400Ms = true
-                val elapsed400 = (elapsedMsProvider() - formalStartMs).coerceAtLeast(400L)
-                _searchState.update { state ->
-                    if (state.querySeq != seq || state.phase != SearchPhase.SEARCHING_HINT) return@update state
-                    val nextPhase = if ((state.preliminaryCount ?: 0) > 0) {
-                        SearchPhase.PRELIMINARY_MATCHED
-                    } else {
-                        SearchPhase.SEARCHING_HINT
-                    }
-                    state.copy(phase = nextPhase, elapsedMs = elapsed400)
-                }
-
-                delay(2600L)
-                if (currentQuerySeq != seq) return@launch
-                val elapsed3000 = (elapsedMsProvider() - formalStartMs).coerceAtLeast(3000L)
-                _searchState.update { state ->
-                    if (state.querySeq != seq ||
-                        (state.phase != SearchPhase.SEARCHING_HINT && state.phase != SearchPhase.PRELIMINARY_MATCHED)
-                    ) {
-                        return@update state
-                    }
-                    state.copy(phase = SearchPhase.SEARCHING_SLOW, elapsedMs = elapsed3000)
-                }
+            val formalStartNs = nanoTimeProvider()
+            synchronized(formalStartNsLock) {
+                formalStartNsBySeq[seq] = formalStartNs
             }
-            stageTimerJob = localTimer
-
+            val debounceWaitMs = if (debounceMs > 0L) {
+                ((formalStartNs - scheduledAtNs) / 1_000_000L).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+            val spanCollector = SearchSpanCollector()
+            val indexingActiveAtStart = container.foregroundSearchCoordinator.isIndexingActive.value
+            var firstFeedbackNs: Long? = null
+            var reached400Ms = false
+            container.foregroundSearchCoordinator.beginForegroundSearch(seq)
             try {
-                val response = container.searchEngine.search(
-                    filter = filter,
-                    onPreliminaryCount = { count ->
-                        if (currentQuerySeq != seq || count <= 0) return@search
-                        val nowElapsed = (elapsedMsProvider() - formalStartMs).coerceAtLeast(0L)
-                        _searchState.update { state ->
-                            if (state.querySeq != seq) return@update state
-                            val nextPhase = if ((reached400Ms || nowElapsed >= 400L) &&
-                                state.phase == SearchPhase.SEARCHING_HINT
-                            ) {
-                                SearchPhase.PRELIMINARY_MATCHED
-                            } else {
-                                state.phase
-                            }
-                            state.copy(
-                                preliminaryCount = count,
-                                phase = nextPhase,
-                                elapsedMs = maxOf(state.elapsedMs, nowElapsed)
-                            )
-                        }
-                    },
-                    onSearchPathResolved = { isAiPath ->
-                        if (currentQuerySeq != seq) return@search
-                        _searchState.update { state ->
-                            if (state.querySeq != seq) return@update state
-                            state.copy(isAiInferencePath = isAiPath)
-                        }
+                val localTimer = launch {
+                    delay(150L)
+                    if (currentQuerySeq != seq) return@launch
+                    val elapsed150 = (elapsedMsProvider() - formalStartMs).coerceAtLeast(150L)
+                    _searchState.update { state ->
+                        if (state.querySeq != seq || state.phase != SearchPhase.SEARCHING_LIGHT) return@update state
+                        if (firstFeedbackNs == null) firstFeedbackNs = nanoTimeProvider()
+                        state.copy(phase = SearchPhase.SEARCHING_HINT, elapsedMs = elapsed150)
                     }
-                )
-                localTimer.cancel()
-                if (stageTimerJob === localTimer) stageTimerJob = null
-                if (currentQuerySeq != seq) return@launch
-                val totalElapsed = (elapsedMsProvider() - formalStartMs).coerceAtLeast(0L)
-                _searchState.update { state ->
-                    if (state.querySeq != seq) return@update state
-                    state.copy(
-                        results = response.items,
-                        inferredChips = response.parsedQuery.chips,
-                        highlightTerms = response.highlightTerms,
-                        phase = SearchPhase.COMPLETED,
-                        isSearching = false,
-                        elapsedMs = totalElapsed,
-                        errorMessage = null
+
+                    delay(250L)
+                    if (currentQuerySeq != seq) return@launch
+                    reached400Ms = true
+                    val elapsed400 = (elapsedMsProvider() - formalStartMs).coerceAtLeast(400L)
+                    _searchState.update { state ->
+                        if (state.querySeq != seq || state.phase != SearchPhase.SEARCHING_HINT) return@update state
+                        if (firstFeedbackNs == null) firstFeedbackNs = nanoTimeProvider()
+                        val nextPhase = if ((state.preliminaryCount ?: 0) > 0) {
+                            SearchPhase.PRELIMINARY_MATCHED
+                        } else {
+                            SearchPhase.SEARCHING_HINT
+                        }
+                        state.copy(phase = nextPhase, elapsedMs = elapsed400)
+                    }
+
+                    delay(2600L)
+                    if (currentQuerySeq != seq) return@launch
+                    val elapsed3000 = (elapsedMsProvider() - formalStartMs).coerceAtLeast(3000L)
+                    _searchState.update { state ->
+                        if (state.querySeq != seq ||
+                            (state.phase != SearchPhase.SEARCHING_HINT && state.phase != SearchPhase.PRELIMINARY_MATCHED)
+                        ) {
+                            return@update state
+                        }
+                        if (firstFeedbackNs == null) firstFeedbackNs = nanoTimeProvider()
+                        state.copy(phase = SearchPhase.SEARCHING_SLOW, elapsedMs = elapsed3000)
+                    }
+                }
+                stageTimerJob = localTimer
+
+                try {
+                    val response = withContext(SearchTelemetryContext(spanCollector)) {
+                        container.searchEngine.search(
+                            filter = filter,
+                            onPreliminaryCount = { count ->
+                                if (currentQuerySeq != seq || count <= 0) return@search
+                                val nowElapsed = (elapsedMsProvider() - formalStartMs).coerceAtLeast(0L)
+                                _searchState.update { state ->
+                                    if (state.querySeq != seq) return@update state
+                                    val nextPhase = if ((reached400Ms || nowElapsed >= 400L) &&
+                                        state.phase == SearchPhase.SEARCHING_HINT
+                                    ) {
+                                        if (firstFeedbackNs == null) firstFeedbackNs = nanoTimeProvider()
+                                        SearchPhase.PRELIMINARY_MATCHED
+                                    } else {
+                                        state.phase
+                                    }
+                                    state.copy(
+                                        preliminaryCount = count,
+                                        phase = nextPhase,
+                                        elapsedMs = maxOf(state.elapsedMs, nowElapsed)
+                                    )
+                                }
+                            },
+                            onSearchPathResolved = { isAiPath ->
+                                if (currentQuerySeq != seq) return@search
+                                _searchState.update { state ->
+                                    if (state.querySeq != seq) return@update state
+                                    state.copy(isAiInferencePath = isAiPath)
+                                }
+                            }
+                        )
+                    }
+                    localTimer.cancel()
+                    if (stageTimerJob === localTimer) stageTimerJob = null
+                    if (currentQuerySeq != seq) {
+                        container.searchTelemetry.recordStaleBlocked()
+                        return@launch
+                    }
+                    val totalElapsed = (elapsedMsProvider() - formalStartMs).coerceAtLeast(0L)
+                    val publishStartNs = nanoTimeProvider()
+                    _searchState.update { state ->
+                        if (state.querySeq != seq) return@update state
+                        state.copy(
+                            results = response.items,
+                            inferredChips = response.parsedQuery.chips,
+                            highlightTerms = response.highlightTerms,
+                            phase = SearchPhase.COMPLETED,
+                            isSearching = false,
+                            elapsedMs = totalElapsed,
+                            errorMessage = null
+                        )
+                    }
+                    val publishEndNs = nanoTimeProvider()
+                    val feedbackNs = firstFeedbackNs ?: publishEndNs
+                    container.searchTelemetry.recordCompleted(
+                        SearchTimingRecord(
+                            querySeq = seq,
+                            debounceWaitMs = debounceWaitMs,
+                            firstFeedbackMs = ((feedbackNs - formalStartNs) / 1_000_000L).coerceAtLeast(0L),
+                            dbAndNonSemanticMs = spanCollector.dbAndNonSemanticMs(),
+                            modelLockWaitMs = spanCollector.modelLockWaitMs(),
+                            modelLoadMs = spanCollector.modelLoadMs(),
+                            tokenizeMs = spanCollector.tokenizeMs(),
+                            textCacheLookupMs = spanCollector.textCacheLookupMs(),
+                            textInferenceMs = spanCollector.textInferenceMs(),
+                            vectorScanAndRankMs = spanCollector.vectorScanAndRankMs(),
+                            finalVerificationMs = spanCollector.finalVerificationMs(),
+                            statePublishMs = ((publishEndNs - publishStartNs) / 1_000_000L).coerceAtLeast(0L),
+                            totalFormalMs = ((publishEndNs - formalStartNs) / 1_000_000L).coerceAtLeast(0L),
+                            scope = filter.scope,
+                            finalPhase = SearchPhase.COMPLETED,
+                            cacheHitLevel = spanCollector.resolveCacheHitLevel(),
+                            resultCount = response.items.size,
+                            textInferenceCount = spanCollector.textInferenceCount,
+                            modelReloadCount = spanCollector.modelReloadCount,
+                            isColdModel = spanCollector.isColdModel,
+                            isIndexingActive = indexingActiveAtStart || container.foregroundSearchCoordinator.isIndexingActive.value,
+                            debounceMsConfig = configuredDebounce
+                        )
+                    )
+                } catch (ce: CancellationException) {
+                    localTimer.cancel()
+                    if (stageTimerJob === localTimer) stageTimerJob = null
+                    throw ce
+                } catch (_: Throwable) {
+                    localTimer.cancel()
+                    if (stageTimerJob === localTimer) stageTimerJob = null
+                    if (currentQuerySeq != seq) {
+                        container.searchTelemetry.recordStaleBlocked()
+                        return@launch
+                    }
+                    val totalElapsed = (elapsedMsProvider() - formalStartMs).coerceAtLeast(0L)
+                    val publishStartNs = nanoTimeProvider()
+                    _searchState.update { state ->
+                        if (state.querySeq != seq) return@update state
+                        state.copy(
+                            results = emptyList(),
+                            inferredChips = emptyList(),
+                            highlightTerms = emptyList(),
+                            preliminaryCount = null,
+                            phase = SearchPhase.FAILED,
+                            isSearching = false,
+                            elapsedMs = totalElapsed,
+                            errorMessage = "搜尋時發生錯誤，請稍後重試"
+                        )
+                    }
+                    val publishEndNs = nanoTimeProvider()
+                    val feedbackNs = firstFeedbackNs ?: publishEndNs
+                    container.searchTelemetry.recordCompleted(
+                        SearchTimingRecord(
+                            querySeq = seq,
+                            debounceWaitMs = debounceWaitMs,
+                            firstFeedbackMs = ((feedbackNs - formalStartNs) / 1_000_000L).coerceAtLeast(0L),
+                            dbAndNonSemanticMs = spanCollector.dbAndNonSemanticMs(),
+                            modelLockWaitMs = spanCollector.modelLockWaitMs(),
+                            modelLoadMs = spanCollector.modelLoadMs(),
+                            tokenizeMs = spanCollector.tokenizeMs(),
+                            textCacheLookupMs = spanCollector.textCacheLookupMs(),
+                            textInferenceMs = spanCollector.textInferenceMs(),
+                            vectorScanAndRankMs = spanCollector.vectorScanAndRankMs(),
+                            finalVerificationMs = spanCollector.finalVerificationMs(),
+                            statePublishMs = ((publishEndNs - publishStartNs) / 1_000_000L).coerceAtLeast(0L),
+                            totalFormalMs = ((publishEndNs - formalStartNs) / 1_000_000L).coerceAtLeast(0L),
+                            scope = filter.scope,
+                            finalPhase = SearchPhase.FAILED,
+                            cacheHitLevel = spanCollector.resolveCacheHitLevel(),
+                            resultCount = 0,
+                            textInferenceCount = spanCollector.textInferenceCount,
+                            modelReloadCount = spanCollector.modelReloadCount,
+                            isColdModel = spanCollector.isColdModel,
+                            isIndexingActive = indexingActiveAtStart || container.foregroundSearchCoordinator.isIndexingActive.value,
+                            debounceMsConfig = configuredDebounce
+                        )
                     )
                 }
-            } catch (ce: CancellationException) {
-                localTimer.cancel()
-                if (stageTimerJob === localTimer) stageTimerJob = null
-                throw ce
-            } catch (_: Throwable) {
-                localTimer.cancel()
-                if (stageTimerJob === localTimer) stageTimerJob = null
-                if (currentQuerySeq != seq) return@launch
-                val totalElapsed = (elapsedMsProvider() - formalStartMs).coerceAtLeast(0L)
-                _searchState.update { state ->
-                    if (state.querySeq != seq) return@update state
-                    state.copy(
-                        results = emptyList(),
-                        inferredChips = emptyList(),
-                        highlightTerms = emptyList(),
-                        preliminaryCount = null,
-                        phase = SearchPhase.FAILED,
-                        isSearching = false,
-                        elapsedMs = totalElapsed,
-                        errorMessage = "搜尋時發生錯誤，請稍後重試"
-                    )
-                }
+            } finally {
+                container.foregroundSearchCoordinator.endForegroundSearch(seq)
             }
         }
     }

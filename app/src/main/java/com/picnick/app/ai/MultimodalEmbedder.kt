@@ -6,12 +6,15 @@ import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
 import android.graphics.Bitmap
+import android.os.SystemClock
 import android.util.Half
 import com.picnick.app.data.local.EmbeddingCodec
+import com.picnick.app.domain.SearchTelemetryContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.DataInputStream
@@ -73,8 +76,9 @@ interface MultimodalEmbedder {
  * - 預設分類原型向量快取於 `modelDir/category_prototypes_v2.bin`，冷啟動免重算 16 次文字推論。
  * - 若使用者尚未下載模型，所有推論安全回傳 null，讓 App 先以 OCR ＋ EXIF 正常運作。
  */
-class OnnxMultimodalEmbedder(
-    private val modelManager: ModelManager
+class OnnxMultimodalEmbedder @JvmOverloads constructor(
+    private val modelManager: ModelManager,
+    private val nanoTimeProvider: () -> Long = { SystemClock.elapsedRealtimeNanos() }
 ) : MultimodalEmbedder {
 
     private val visionLoadMutex = Mutex()
@@ -161,8 +165,14 @@ class OnnxMultimodalEmbedder(
         if (textSession != null && tokenizer != null) return@withContext true
         if (!modelManager.isTextReady()) return@withContext false
 
+        val collector = coroutineContext[SearchTelemetryContext]?.collector
+        val lockWaitStart = nanoTimeProvider()
         textLoadMutex.withLock {
+            val loadStart = nanoTimeProvider()
+            collector?.addModelLockWaitNs(loadStart - lockWaitStart)
             if (textSession != null && tokenizer != null) return@withContext true
+            collector?.markColdModel()
+            collector?.incrementModelReloadCount()
             try {
                 config = modelManager.loadModelConfig()
                 if (config.convertTraditionalToSimplified && t2sConverter == null) {
@@ -188,6 +198,8 @@ class OnnxMultimodalEmbedder(
                 textSession = null
                 lastError = "載入文字模型失敗：${t.message ?: t.javaClass.simpleName}"
                 false
+            } finally {
+                collector?.addModelLoadNs(nanoTimeProvider() - loadStart)
             }
         }
     }
@@ -263,15 +275,24 @@ class OnnxMultimodalEmbedder(
     override suspend fun encodeText(query: String, cacheNamespace: String): FloatArray? = withContext(Dispatchers.Default) {
         val normalizedKey = query.trim().lowercase()
         if (normalizedKey.isEmpty()) return@withContext null
+        val collector = coroutineContext[SearchTelemetryContext]?.collector
         val cacheKey = "${config.version}:$cacheNamespace:$normalizedKey"
-        synchronized(textCacheLock) {
-            textEmbeddingCache[cacheKey]?.let { return@withContext it }
+        val cacheLookupStart = nanoTimeProvider()
+        val cached = synchronized(textCacheLock) {
+            textEmbeddingCache[cacheKey]
+        }
+        collector?.addTextCacheLookupNs(nanoTimeProvider() - cacheLookupStart)
+        if (cached != null) {
+            collector?.recordMemoryCacheHit()
+            return@withContext cached
         }
 
         for (attempt in 0 until 2) {
             var missingModel = false
             try {
+                val runLockWaitStart = nanoTimeProvider()
                 val encoded = textRunMutex.withLock {
+                    collector?.addModelLockWaitNs(nanoTimeProvider() - runLockWaitStart)
                     val session = textSession
                     val tok = tokenizer
                     if (session == null || tok == null) {
@@ -279,6 +300,7 @@ class OnnxMultimodalEmbedder(
                         return@withLock null
                     }
                     val cfg = config
+                    val tokStart = nanoTimeProvider()
                     val preparedText = if (cfg.convertTraditionalToSimplified) {
                         (t2sConverter ?: TradToSimpConverter(modelManager.tradToSimpFile).also { t2sConverter = it })
                             .convert(query)
@@ -287,6 +309,9 @@ class OnnxMultimodalEmbedder(
                     }
 
                     val (ids, mask) = tok.encodeWithMask(preparedText, cfg.maxTextTokens)
+                    collector?.addTokenizeNs(nanoTimeProvider() - tokStart)
+
+                    val infStart = nanoTimeProvider()
                     val inputNames = session.inputNames
                     val idsInputName = inputNames.firstOrNull { it == "input_ids" } ?: inputNames.first()
                     val hasAttentionMask = "attention_mask" in inputNames
@@ -315,6 +340,8 @@ class OnnxMultimodalEmbedder(
                     } finally {
                         idTensor.close()
                         maskTensor?.close()
+                        collector?.addTextInferenceNs(nanoTimeProvider() - infStart)
+                        collector?.incrementTextInferenceCount()
                     }
                 }
                 if (!missingModel) {
