@@ -14,17 +14,18 @@ data class EventCapsule(
     val dateLabel: String,
     val locationLabel: String?,
     val photoCount: Int,
-    val coverUri: String
+    val coverUri: String,
+    val coverUris: List<String> = listOf(coverUri)
 )
 
 /**
  * 純離線自動「事件膠囊」聚類引擎：
- * 依時間順序把間隔 <= 4 小時、且至少拍了 8 張的連續密集拍攝打包成一場活動，
+ * 依時間順序把間隔 <= 4 小時、且至少拍了 4 張的連續密集拍攝打包成一場活動，
  * 優先套用使用者自訂名稱 → 知識包公開活動／場館名稱 → 自動日期＋地點標題。
  */
 object EventClusterEngine {
     private const val MAX_GAP_MILLIS = 4L * 60L * 60L * 1000L
-    private const val MIN_PHOTOS_PER_EVENT = 8
+    private const val MIN_PHOTOS_PER_EVENT = 4
     private const val MAX_CAPSULES = 30
 
     fun buildCapsules(
@@ -70,13 +71,14 @@ object EventClusterEngine {
                     .maxByOrNull { it.value }
                     ?.key
 
-                // 比對是否在某個已知場館半徑內
-                val gpsSample = group.firstOrNull { it.latitude != null && it.longitude != null }
-                val matchedVenue = if (gpsSample != null) {
+                // 取群組 GPS 中位數座標（lat/lon 各自排序取中位數）避免單張飄移
+                val medianLat = group.mapNotNull { it.latitude }.sorted().medianOrNull()
+                val medianLon = group.mapNotNull { it.longitude }.sorted().medianOrNull()
+                val matchedVenue = if (medianLat != null && medianLon != null) {
                     knowledge.venues.firstOrNull { venue ->
                         OfflineQueryParser.distanceMeters(
-                            gpsSample.latitude!!,
-                            gpsSample.longitude!!,
+                            medianLat,
+                            medianLon,
                             venue.lat,
                             venue.lon
                         ) <= venue.radiusMeters
@@ -97,6 +99,7 @@ object EventClusterEngine {
                     else -> "${year}/${month}/${day} 拍攝活動"
                 }
 
+                val coverUris = pickCoverUris(group, maxCount = 3)
                 EventCapsule(
                     eventKey = eventKey,
                     title = customTitle ?: autoTitle,
@@ -106,8 +109,29 @@ object EventClusterEngine {
                     dateLabel = "$year/$month/$day",
                     locationLabel = locLabel,
                     photoCount = group.size,
-                    coverUri = group[group.size / 2].contentUri
+                    coverUri = coverUris.first(),
+                    coverUris = coverUris
                 )
             }
+    }
+
+    private fun pickCoverUris(group: List<EventCandidateRow>, maxCount: Int = 3): List<String> {
+        if (group.size <= maxCount) {
+            return group.map { it.contentUri }.distinct()
+        }
+        val mid = group.size / 2
+        val firstQuarter = group.size / 4
+        val thirdQuarter = (group.size * 3) / 4
+        return listOf(
+            group[mid].contentUri,
+            group[firstQuarter].contentUri,
+            group[thirdQuarter].contentUri
+        ).distinct()
+    }
+
+    private fun List<Double>.medianOrNull(): Double? {
+        if (isEmpty()) return null
+        val mid = size / 2
+        return if (size % 2 == 1) this[mid] else (this[mid - 1] + this[mid]) / 2.0
     }
 }

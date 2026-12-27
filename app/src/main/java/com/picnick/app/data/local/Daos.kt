@@ -52,6 +52,14 @@ data class PhotoEmbeddingRow(
     val embedding: ByteArray
 )
 
+data class PhotoGpsRow(
+    val mediaId: Long,
+    val latitude: Double,
+    val longitude: Double,
+    val cityName: String?,
+    val countryName: String?
+)
+
 @Dao
 interface PhotoDao {
     @Query(
@@ -84,8 +92,27 @@ interface PhotoDao {
     @Query("SELECT * FROM photos WHERE dateTakenMillis BETWEEN :startMillis AND :endMillis ORDER BY dateTakenMillis ASC")
     suspend fun getPhotosInTimeWindow(startMillis: Long, endMillis: Long): List<PhotoEntity>
 
+    @Query(
+        """
+        SELECT * FROM photos
+        WHERE dateTakenMillis BETWEEN :startMillis AND :endMillis
+          AND isScreenshot = 0
+        ORDER BY dateTakenMillis ASC
+        """
+    )
+    suspend fun getPhotosInTimeWindowNoScreenshots(startMillis: Long, endMillis: Long): List<PhotoEntity>
+
     @Query("SELECT * FROM photos WHERE latitude IS NOT NULL AND longitude IS NOT NULL")
     suspend fun getPhotosWithGps(): List<PhotoEntity>
+
+    @Query(
+        """
+        SELECT mediaId, latitude, longitude, cityName, countryName
+        FROM photos
+        WHERE latitude IS NOT NULL AND longitude IS NOT NULL
+        """
+    )
+    suspend fun getPhotosWithGpsLite(): List<PhotoGpsRow>
 
     @Query("UPDATE photos SET cityName = :cityName, countryName = :countryName WHERE mediaId = :mediaId")
     suspend fun updatePlace(mediaId: Long, cityName: String?, countryName: String?)
@@ -114,6 +141,12 @@ interface PhotoDao {
 
     @Query("SELECT COUNT(*) FROM photos WHERE indexedAtMillis = 0 AND indexErrorCount < 3")
     suspend fun countUnindexed(): Int
+
+    @Query("SELECT COUNT(*) FROM photos WHERE indexErrorCount >= 3")
+    suspend fun countFailedIndex(): Int
+
+    @Query("UPDATE photos SET indexErrorCount = 0 WHERE indexErrorCount >= 3")
+    suspend fun resetFailedIndex()
 
     @Query(
         """
@@ -149,6 +182,9 @@ interface PhotoDao {
 
     @Query("SELECT mediaId, embedding FROM photos WHERE embedding IS NOT NULL")
     suspend fun getAllEmbeddings(): List<PhotoEmbeddingRow>
+
+    @Query("SELECT mediaId, embedding FROM photos WHERE embedding IS NOT NULL AND embeddingVersion = :version")
+    suspend fun getEmbeddingsByVersion(version: Int): List<PhotoEmbeddingRow>
 
     @Query(
         """

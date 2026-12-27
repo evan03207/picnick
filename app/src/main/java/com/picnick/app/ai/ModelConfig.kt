@@ -4,55 +4,63 @@ import org.json.JSONObject
 import java.io.File
 
 /**
- * 由下載的模型包附帶之 model_config.json 驅動（若未附帶則採用已針對 Chinese-CLIP 校準的預設值）。
+ * 由下載的模型包附帶之 model_config.json 驅動；
+ * 若未附帶，則採用已針對 SigLIP 2 (`google/siglip2-base-patch16-224`) 校準的預設值。
+ *
+ * SigLIP 2 採用 sigmoid 對比損失，圖文餘弦相似度分佈約落在 0.08~0.22，
+ * 且原生支援繁體中文、簡體中文、英文、日文等多語系，不需繁轉簡。
  */
 data class ModelConfig(
-    val version: Int = 1,
+    val version: Int = 2,
     val imageSize: Int = 224,
     val maxTextTokens: Int = 64,
-    val meanR: Float = 0.48145466f,
-    val meanG: Float = 0.4578275f,
-    val meanB: Float = 0.40821073f,
-    val stdR: Float = 0.26862954f,
-    val stdG: Float = 0.26130258f,
-    val stdB: Float = 0.27577711f,
-    val minSimilarity: Float = 0.28f,
+    val meanR: Float = 0.5f,
+    val meanG: Float = 0.5f,
+    val meanB: Float = 0.5f,
+    val stdR: Float = 0.5f,
+    val stdG: Float = 0.5f,
+    val stdB: Float = 0.5f,
+    val minSimilarity: Float = 0.10f,
     /** 相對最高語意分數的截斷比例（過濾長尾低相關結果） */
-    val relativeScoreRatio: Float = 0.86f,
-    val minCategoryScore: Float = 0.24f,
-    /** 若使用簡體語料為主的模型（如 CN-CLIP），開啟繁→簡轉換可大幅提升繁中搜尋召回率 */
-    val convertTraditionalToSimplified: Boolean = true
+    val relativeScoreRatio: Float = 0.80f,
+    val minCategoryScore: Float = 0.10f,
+    /** SigLIP 2 原生支援繁體中文，預設關閉繁→簡轉換 */
+    val convertTraditionalToSimplified: Boolean = false
 ) {
     companion object {
         fun loadOrDefault(file: File): ModelConfig {
-            if (!file.exists()) return ModelConfig()
+            val defaults = ModelConfig()
+            if (!file.exists()) return defaults
             return runCatching {
                 val obj = JSONObject(file.readText())
                 val mean = obj.optJSONArray("mean")
                 val std = obj.optJSONArray("std")
                 ModelConfig(
-                    version = obj.optInt("version", 1),
-                    imageSize = obj.optInt("imageSize", 224),
-                    maxTextTokens = obj.optInt("maxTextTokens", 64),
-                    meanR = mean?.optDouble(0, 0.48145466)?.toFloat() ?: 0.48145466f,
-                    meanG = mean?.optDouble(1, 0.4578275)?.toFloat() ?: 0.4578275f,
-                    meanB = mean?.optDouble(2, 0.40821073)?.toFloat() ?: 0.40821073f,
-                    stdR = std?.optDouble(0, 0.26862954)?.toFloat() ?: 0.26862954f,
-                    stdG = std?.optDouble(1, 0.26130258)?.toFloat() ?: 0.26130258f,
-                    stdB = std?.optDouble(2, 0.27577711)?.toFloat() ?: 0.27577711f,
-                    minSimilarity = obj.optDouble("minSimilarity", 0.28).toFloat(),
-                    relativeScoreRatio = obj.optDouble("relativeScoreRatio", 0.86).toFloat(),
-                    minCategoryScore = obj.optDouble("minCategoryScore", 0.24).toFloat(),
-                    convertTraditionalToSimplified = obj.optBoolean("convertTraditionalToSimplified", true)
+                    version = obj.optInt("version", defaults.version),
+                    imageSize = obj.optInt("imageSize", defaults.imageSize),
+                    maxTextTokens = obj.optInt("maxTextTokens", defaults.maxTextTokens),
+                    meanR = mean?.optDouble(0, defaults.meanR.toDouble())?.toFloat() ?: defaults.meanR,
+                    meanG = mean?.optDouble(1, defaults.meanG.toDouble())?.toFloat() ?: defaults.meanG,
+                    meanB = mean?.optDouble(2, defaults.meanB.toDouble())?.toFloat() ?: defaults.meanB,
+                    stdR = std?.optDouble(0, defaults.stdR.toDouble())?.toFloat() ?: defaults.stdR,
+                    stdG = std?.optDouble(1, defaults.stdG.toDouble())?.toFloat() ?: defaults.stdG,
+                    stdB = std?.optDouble(2, defaults.stdB.toDouble())?.toFloat() ?: defaults.stdB,
+                    minSimilarity = obj.optDouble("minSimilarity", defaults.minSimilarity.toDouble()).toFloat(),
+                    relativeScoreRatio = obj.optDouble("relativeScoreRatio", defaults.relativeScoreRatio.toDouble()).toFloat(),
+                    minCategoryScore = obj.optDouble("minCategoryScore", defaults.minCategoryScore.toDouble()).toFloat(),
+                    convertTraditionalToSimplified = obj.optBoolean(
+                        "convertTraditionalToSimplified",
+                        defaults.convertTraditionalToSimplified
+                    )
                 )
-            }.getOrDefault(ModelConfig())
+            }.getOrDefault(defaults)
         }
     }
 }
 
 /**
- * 輕量繁體轉簡體轉換器：
- * 內建常用搜尋詞彙 260+ 字繁簡對照表（已剔除無效同形字），並支援額外載入 t2s.tsv。
+ * 輕量繁體轉簡體轉換器（保留供舊版或自訂簡體模型設定啟用）：
+ * 內建常用搜尋詞彙 260+ 字繁簡對照表，並支援額外載入 t2s.tsv。
  */
 class TradToSimpConverter(extraTableFile: File? = null) {
     private val map: Map<Char, Char> = buildMap {

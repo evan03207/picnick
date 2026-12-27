@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Soft fresh sky blue to sunlit warm cream gradient backdrop -->
+    <path android:pathData="M0,0 L108,0 L108,108 L0,108 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="54"
+                android:endY="108"
+                android:startX="54"
+                android:startY="0"
+                android:type="linear">
+                <item
+                    android:color="#FF78C0EE"
+                    android:offset="0.0" />
+                <item
+                    android:color="#FFBCE2FA"
+                    android:offset="0.62" />
+                <item
+                    android:color="#FFFFF3DC"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle soft atmospheric clouds far in the background -->
+    <path
+        android:fillAlpha="0.35"
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M14,34 C14,29.5 17.8,26 22.4,26 C24.0,26 25.5,26.4 26.8,27.2 C28.3,23.5 31.9,21 36.1,21 C41.6,21 46.1,25.5 46.1,31 C46.1,31.3 46.1,31.7 46.0,32 C48.4,32.8 50,35.0 50,37.6 C50,40.9 47.3,43.5 44,43.5 L20,43.5 C16.7,43.5 14,40.8 14,37.5 Z" />
+
+    <path
+        android:fillAlpha="0.28"
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M68,26 C68,22.7 70.7,20 74,20 C75.2,20 76.4,20.4 77.3,21 C78.5,18.1 81.4,16 84.8,16 C89.3,16 93,19.7 93,24.2 C93,24.5 93,24.8 92.9,25.1 C94.7,25.8 96,27.5 96,29.6 C96,32.3 93.8,34.5 91.1,34.5 L72.5,34.5 C70,34.5 68,32.5 68,30 Z" />
+
+    <!-- Subtle warm ground glow behind the picnic blanket -->
+    <path
+        android:fillAlpha="0.28"
+        android:fillColor="#FFFFE2A8"
+        android:pathData="M54,54 m-34,19 a34,15 0 1,0 68,0 a34,15 0 1,0 -68,0" />
+</vector>

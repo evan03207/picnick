@@ -5,10 +5,13 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -18,15 +21,23 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
@@ -54,6 +65,7 @@ import com.picnick.app.data.local.BucketCount
 import com.picnick.app.data.local.CategoryCount
 import com.picnick.app.data.local.SmartAlbumEntity
 import com.picnick.app.domain.EventCapsule
+import com.picnick.app.domain.SearchScope
 
 @Composable
 fun AlbumsScreen(
@@ -61,6 +73,8 @@ fun AlbumsScreen(
     categories: List<CategoryCount>,
     smartAlbums: List<SmartAlbumEntity>,
     buckets: List<BucketCount>,
+    cities: List<String> = emptyList(),
+    venues: List<String> = emptyList(),
     onEventCapsuleClick: (EventCapsule) -> Unit,
     onRenameEventCapsule: (EventCapsule, String) -> Unit,
     onCategoryClick: (String, String) -> Unit,
@@ -183,12 +197,15 @@ fun AlbumsScreen(
                         ListItem(
                             headlineContent = { Text(album.title) },
                             supportingContent = {
+                                val scopeEnum = runCatching { SearchScope.valueOf(album.scopeName) }
+                                    .getOrDefault(SearchScope.ALL)
                                 val tags = buildList {
                                     if (album.queryText.isNotBlank()) add("條件：${album.queryText}")
+                                    if (scopeEnum != SearchScope.ALL) add("範圍：${scopeEnum.label}")
                                     if (album.onlyScreenshots) add("僅截圖")
                                     if (album.onlyWithText) add("含文字")
-                                    album.cityFilter?.let { add("地點：$it") }
-                                    album.bucketFilter?.let { add("資料夾：$it") }
+                                    album.cityFilter?.takeIf { it.isNotBlank() }?.let { add("地點：$it") }
+                                    album.bucketFilter?.takeIf { it.isNotBlank() }?.let { add("資料夾：$it") }
                                 }.joinToString(" · ")
                                 Text(tags.ifBlank { "自訂動態相簿" }, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             },
@@ -279,17 +296,20 @@ fun AlbumsScreen(
         val current = editingAlbum
         SmartAlbumEditorDialog(
             existing = current,
+            cities = cities,
+            venues = venues,
+            buckets = buckets,
             onDismiss = { showDialog = false },
-            onConfirm = { title, query, onlyScreenshots, onlyWithText ->
+            onConfirm = { title, query, onlyScreenshots, onlyWithText, cityFilter, scopeName, bucketFilter ->
                 onSaveSmartAlbum(
                     current?.id ?: 0L,
                     title,
                     query,
                     onlyScreenshots,
                     onlyWithText,
-                    current?.cityFilter,
-                    current?.scopeName ?: "ALL",
-                    current?.bucketFilter
+                    cityFilter,
+                    scopeName,
+                    bucketFilter
                 )
                 showDialog = false
             }
@@ -304,35 +324,112 @@ private fun EventCapsuleCard(
     onRename: () -> Unit
 ) {
     val context = LocalContext.current
-    val req = remember(capsule.coverUri) {
-        ImageRequest.Builder(context)
-            .data(capsule.coverUri)
-            .size(256)
-            .crossfade(false)
-            .build()
+    val uris = remember(capsule.coverUris, capsule.coverUri) {
+        capsule.coverUris.filter { it.isNotBlank() }.ifEmpty { listOf(capsule.coverUri) }
     }
     Card(
         modifier = Modifier
-            .width(172.dp)
+            .width(188.dp)
             .clickable(onClick = onClick),
         shape = RoundedCornerShape(14.dp)
     ) {
         Column {
-            Box {
-                AsyncImage(
-                    model = req,
-                    contentDescription = capsule.title,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(112.dp)
-                        .clip(RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp))
-                )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(116.dp)
+                    .clip(RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp))
+            ) {
+                if (uris.size >= 3) {
+                    // 1 大 2 小拼貼封面
+                    val req0 = remember(uris[0]) {
+                        ImageRequest.Builder(context)
+                            .data(uris[0])
+                            .size(320)
+                            .crossfade(false)
+                            .build()
+                    }
+                    val req1 = remember(uris[1]) {
+                        ImageRequest.Builder(context)
+                            .data(uris[1])
+                            .size(200)
+                            .crossfade(false)
+                            .build()
+                    }
+                    val req2 = remember(uris[2]) {
+                        ImageRequest.Builder(context)
+                            .data(uris[2])
+                            .size(200)
+                            .crossfade(false)
+                            .build()
+                    }
+                    Row(modifier = Modifier.fillMaxSize()) {
+                        AsyncImage(
+                            model = req0,
+                            contentDescription = capsule.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .weight(1.6f)
+                                .fillMaxHeight()
+                        )
+                        Spacer(
+                            modifier = Modifier
+                                .width(2.dp)
+                                .fillMaxHeight()
+                                .background(MaterialTheme.colorScheme.surface)
+                        )
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                        ) {
+                            AsyncImage(
+                                model = req1,
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                            )
+                            Spacer(
+                                modifier = Modifier
+                                    .height(2.dp)
+                                    .fillMaxWidth()
+                                    .background(MaterialTheme.colorScheme.surface)
+                            )
+                            AsyncImage(
+                                model = req2,
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                            )
+                        }
+                    }
+                } else {
+                    // 少於 3 張時優雅降級為單張封面
+                    val singleUri = uris.first()
+                    val req = remember(singleUri) {
+                        ImageRequest.Builder(context)
+                            .data(singleUri)
+                            .size(320)
+                            .crossfade(false)
+                            .build()
+                    }
+                    AsyncImage(
+                        model = req,
+                        contentDescription = capsule.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+
                 IconButton(
                     onClick = onRename,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(4.dp)
+                        .padding(6.dp)
                         .size(28.dp)
                         .background(Color(0x99000000), RoundedCornerShape(14.dp))
                 ) {
@@ -401,34 +498,214 @@ private fun AlbumCoverCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SmartAlbumEditorDialog(
     existing: SmartAlbumEntity?,
+    cities: List<String>,
+    venues: List<String>,
+    buckets: List<BucketCount>,
     onDismiss: () -> Unit,
-    onConfirm: (title: String, query: String, onlyScreenshots: Boolean, onlyWithText: Boolean) -> Unit
+    onConfirm: (
+        title: String,
+        query: String,
+        onlyScreenshots: Boolean,
+        onlyWithText: Boolean,
+        cityFilter: String?,
+        scopeName: String,
+        bucketFilter: String?
+    ) -> Unit
 ) {
     var title by remember(existing) { mutableStateOf(existing?.title ?: "") }
     var query by remember(existing) { mutableStateOf(existing?.queryText ?: "") }
     var onlyScreenshots by remember(existing) { mutableStateOf(existing?.onlyScreenshots ?: false) }
     var onlyWithText by remember(existing) { mutableStateOf(existing?.onlyWithText ?: false) }
+    var cityFilter by remember(existing) { mutableStateOf(existing?.cityFilter ?: "") }
+    var bucketFilter by remember(existing) { mutableStateOf(existing?.bucketFilter ?: "") }
+    var scopeName by remember(existing) {
+        mutableStateOf(
+            runCatching { SearchScope.valueOf(existing?.scopeName ?: "ALL").name }.getOrDefault("ALL")
+        )
+    }
+    var showCityMenu by remember { mutableStateOf(false) }
+    var showBucketMenu by remember { mutableStateOf(false) }
+
+    val placeOptions = remember(cities, venues) { (cities + venues).distinct() }
+
+    val canSave = title.isNotBlank() && (
+        query.isNotBlank() ||
+            onlyScreenshots ||
+            onlyWithText ||
+            cityFilter.isNotBlank() ||
+            bucketFilter.isNotBlank()
+        )
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (existing == null) "新增動態智慧相簿" else "編輯動態智慧相簿") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 OutlinedTextField(
                     value = title,
                     onValueChange = { title = it },
                     label = { Text("相簿名稱（例：旅遊收據）") },
-                    singleLine = true
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
                     value = query,
                     onValueChange = { query = it },
                     label = { Text("語意或文字關鍵字（例：收據 發票 帳單）") },
-                    singleLine = true
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
                 )
+
+                // 搜尋範圍晶片選擇
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "比對範圍",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        SearchScope.entries.forEach { scope ->
+                            FilterChip(
+                                selected = scopeName == scope.name,
+                                onClick = { scopeName = scope.name },
+                                label = { Text(scope.label) }
+                            )
+                        }
+                    }
+                }
+
+                // 地點篩選（可手動輸入、下拉挑選或清除）
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    OutlinedTextField(
+                        value = cityFilter,
+                        onValueChange = { cityFilter = it },
+                        label = { Text("地點條件（選填）") },
+                        placeholder = { Text("不限地點") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        trailingIcon = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (cityFilter.isNotBlank()) {
+                                    IconButton(
+                                        onClick = { cityFilter = "" },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Clear,
+                                            contentDescription = "清除地點條件",
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                                if (placeOptions.isNotEmpty()) {
+                                    IconButton(
+                                        onClick = { showCityMenu = true },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.ArrowDropDown,
+                                            contentDescription = "選擇地點"
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    )
+                    DropdownMenu(
+                        expanded = showCityMenu,
+                        onDismissRequest = { showCityMenu = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("不限地點") },
+                            onClick = {
+                                cityFilter = ""
+                                showCityMenu = false
+                            }
+                        )
+                        HorizontalDivider()
+                        placeOptions.take(20).forEach { place ->
+                            DropdownMenuItem(
+                                text = { Text(place) },
+                                onClick = {
+                                    cityFilter = place
+                                    showCityMenu = false
+                                }
+                            )
+                        }
+                    }
+                }
+
+                // 資料夾篩選（可下拉挑選或清除）
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    OutlinedTextField(
+                        value = bucketFilter,
+                        onValueChange = { bucketFilter = it },
+                        label = { Text("資料夾條件（選填）") },
+                        placeholder = { Text("不限資料夾") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        trailingIcon = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (bucketFilter.isNotBlank()) {
+                                    IconButton(
+                                        onClick = { bucketFilter = "" },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Clear,
+                                            contentDescription = "清除資料夾條件",
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                                if (buckets.isNotEmpty()) {
+                                    IconButton(
+                                        onClick = { showBucketMenu = true },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.ArrowDropDown,
+                                            contentDescription = "選擇資料夾"
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    )
+                    DropdownMenu(
+                        expanded = showBucketMenu,
+                        onDismissRequest = { showBucketMenu = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("不限資料夾") },
+                            onClick = {
+                                bucketFilter = ""
+                                showBucketMenu = false
+                            }
+                        )
+                        HorizontalDivider()
+                        buckets.forEach { bucket ->
+                            DropdownMenuItem(
+                                text = { Text("${bucket.bucketName}（${bucket.count} 張）") },
+                                onClick = {
+                                    bucketFilter = bucket.bucketName
+                                    showBucketMenu = false
+                                }
+                            )
+                        }
+                    }
+                }
+
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(checked = onlyWithText, onCheckedChange = { onlyWithText = it })
                     Text("只包含辨識出文字的照片")
@@ -441,8 +718,18 @@ private fun SmartAlbumEditorDialog(
         },
         confirmButton = {
             TextButton(
-                enabled = title.isNotBlank() && (query.isNotBlank() || onlyScreenshots || onlyWithText),
-                onClick = { onConfirm(title, query, onlyScreenshots, onlyWithText) }
+                enabled = canSave,
+                onClick = {
+                    onConfirm(
+                        title.trim(),
+                        query.trim(),
+                        onlyScreenshots,
+                        onlyWithText,
+                        cityFilter.trim().ifBlank { null },
+                        scopeName,
+                        bucketFilter.trim().ifBlank { null }
+                    )
+                }
             ) { Text(if (existing == null) "建立" else "儲存") }
         },
         dismissButton = {

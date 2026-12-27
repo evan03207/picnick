@@ -9,6 +9,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.nio.FloatBuffer
 import java.nio.LongBuffer
 
@@ -42,28 +49,50 @@ interface MultimodalEmbedder {
     val config: ModelConfig
     val lastError: String?
     suspend fun ensureLoaded(): Boolean
+    suspend fun ensureVisionLoaded(): Boolean = ensureLoaded()
+    suspend fun ensureTextLoaded(): Boolean = ensureLoaded()
     suspend fun encodeImage(bitmap: Bitmap): FloatArray?
     suspend fun encodeText(query: String): FloatArray?
     suspend fun classifyImageEmbedding(imageEmbedding: FloatArray): Pair<String, Float>?
 }
 
 /**
- * 基於 ONNX Runtime Mobile 的端側多模態向量推論器（支援 NNAPI / CPU 執行）。
- * 若使用者尚未下載模型，所有推論安全回傳 null，讓 App 先以 OCR ＋ EXIF 正常運作。
+ * 基於 ONNX Runtime Mobile 的 SigLIP 2 端側多模態向量推論器：
+ * - 拆分式按需載入 `visionSession` 與 `textSession`（照片索引僅載入 Vision，大幅節省時間與記憶體）。
+ * - 複用像素 `IntArray` 與 `FloatBuffer` 降低索引期 GC 壓力。
+ * - 預設分類原型向量快取於 `modelDir/category_prototypes_v2.bin`，冷啟動免重算 16 次文字推論。
+ * - 若使用者尚未下載模型，所有推論安全回傳 null，讓 App 先以 OCR ＋ EXIF 正常運作。
  */
 class OnnxMultimodalEmbedder(
     private val modelManager: ModelManager
 ) : MultimodalEmbedder {
 
-    private val loadMutex = Mutex()
-    private val runMutex = Mutex()
+    private val visionLoadMutex = Mutex()
+    private val textLoadMutex = Mutex()
+    private val prototypeLoadMutex = Mutex()
+    private val visionRunMutex = Mutex()
+    private val textRunMutex = Mutex()
+
     private val env: OrtEnvironment by lazy { OrtEnvironment.getEnvironment() }
-    private var combinedSession: OrtSession? = null
+
+    @Volatile
     private var visionSession: OrtSession? = null
+
+    @Volatile
     private var textSession: OrtSession? = null
-    private var vocabMap: Map<String, Long> = emptyMap()
+
+    @Volatile
+    private var tokenizer: SentencePieceTokenizer? = null
+
+    @Volatile
     private var categoryPrototypes: Map<String, FloatArray> = emptyMap()
-    private var t2sConverter: TradToSimpConverter = TradToSimpConverter()
+
+    private var t2sConverter: TradToSimpConverter? = null
+
+    // 僅於 visionRunMutex 內存取，避免批次索引照片時反覆配置大陣列造成 GC 停頓
+    private var reusablePixels: IntArray? = null
+    private var reusableImageBuffer: FloatBuffer? = null
+    private var reusableImageSize: Int = 0
 
     @Volatile
     override var config: ModelConfig = ModelConfig()
@@ -74,195 +103,170 @@ class OnnxMultimodalEmbedder(
         private set
 
     override val isReady: Boolean
-        get() = combinedSession != null || (visionSession != null && textSession != null)
+        get() = visionSession != null || textSession != null
 
+    /**
+     * 確保視覺模型與分類原型向量就緒（供索引啟動與下載完成檢查使用）。
+     * 若 `category_prototypes_v2.bin` 已存在，冷啟動不需載入 270MB 的 Text 模型。
+     */
     override suspend fun ensureLoaded(): Boolean = withContext(Dispatchers.IO) {
-        if (isReady) return@withContext true
-        if (!modelManager.isModelReady()) return@withContext false
+        if (!ensureVisionLoaded()) return@withContext false
+        if (categoryPrototypes.isEmpty()) {
+            ensureCategoryPrototypesLoaded()
+        }
+        true
+    }
 
-        loadMutex.withLock {
-            if (isReady) return@withContext true
+    override suspend fun ensureVisionLoaded(): Boolean = withContext(Dispatchers.IO) {
+        if (visionSession != null) return@withContext true
+        if (!modelManager.isVisionReady()) return@withContext false
+
+        visionLoadMutex.withLock {
+            if (visionSession != null) return@withContext true
             try {
                 config = modelManager.loadModelConfig()
-                t2sConverter = TradToSimpConverter(modelManager.tradToSimpFile)
-                val options = OrtSession.SessionOptions().apply {
-                    setIntraOpNumThreads(4)
-                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                }
-                if (modelManager.combinedModelFile.exists() && modelManager.combinedModelFile.length() > 0L) {
-                    combinedSession = env.createSession(modelManager.combinedModelFile.absolutePath, options)
-                } else {
+                OrtSession.SessionOptions().use { options ->
+                    options.setIntraOpNumThreads(4)
+                    options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
                     visionSession = env.createSession(modelManager.visionModelFile.absolutePath, options)
-                    textSession = env.createSession(modelManager.textModelFile.absolutePath, options)
                 }
-                vocabMap = loadVocab()
-                categoryPrototypes = buildCategoryPrototypes()
                 lastError = null
                 true
             } catch (t: Throwable) {
-                combinedSession = null
                 visionSession = null
+                lastError = "載入視覺模型失敗：${t.message ?: t.javaClass.simpleName}"
+                false
+            }
+        }
+    }
+
+    override suspend fun ensureTextLoaded(): Boolean = withContext(Dispatchers.IO) {
+        if (textSession != null && tokenizer != null) return@withContext true
+        if (!modelManager.isTextReady()) return@withContext false
+
+        textLoadMutex.withLock {
+            if (textSession != null && tokenizer != null) return@withContext true
+            try {
+                config = modelManager.loadModelConfig()
+                if (config.convertTraditionalToSimplified && t2sConverter == null) {
+                    t2sConverter = TradToSimpConverter(modelManager.tradToSimpFile)
+                }
+                if (tokenizer == null) {
+                    tokenizer = SentencePieceTokenizer.load(modelManager.tokenizerFile, doLowerCase = true)
+                }
+                if (textSession == null) {
+                    OrtSession.SessionOptions().use { options ->
+                        options.setIntraOpNumThreads(4)
+                        options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                        textSession = env.createSession(modelManager.textModelFile.absolutePath, options)
+                    }
+                }
+                lastError = null
+                true
+            } catch (t: Throwable) {
                 textSession = null
-                lastError = t.message ?: "模型載入失敗"
+                lastError = "載入文字模型失敗：${t.message ?: t.javaClass.simpleName}"
                 false
             }
         }
     }
 
     override suspend fun encodeImage(bitmap: Bitmap): FloatArray? = withContext(Dispatchers.Default) {
-        if (!ensureLoaded()) return@withContext null
+        if (!ensureVisionLoaded()) return@withContext null
+        val session = visionSession ?: return@withContext null
         val cfg = config
 
         // 等比縮放後置中裁切（CenterCrop），避免長方形照片直接拉伸扭曲語意
         val cropped = centerCropResize(bitmap, cfg.imageSize)
-        val inputBuffer = bitmapToChwFloatBuffer(cropped, cfg)
-        if (cropped !== bitmap) cropped.recycle()
-
-        val combined = combinedSession
-        if (combined != null) {
-            return@withContext runCombinedImage(combined, inputBuffer, cfg)
-        }
-
-        val session = visionSession ?: return@withContext null
-        val inputName = session.inputNames.first()
+        val inputName = session.inputNames.firstOrNull { it == "pixel_values" }
+            ?: session.inputNames.first()
+        val outputName = session.outputNames.firstOrNull {
+            it == "pooler_output" || it == "image_embeds" || it.contains("image_embed")
+        } ?: session.outputNames.first()
         val shape = longArrayOf(1, 3, cfg.imageSize.toLong(), cfg.imageSize.toLong())
-        runMutex.withLock {
-            OnnxTensor.createTensor(env, inputBuffer, shape).use { tensor ->
-                session.run(mapOf(inputName to tensor)).use { result ->
-                    val raw = extractFloatArray(result[0].value) ?: return@withLock null
-                    EmbeddingCodec.normalize(raw)
+
+        try {
+            visionRunMutex.withLock {
+                val inputBuffer = fillReusableChwFloatBuffer(cropped, cfg)
+                OnnxTensor.createTensor(env, inputBuffer, shape).use { tensor ->
+                    session.run(mapOf(inputName to tensor), setOf(outputName)).use { result ->
+                        val raw = extractFloatArray(result.get(outputName).orElse(null)?.value ?: result[0].value)
+                            ?: return@withLock null
+                        lastError = null
+                        EmbeddingCodec.normalize(raw)
+                    }
                 }
             }
+        } catch (t: Throwable) {
+            lastError = "圖片向量推論失敗：${t.message ?: t.javaClass.simpleName}"
+            null
+        } finally {
+            if (cropped !== bitmap) cropped.recycle()
         }
     }
 
     override suspend fun encodeText(query: String): FloatArray? = withContext(Dispatchers.Default) {
-        if (query.isBlank() || !ensureLoaded()) return@withContext null
+        if (query.isBlank() || !ensureTextLoaded()) return@withContext null
+        val session = textSession ?: return@withContext null
+        val tok = tokenizer ?: return@withContext null
         val cfg = config
-        val preparedText = if (cfg.convertTraditionalToSimplified) t2sConverter.convert(query) else query
-        val (ids, mask) = tokenize(preparedText, cfg.maxTextTokens)
 
-        val combined = combinedSession
-        if (combined != null) {
-            return@withContext runCombinedText(combined, ids, mask, cfg)
+        val preparedText = if (cfg.convertTraditionalToSimplified) {
+            (t2sConverter ?: TradToSimpConverter(modelManager.tradToSimpFile).also { t2sConverter = it })
+                .convert(query)
+        } else {
+            query
         }
 
-        val session = textSession ?: return@withContext null
-        val inputNames = session.inputNames.toList()
+        val (ids, mask) = tok.encodeWithMask(preparedText, cfg.maxTextTokens)
+        val inputNames = session.inputNames
+        val idsInputName = inputNames.firstOrNull { it == "input_ids" } ?: inputNames.first()
+        val hasAttentionMask = "attention_mask" in inputNames
+        val outputName = session.outputNames.firstOrNull {
+            it == "pooler_output" || it == "text_embeds" || it.contains("text_embed")
+        } ?: session.outputNames.first()
         val shape = longArrayOf(1, cfg.maxTextTokens.toLong())
 
-        runMutex.withLock {
-            val idTensor = OnnxTensor.createTensor(env, LongBuffer.wrap(ids), shape)
-            val maskTensor = if (inputNames.size >= 2) {
-                OnnxTensor.createTensor(env, LongBuffer.wrap(mask), shape)
-            } else {
-                null
-            }
-            try {
-                val inputs = buildMap<String, OnnxTensor> {
-                    put(inputNames[0], idTensor)
-                    if (maskTensor != null) put(inputNames[1], maskTensor)
-                }
-                session.run(inputs).use { result ->
-                    val raw = extractFloatArray(result[0].value) ?: return@withLock null
-                    EmbeddingCodec.normalize(raw)
-                }
-            } finally {
-                idTensor.close()
-                maskTensor?.close()
-            }
-        }
-    }
-
-    private suspend fun runCombinedImage(
-        session: OrtSession,
-        pixelBuffer: FloatBuffer,
-        cfg: ModelConfig
-    ): FloatArray? = runMutex.withLock {
-        val names = session.inputNames
-        val imgShape = longArrayOf(1, 3, cfg.imageSize.toLong(), cfg.imageSize.toLong())
-        val dummyShape = longArrayOf(1, 2)
-        val dummyIds = longArrayOf(101L, 102L)
-        val dummyMask = longArrayOf(1L, 1L)
-        val dummyTypeIds = longArrayOf(0L, 0L)
-
-        val toClose = mutableListOf<OnnxTensor>()
         try {
-            val inputs = buildMap<String, OnnxTensor> {
-                if ("pixel_values" in names) {
-                    put("pixel_values", OnnxTensor.createTensor(env, pixelBuffer, imgShape).also(toClose::add))
+            textRunMutex.withLock {
+                val idTensor = OnnxTensor.createTensor(env, LongBuffer.wrap(ids), shape)
+                val maskTensor = if (hasAttentionMask) {
+                    OnnxTensor.createTensor(env, LongBuffer.wrap(mask), shape)
+                } else {
+                    null
                 }
-                if ("input_ids" in names) {
-                    put("input_ids", OnnxTensor.createTensor(env, LongBuffer.wrap(dummyIds), dummyShape).also(toClose::add))
-                }
-                if ("attention_mask" in names) {
-                    put("attention_mask", OnnxTensor.createTensor(env, LongBuffer.wrap(dummyMask), dummyShape).also(toClose::add))
-                }
-                if ("token_type_ids" in names) {
-                    put("token_type_ids", OnnxTensor.createTensor(env, LongBuffer.wrap(dummyTypeIds), dummyShape).also(toClose::add))
+                try {
+                    val inputs = buildMap<String, OnnxTensor> {
+                        put(idsInputName, idTensor)
+                        if (maskTensor != null) put("attention_mask", maskTensor)
+                    }
+                    session.run(inputs, setOf(outputName)).use { result ->
+                        val raw = extractFloatArray(result.get(outputName).orElse(null)?.value ?: result[0].value)
+                            ?: return@withLock null
+                        lastError = null
+                        EmbeddingCodec.normalize(raw)
+                    }
+                } finally {
+                    idTensor.close()
+                    maskTensor?.close()
                 }
             }
-            val outputName = session.outputNames.firstOrNull { it.contains("image_embed") }
-                ?: session.outputNames.first()
-            session.run(inputs, setOf(outputName)).use { result ->
-                val raw = extractFloatArray(result.get(outputName).orElse(null)?.value ?: result[0].value)
-                    ?: return@withLock null
-                EmbeddingCodec.normalize(raw)
-            }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            lastError = "文字向量推論失敗：${t.message ?: t.javaClass.simpleName}"
             null
-        } finally {
-            toClose.forEach { it.close() }
-        }
-    }
-
-    private suspend fun runCombinedText(
-        session: OrtSession,
-        ids: LongArray,
-        mask: LongArray,
-        cfg: ModelConfig
-    ): FloatArray? = runMutex.withLock {
-        val names = session.inputNames
-        val textShape = longArrayOf(1, cfg.maxTextTokens.toLong())
-        val typeIds = LongArray(cfg.maxTextTokens) { 0L }
-        val dummyPixels = FloatBuffer.allocate(3 * cfg.imageSize * cfg.imageSize)
-        val imgShape = longArrayOf(1, 3, cfg.imageSize.toLong(), cfg.imageSize.toLong())
-
-        val toClose = mutableListOf<OnnxTensor>()
-        try {
-            val inputs = buildMap<String, OnnxTensor> {
-                if ("input_ids" in names) {
-                    put("input_ids", OnnxTensor.createTensor(env, LongBuffer.wrap(ids), textShape).also(toClose::add))
-                }
-                if ("attention_mask" in names) {
-                    put("attention_mask", OnnxTensor.createTensor(env, LongBuffer.wrap(mask), textShape).also(toClose::add))
-                }
-                if ("token_type_ids" in names) {
-                    put("token_type_ids", OnnxTensor.createTensor(env, LongBuffer.wrap(typeIds), textShape).also(toClose::add))
-                }
-                if ("pixel_values" in names) {
-                    put("pixel_values", OnnxTensor.createTensor(env, dummyPixels, imgShape).also(toClose::add))
-                }
-            }
-            val outputName = session.outputNames.firstOrNull { it.contains("text_embed") }
-                ?: session.outputNames.first()
-            session.run(inputs, setOf(outputName)).use { result ->
-                val raw = extractFloatArray(result.get(outputName).orElse(null)?.value ?: result[0].value)
-                    ?: return@withLock null
-                EmbeddingCodec.normalize(raw)
-            }
-        } catch (_: Throwable) {
-            null
-        } finally {
-            toClose.forEach { it.close() }
         }
     }
 
     override suspend fun classifyImageEmbedding(imageEmbedding: FloatArray): Pair<String, Float>? {
-        if (categoryPrototypes.isEmpty() && !ensureLoaded()) return null
+        if (categoryPrototypes.isEmpty()) {
+            ensureCategoryPrototypesLoaded()
+        }
+        val prototypes = categoryPrototypes
+        if (prototypes.isEmpty()) return null
+
         var bestKey: String? = null
         var bestScore = Float.NEGATIVE_INFINITY
-        for ((key, proto) in categoryPrototypes) {
+        for ((key, proto) in prototypes) {
             if (proto.size != imageEmbedding.size) continue
             var dot = 0f
             for (i in proto.indices) {
@@ -280,14 +284,41 @@ class OnnxMultimodalEmbedder(
         }
     }
 
+    private suspend fun ensureCategoryPrototypesLoaded() = withContext(Dispatchers.IO) {
+        if (categoryPrototypes.isNotEmpty()) return@withContext
+        prototypeLoadMutex.withLock {
+            if (categoryPrototypes.isNotEmpty()) return@withLock
+
+            val cfg = modelManager.loadModelConfig().also { config = it }
+            val cacheFile = modelManager.categoryPrototypesCacheFile
+            val expectedHash = computeCategoriesHash()
+
+            // 1. 優先讀取磁碟二進位快取，冷啟動零文字推論
+            val cached = readPrototypesCache(cacheFile, cfg.version, expectedHash)
+            if (cached != null && cached.isNotEmpty()) {
+                categoryPrototypes = cached
+                return@withLock
+            }
+
+            // 2. 快取不存在或版本不符時，按需載入文字模型計算原型並寫回快取
+            if (!ensureTextLoaded()) return@withLock
+            val computed = buildCategoryPrototypes()
+            if (computed.isNotEmpty()) {
+                categoryPrototypes = computed
+                writePrototypesCache(cacheFile, cfg.version, expectedHash, computed)
+            }
+        }
+    }
+
     private suspend fun buildCategoryPrototypes(): Map<String, FloatArray> {
-        val map = mutableMapOf<String, FloatArray>()
+        val map = LinkedHashMap<String, FloatArray>(DefaultCategories.all.size)
         for (cat in DefaultCategories.all) {
             val vectors = cat.prompts.mapNotNull { encodeText(it) }
             if (vectors.isEmpty()) continue
             val dim = vectors.first().size
             val avg = FloatArray(dim)
             for (v in vectors) {
+                if (v.size != dim) continue
                 for (i in 0 until dim) avg[i] += v[i]
             }
             map[cat.key] = EmbeddingCodec.normalize(avg)
@@ -295,101 +326,111 @@ class OnnxMultimodalEmbedder(
         return map
     }
 
-    private fun loadVocab(): Map<String, Long> {
-        val file = modelManager.vocabFile
-        if (!file.exists()) return emptyMap()
-        val result = HashMap<String, Long>(32000)
-        file.readLines().forEachIndexed { idx, token ->
-            if (token.isNotEmpty()) result[token] = idx.toLong()
+    private fun readPrototypesCache(
+        file: File,
+        expectedVersion: Int,
+        expectedHash: Int
+    ): Map<String, FloatArray>? {
+        if (!file.exists() || file.length() <= 0L) return null
+        return try {
+            DataInputStream(BufferedInputStream(FileInputStream(file))).use { dis ->
+                val magic = dis.readInt()
+                if (magic != PROTOTYPE_CACHE_MAGIC) return null
+                val version = dis.readInt()
+                if (version != expectedVersion) return null
+                val hash = dis.readInt()
+                if (hash != expectedHash) return null
+                val count = dis.readInt()
+                if (count <= 0 || count > 256) return null
+
+                val result = LinkedHashMap<String, FloatArray>(count)
+                for (i in 0 until count) {
+                    val key = dis.readUTF()
+                    val dim = dis.readInt()
+                    if (dim <= 0 || dim > 4096) return null
+                    val vec = FloatArray(dim) { dis.readFloat() }
+                    result[key] = vec
+                }
+                result
+            }
+        } catch (t: Throwable) {
+            lastError = "讀取分類原型快取失敗（將自動重建）：${t.message ?: t.javaClass.simpleName}"
+            runCatching { file.delete() }
+            null
         }
-        return result
+    }
+
+    private fun writePrototypesCache(
+        file: File,
+        version: Int,
+        hash: Int,
+        prototypes: Map<String, FloatArray>
+    ) {
+        val tempFile = File(file.parentFile, "${file.name}.tmp")
+        try {
+            DataOutputStream(BufferedOutputStream(FileOutputStream(tempFile))).use { dos ->
+                dos.writeInt(PROTOTYPE_CACHE_MAGIC)
+                dos.writeInt(version)
+                dos.writeInt(hash)
+                dos.writeInt(prototypes.size)
+                for ((key, vec) in prototypes) {
+                    dos.writeUTF(key)
+                    dos.writeInt(vec.size)
+                    for (v in vec) {
+                        dos.writeFloat(v)
+                    }
+                }
+            }
+            if (file.exists()) file.delete()
+            if (!tempFile.renameTo(file)) {
+                tempFile.copyTo(file, overwrite = true)
+                tempFile.delete()
+            }
+        } catch (t: Throwable) {
+            runCatching { tempFile.delete() }
+            lastError = "寫入分類原型快取失敗：${t.message ?: t.javaClass.simpleName}"
+        }
+    }
+
+    private fun computeCategoriesHash(): Int {
+        var h = 17
+        for (cat in DefaultCategories.all) {
+            h = 31 * h + cat.key.hashCode()
+            for (p in cat.prompts) {
+                h = 31 * h + p.hashCode()
+            }
+        }
+        return h
     }
 
     /**
-     * 基礎 WordPiece / CJK 字元分詞器（相容常見 BERT/Chinese-CLIP 詞表）。
+     * 必須於 [visionRunMutex] 鎖定下呼叫，複用 `reusablePixels` 與 `reusableImageBuffer` 減少 GC。
      */
-    private fun tokenize(text: String, maxTokens: Int): Pair<LongArray, LongArray> {
-        val clsId = vocabMap["[CLS]"] ?: vocabMap["<s>"] ?: 101L
-        val sepId = vocabMap["[SEP]"] ?: vocabMap["</s>"] ?: 102L
-        val unkId = vocabMap["[UNK]"] ?: vocabMap["<unk>"] ?: 100L
-        val padId = vocabMap["[PAD]"] ?: vocabMap["<pad>"] ?: 0L
-
-        val tokens = ArrayList<Long>(maxTokens)
-        tokens.add(clsId)
-
-        val cleaned = text.trim().lowercase()
-        val sb = StringBuilder()
-        fun flushLatin() {
-            if (sb.isEmpty()) return
-            val word = sb.toString()
-            sb.clear()
-            vocabMap[word]?.let {
-                tokens.add(it)
-                return
-            }
-            var start = 0
-            while (start < word.length && tokens.size < maxTokens - 1) {
-                var end = word.length
-                var matched: Long? = null
-                while (start < end) {
-                    val piece = if (start == 0) word.substring(start, end) else "##${word.substring(start, end)}"
-                    val id = vocabMap[piece]
-                    if (id != null) {
-                        matched = id
-                        break
-                    }
-                    end--
-                }
-                if (matched != null) {
-                    tokens.add(matched)
-                    start = end
-                } else {
-                    tokens.add(unkId)
-                    start++
-                }
-            }
-        }
-
-        for (ch in cleaned) {
-            if (tokens.size >= maxTokens - 1) break
-            when {
-                ch.isWhitespace() -> flushLatin()
-                ch.code in 0x4E00..0x9FFF || ch.code in 0x3400..0x4DBF -> {
-                    flushLatin()
-                    tokens.add(vocabMap[ch.toString()] ?: unkId)
-                }
-                ch.isLetterOrDigit() -> sb.append(ch)
-                else -> flushLatin()
-            }
-        }
-        flushLatin()
-        tokens.add(sepId)
-
-        val ids = LongArray(maxTokens) { padId }
-        val mask = LongArray(maxTokens) { 0L }
-        val count = minOf(tokens.size, maxTokens)
-        for (i in 0 until count) {
-            ids[i] = tokens[i]
-            mask[i] = 1L
-        }
-        return ids to mask
-    }
-
-    private fun bitmapToChwFloatBuffer(bitmap: Bitmap, cfg: ModelConfig): FloatBuffer {
+    private fun fillReusableChwFloatBuffer(bitmap: Bitmap, cfg: ModelConfig): FloatBuffer {
         val size = cfg.imageSize
-        val pixels = IntArray(size * size)
-        bitmap.getPixels(pixels, 0, size, 0, 0, size, size)
-        val buffer = FloatBuffer.allocate(3 * size * size)
         val planeSize = size * size
+        if (reusableImageSize != size || reusablePixels == null || reusableImageBuffer == null) {
+            reusablePixels = IntArray(planeSize)
+            reusableImageBuffer = FloatBuffer.allocate(3 * planeSize)
+            reusableImageSize = size
+        }
+        val pixels = reusablePixels!!
+        val buffer = reusableImageBuffer!!
 
-        for (i in pixels.indices) {
+        bitmap.getPixels(pixels, 0, size, 0, 0, size, size)
+        val inv255 = 1f / 255f
+        val invStdR = 1f / cfg.stdR
+        val invStdG = 1f / cfg.stdG
+        val invStdB = 1f / cfg.stdB
+
+        for (i in 0 until planeSize) {
             val p = pixels[i]
-            val r = ((p shr 16) and 0xFF) / 255f
-            val g = ((p shr 8) and 0xFF) / 255f
-            val b = (p and 0xFF) / 255f
-            buffer.put(i, (r - cfg.meanR) / cfg.stdR)
-            buffer.put(planeSize + i, (g - cfg.meanG) / cfg.stdG)
-            buffer.put(planeSize * 2 + i, (b - cfg.meanB) / cfg.stdB)
+            val r = ((p shr 16) and 0xFF) * inv255
+            val g = ((p shr 8) and 0xFF) * inv255
+            val b = (p and 0xFF) * inv255
+            buffer.put(i, (r - cfg.meanR) * invStdR)
+            buffer.put(planeSize + i, (g - cfg.meanG) * invStdG)
+            buffer.put(planeSize * 2 + i, (b - cfg.meanB) * invStdB)
         }
         buffer.rewind()
         return buffer
@@ -412,5 +453,9 @@ class OnnxMultimodalEmbedder(
         is FloatArray -> value
         is Array<*> -> (value.firstOrNull() as? FloatArray)
         else -> null
+    }
+
+    companion object {
+        private const val PROTOTYPE_CACHE_MAGIC = 0x504E4332 // "PNC2"
     }
 }

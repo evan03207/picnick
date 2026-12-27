@@ -126,11 +126,12 @@ class HybridSearchEngine(
         val effectiveStart = syntax.customStartMillis ?: filter.customStartMillis
         val effectiveEnd = syntax.customEndMillis ?: filter.customEndMillis
 
-        // 若 地點: 命中地標知識包（如 地點:花博 / 地點:松菸），改以 GPS 座標半徑過濾而非硬比對城市名
-        val matchedVenue = rawCityOrVenue?.let { target ->
+        // 僅在 地點: 精準命中場館名稱或別名時，才改以 GPS 座標半徑過濾，
+        // 避免「地點:台北 / 台中 / 高雄」被 venue.name.contains 劫持成單一場館
+        val matchedVenue = rawCityOrVenue?.trim()?.takeIf { it.isNotEmpty() }?.let { target ->
             knowledgePackManager.snapshot.value.venues.firstOrNull { venue ->
-                venue.name.contains(target, ignoreCase = true) ||
-                    venue.aliases.any { it.contains(target, ignoreCase = true) }
+                venue.name.equals(target, ignoreCase = true) ||
+                    venue.aliases.any { it.equals(target, ignoreCase = true) }
             }
         }
         val sqlCityFilter = if (matchedVenue != null) null else rawCityOrVenue
@@ -307,6 +308,7 @@ class HybridSearchEngine(
                     var maxSemantic = 0f
 
                     for (photo in candidates) {
+                        if (photo.embeddingVersion != cfg.version) continue
                         val bytes = photo.embedding ?: continue
                         val sim = EmbeddingCodec.cosineSimilarity(queryVector, bytes)
                         if (sim >= threshold) {
@@ -389,9 +391,11 @@ class HybridSearchEngine(
         topK: Int = 40,
         minCosine: Float = 0.65f
     ): List<SearchResultItem> = withContext(Dispatchers.Default) {
+        val targetVersion = embedder.config.version
+        if (anchor.embeddingVersion != targetVersion) return@withContext emptyList()
         val anchorBytes = anchor.embedding ?: return@withContext emptyList()
         val anchorVec = EmbeddingCodec.decode(anchorBytes)
-        val rows = photoDao.getAllEmbeddings()
+        val rows = photoDao.getEmbeddingsByVersion(targetVersion)
         val matches = rows.mapNotNull { row ->
             if (row.mediaId == anchor.mediaId) return@mapNotNull null
             val sim = EmbeddingCodec.cosineSimilarity(anchorVec, row.embedding)
@@ -478,7 +482,7 @@ class HybridSearchEngine(
         var customEnd: Long? = null
 
         val residualTokens = mutableListOf<String>()
-        val tokens = raw.trim().split(Regex("\\s+"))
+        val tokens = tokenizeRespectingQuotes(raw.trim())
         for (tok in tokens) {
             val sepIdx = tok.indexOfAny(charArrayOf(':', '：'))
             if (sepIdx <= 0 || sepIdx == tok.lastIndex) {
@@ -486,7 +490,8 @@ class HybridSearchEngine(
                 continue
             }
             val key = tok.substring(0, sepIdx).lowercase()
-            val value = tok.substring(sepIdx + 1).trim()
+            val value = unquoteValue(tok.substring(sepIdx + 1))
+            if (value.isEmpty()) continue
             when (key) {
                 "範圍", "scope" -> when {
                     value.contains("文") || value.equals("text", true) -> scope = SearchScope.TEXT
@@ -535,6 +540,49 @@ class HybridSearchEngine(
             customStartMillis = customStart,
             customEndMillis = customEnd
         )
+    }
+
+    private fun tokenizeRespectingQuotes(raw: String): List<String> {
+        val tokens = mutableListOf<String>()
+        val sb = StringBuilder()
+        var inQuote: Char? = null
+        for (ch in raw) {
+            when {
+                inQuote != null -> {
+                    sb.append(ch)
+                    if (ch == inQuote) inQuote = null
+                }
+                ch == '"' || ch == '\'' -> {
+                    inQuote = ch
+                    sb.append(ch)
+                }
+                ch.isWhitespace() -> {
+                    if (sb.isNotEmpty()) {
+                        tokens.add(sb.toString())
+                        sb.setLength(0)
+                    }
+                }
+                else -> sb.append(ch)
+            }
+        }
+        if (sb.isNotEmpty()) {
+            tokens.add(sb.toString())
+        }
+        return tokens
+    }
+
+    private fun unquoteValue(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.length >= 2 &&
+            ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+                (trimmed.startsWith('\'') && trimmed.endsWith('\'')))
+        ) {
+            return trimmed.substring(1, trimmed.length - 1).trim()
+        }
+        if (trimmed.startsWith('"') || trimmed.startsWith('\'')) {
+            return trimmed.substring(1).trim()
+        }
+        return trimmed
     }
 
     private fun parseFlexibleDateStart(input: String): Long? = runCatching {

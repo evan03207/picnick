@@ -41,15 +41,19 @@ fun IndexSettingsSheet(
     knowledgeSnapshot: KnowledgeSnapshot,
     knowledgeSyncState: KnowledgeSyncState,
     placeResolveState: PlaceResolveState,
+    failedIndexCount: Int = 0,
+    embedderError: String? = null,
     onDismiss: () -> Unit,
     onTogglePause: () -> Unit,
     onQuickIndexNow: () -> Unit,
+    onRetryFailedIndex: () -> Unit = {},
     onToggleChargingIdleOnly: (Boolean) -> Unit,
     onDownloadModels: () -> Unit,
     onDeleteModels: () -> Unit,
     onToggleAutoUpdateKnowledge: (Boolean) -> Unit,
     onCheckKnowledgeUpdateNow: () -> Unit,
-    onReResolvePlaces: () -> Unit
+    onReResolvePlaces: () -> Unit,
+    onCancelReResolvePlaces: () -> Unit = {}
 ) {
     val progress = if (stats.totalCount > 0) {
         stats.indexedCount.toFloat() / stats.totalCount.toFloat()
@@ -85,6 +89,22 @@ fun IndexSettingsSheet(
                         Text("立即索引全部剩餘照片")
                     }
                 }
+                if (failedIndexCount > 0) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "有 $failedIndexCount 張照片索引失敗",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                        OutlinedButton(onClick = onRetryFailedIndex) {
+                            Text("重試失敗照片")
+                        }
+                    }
+                }
             }
 
             Row(
@@ -109,7 +129,7 @@ fun IndexSettingsSheet(
             HorizontalDivider()
 
             // 端側模型管理
-            Text("端側多模態語意模型（中英文）", style = MaterialTheme.typography.titleSmall)
+            Text("端側多模態語意模型（SigLIP 2 多語系）", style = MaterialTheme.typography.titleSmall)
             when (modelState) {
                 is ModelDownloadState.NotDownloaded -> {
                     Text(
@@ -135,6 +155,13 @@ fun IndexSettingsSheet(
                     )
                     Button(onClick = onDownloadModels) { Text("重試下載") }
                 }
+            }
+            if (!embedderError.isNullOrBlank()) {
+                Text(
+                    text = "模型載入／推論錯誤：$embedderError",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
             }
 
             HorizontalDivider()
@@ -223,11 +250,14 @@ fun IndexSettingsSheet(
                 OutlinedButton(onClick = onCheckKnowledgeUpdateNow) {
                     Text("檢查知識包更新")
                 }
-                OutlinedButton(
-                    enabled = placeResolveState !is PlaceResolveState.Running,
-                    onClick = onReResolvePlaces
-                ) {
-                    Text(if (placeResolveState is PlaceResolveState.Running) "解析中…" else "精準重解析地點")
+                if (placeResolveState is PlaceResolveState.Running) {
+                    OutlinedButton(onClick = onCancelReResolvePlaces) {
+                        Text("取消解析")
+                    }
+                } else {
+                    OutlinedButton(onClick = onReResolvePlaces) {
+                        Text("精準重解析地點")
+                    }
                 }
             }
 

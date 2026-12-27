@@ -29,7 +29,7 @@ sealed interface ModelDownloadState {
 }
 
 /**
- * 負責首次啟動時下載端側多模態圖文模型（Vision + Text ONNX + Vocab），
+ * 負責下載端側多模態圖文模型（SigLIP 2 拆分式 Vision + Text ONNX + SentencePiece Tokenizer），
  * 下載完成後所有推論皆 100% 離線執行。
  */
 class ModelManager(private val context: Context) {
@@ -39,45 +39,54 @@ class ModelManager(private val context: Context) {
         .readTimeout(120, TimeUnit.SECONDS)
         .build()
 
-    val modelDir: File = File(context.filesDir, "models/multimodal_v1").apply { mkdirs() }
+    val modelDir: File = File(context.filesDir, "models/siglip2_v2").apply { mkdirs() }
+    private val legacyModelDir: File get() = File(context.filesDir, "models/multimodal_v1")
 
     /**
-     * 預設使用 HuggingFace 公開託管的 Chinese-CLIP ViT-B/16 量化 ONNX 模型（中英雙語、免公開主專案 repo）。
+     * 預設使用 HuggingFace 公開託管的 SigLIP 2 ViT-B/16 (224px) INT8 拆分式 ONNX 模型，
+     * 原生支援繁體中文、簡體中文、英文、日文等多語系，且 Vision / Text 可獨立按需載入。
      */
     val specs: List<ModelArtifactSpec> = listOf(
         ModelArtifactSpec(
-            id = "combined",
-            fileName = "model_quantized.onnx",
-            downloadUrl = "https://huggingface.co/Xenova/chinese-clip-vit-base-patch16/resolve/main/onnx/model_quantized.onnx",
-            approxSizeMb = 182
+            id = "vision",
+            fileName = "vision_model_int8.onnx",
+            downloadUrl = "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/main/onnx/vision_model_int8.onnx",
+            approxSizeMb = 90
         ),
         ModelArtifactSpec(
-            id = "vocab",
-            fileName = "vocab.txt",
-            downloadUrl = "https://huggingface.co/Xenova/chinese-clip-vit-base-patch16/resolve/main/vocab.txt",
-            approxSizeMb = 1
+            id = "text",
+            fileName = "text_model_int8.onnx",
+            downloadUrl = "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/main/onnx/text_model_int8.onnx",
+            approxSizeMb = 270
+        ),
+        ModelArtifactSpec(
+            id = "tokenizer",
+            fileName = "tokenizer.json",
+            downloadUrl = "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/main/tokenizer.json",
+            approxSizeMb = 33
         )
     )
 
     private val _state = MutableStateFlow(checkCurrentState())
     val state: StateFlow<ModelDownloadState> = _state.asStateFlow()
 
-    val combinedModelFile: File get() = File(modelDir, "model_quantized.onnx")
-    val visionModelFile: File get() = File(modelDir, "vision_encoder_int8.onnx")
-    val textModelFile: File get() = File(modelDir, "text_encoder_int8.onnx")
-    val vocabFile: File get() = File(modelDir, "vocab.txt")
+    val visionModelFile: File get() = File(modelDir, "vision_model_int8.onnx")
+    val textModelFile: File get() = File(modelDir, "text_model_int8.onnx")
+    val tokenizerFile: File get() = File(modelDir, "tokenizer.json")
+    val categoryPrototypesCacheFile: File get() = File(modelDir, "category_prototypes_v2.bin")
     val configFile: File get() = File(modelDir, "model_config.json")
     val tradToSimpFile: File get() = File(modelDir, "t2s.tsv")
 
     fun loadModelConfig(): ModelConfig = ModelConfig.loadOrDefault(configFile)
 
-    fun isModelReady(): Boolean {
-        val hasVocab = vocabFile.exists() && vocabFile.length() > 0L
-        val hasCombined = combinedModelFile.exists() && combinedModelFile.length() > 0L
-        val hasSplit = visionModelFile.exists() && visionModelFile.length() > 0L &&
-            textModelFile.exists() && textModelFile.length() > 0L
-        return hasVocab && (hasCombined || hasSplit)
-    }
+    fun isVisionReady(): Boolean =
+        visionModelFile.exists() && visionModelFile.length() > 0L
+
+    fun isTextReady(): Boolean =
+        textModelFile.exists() && textModelFile.length() > 0L &&
+            tokenizerFile.exists() && tokenizerFile.length() > 0L
+
+    fun isModelReady(): Boolean = isVisionReady() && isTextReady()
 
     fun totalApproxSizeMb(): Int = specs.sumOf { it.approxSizeMb }
 
@@ -85,27 +94,36 @@ class ModelManager(private val context: Context) {
         if (isModelReady()) ModelDownloadState.Ready else ModelDownloadState.NotDownloaded
 
     suspend fun downloadAllModels(): Result<Unit> = withContext(Dispatchers.IO) {
+        cleanupLegacyModels()
         if (isModelReady()) {
             _state.value = ModelDownloadState.Ready
             return@withContext Result.success(Unit)
         }
         try {
-            val totalFiles = specs.size.toFloat()
-            specs.forEachIndexed { index, spec ->
+            if (!modelDir.exists()) modelDir.mkdirs()
+            val totalWeight = specs.sumOf { it.approxSizeMb }.coerceAtLeast(1).toFloat()
+            var completedWeight = 0f
+
+            specs.forEach { spec ->
                 val target = File(modelDir, spec.fileName)
-                if (target.exists() && target.length() > 0L) return@forEachIndexed
+                val specWeight = spec.approxSizeMb.toFloat()
+                if (target.exists() && target.length() > 0L) {
+                    completedWeight += specWeight
+                    return@forEach
+                }
 
                 _state.value = ModelDownloadState.Downloading(
-                    progress = index / totalFiles,
+                    progress = (completedWeight / totalWeight).coerceIn(0f, 1f),
                     currentFile = spec.fileName
                 )
                 downloadSingleFile(spec, target) { fileProgress ->
-                    val overall = (index + fileProgress) / totalFiles
+                    val overall = (completedWeight + specWeight * fileProgress) / totalWeight
                     _state.value = ModelDownloadState.Downloading(
                         progress = overall.coerceIn(0f, 1f),
                         currentFile = spec.fileName
                     )
                 }
+                completedWeight += specWeight
             }
             _state.value = ModelDownloadState.Ready
             Result.success(Unit)
@@ -117,8 +135,18 @@ class ModelManager(private val context: Context) {
     }
 
     fun deleteModels() {
-        modelDir.listFiles()?.forEach { it.delete() }
+        modelDir.listFiles()?.forEach { it.deleteRecursively() }
+        cleanupLegacyModels()
         _state.value = ModelDownloadState.NotDownloaded
+    }
+
+    private fun cleanupLegacyModels() {
+        runCatching {
+            val legacy = legacyModelDir
+            if (legacy.exists()) {
+                legacy.deleteRecursively()
+            }
+        }
     }
 
     private fun downloadSingleFile(

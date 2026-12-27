@@ -16,7 +16,6 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.picnick.app.PicnickApp
 import com.picnick.app.data.geo.OfflineGeoResolver
-import com.picnick.app.data.local.CjkTextTokenizer
 import com.picnick.app.data.local.EmbeddingCodec
 import kotlinx.coroutines.flow.first
 
@@ -68,7 +67,6 @@ class PhotoIndexWorker(
 
                     val ocrResult = container.ocrEngine.recognizeWithBoxes(bitmap)
                     val ocrText = ocrResult.fullText
-                    val ocrTokens = CjkTextTokenizer.buildSearchTokens(ocrText)
                     val rawEmbedding = if (modelReady) container.embedder.encodeImage(bitmap) else null
                     bitmap.recycle()
 
@@ -86,7 +84,7 @@ class PhotoIndexWorker(
                     container.photoDao.updateIndexResult(
                         mediaId = photo.mediaId,
                         ocrText = ocrText,
-                        ocrSearchTokens = ocrTokens,
+                        ocrSearchTokens = "",
                         ocrBoxesJson = ocrResult.boxesJson,
                         categoryKey = categoryPair?.first,
                         categoryScore = categoryPair?.second ?: 0f,
@@ -146,6 +144,8 @@ class PhotoIndexWorker(
                                 categoryKey = categoryPair?.first,
                                 categoryScore = categoryPair?.second ?: 0f
                             )
+                        } else {
+                            container.photoDao.incrementIndexError(photo.mediaId)
                         }
                         processed++
                     } catch (_: Throwable) {

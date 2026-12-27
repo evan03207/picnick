@@ -1,0 +1,630 @@
+package com.picnick.app.ai
+
+import android.util.JsonReader
+import android.util.JsonToken
+import java.io.BufferedReader
+import java.io.File
+import java.io.FileInputStream
+import java.io.InputStreamReader
+import java.util.Locale
+
+/**
+ * 輕量、記憶體友善的 SentencePiece 分詞器（專為 Android 端側載入 32MB+ `tokenizer.json` 設計）。
+ *
+ * - 使用 [JsonReader] 串流解析 `tokenizer.json`，絕不將整份檔案載入 `String` / `JSONObject`，避免 OOM。
+ * - 原生支援 SigLIP 2（Gemma SentencePiece BPE，含 `▁` 空白置換與 `<0xXX>` UTF-8 byte fallback），
+ *   同時相容 Unigram SentencePiece（Viterbi DP）。
+ * - BPE 合併表採用原始陣列開放定址雜湊表（`LongArray` + `IntArray`），零裝箱配置，大幅降低記憶體與 GC 壓力。
+ * - 完整支援繁體中文、簡體中文、英文、日文、Emoji 等多語系 UTF-8 字元。
+ */
+class SentencePieceTokenizer private constructor(
+    private val modelType: ModelType,
+    private val tokenToId: HashMap<String, Int>,
+    private val byteTokenIds: IntArray,
+    private val bpeMerges: MergeTable?,
+    private val unigramScores: HashMap<String, Float>?,
+    private val maxUnigramPieceLen: Int,
+    val padId: Int,
+    val eosId: Int,
+    val bosId: Int,
+    val unkId: Int,
+    val addBosToken: Boolean,
+    val addEosToken: Boolean,
+    val byteFallback: Boolean,
+    val doLowerCase: Boolean,
+    val defaultMaxLength: Int
+) {
+
+    private enum class ModelType { BPE, UNIGRAM }
+
+    /**
+     * 將輸入文字編碼為固定長度 [maxLength] 的 `input_ids`（`LongArray`），
+     * 尾端自動補上 `<eos>`（若啟用）並以 `<pad>` 向右補齊。
+     */
+    fun encode(text: String, maxLength: Int = defaultMaxLength): LongArray {
+        val (ids, _) = encodeWithMask(text, maxLength)
+        return ids
+    }
+
+    /**
+     * 回傳 `(input_ids, attention_mask)`，其中有效 token（含 `<eos>`）之 mask 為 1，`<pad>` 為 0。
+     */
+    fun encodeWithMask(text: String, maxLength: Int = defaultMaxLength): Pair<LongArray, LongArray> {
+        val ids = LongArray(maxLength) { padId.toLong() }
+        val mask = LongArray(maxLength) { 0L }
+        if (maxLength <= 0) return ids to mask
+
+        val normalized = normalize(text)
+        val pieceIds = if (normalized.isEmpty()) {
+            IntArray(0)
+        } else {
+            when (modelType) {
+                ModelType.BPE -> encodeBpe(normalized)
+                ModelType.UNIGRAM -> encodeUnigram(normalized)
+            }
+        }
+
+        var cursor = 0
+        if (addBosToken && cursor < maxLength) {
+            ids[cursor] = bosId.toLong()
+            mask[cursor] = 1L
+            cursor++
+        }
+
+        val maxContentTokens = (maxLength - cursor - if (addEosToken) 1 else 0).coerceAtLeast(0)
+        val copyCount = minOf(pieceIds.size, maxContentTokens)
+        for (i in 0 until copyCount) {
+            ids[cursor] = pieceIds[i].toLong()
+            mask[cursor] = 1L
+            cursor++
+        }
+
+        if (addEosToken && cursor < maxLength) {
+            ids[cursor] = eosId.toLong()
+            mask[cursor] = 1L
+        }
+
+        return ids to mask
+    }
+
+    private fun normalize(text: String): String {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return ""
+        val cased = if (doLowerCase) trimmed.lowercase(Locale.ROOT) else trimmed
+        val sb = StringBuilder(cased.length)
+        var prevWasSpace = false
+        for (i in cased.indices) {
+            val ch = cased[i]
+            if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+                if (!prevWasSpace) {
+                    sb.append(SPIECE_UNDERLINE)
+                    prevWasSpace = true
+                }
+            } else {
+                sb.append(ch)
+                prevWasSpace = false
+            }
+        }
+        return sb.toString()
+    }
+
+    /**
+     * SentencePiece BPE 編碼：
+     * 1. 以 Unicode code point 切分為初始 token IDs（未收錄字元走 UTF-8 `<0xXX>` byte fallback）。
+     * 2. 反覆尋找優先序最高（rank 最小）的相鄰 pair 並合併，直到無可合併 pair。
+     */
+    private fun encodeBpe(normalized: String): IntArray {
+        val initial = ArrayList<Int>(normalized.length)
+        var i = 0
+        while (i < normalized.length) {
+            val cp = normalized.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            val chStr = normalized.substring(i, i + charCount)
+            val directId = tokenToId[chStr]
+            if (directId != null) {
+                initial.add(directId)
+            } else if (byteFallback) {
+                val utf8 = chStr.toByteArray(Charsets.UTF_8)
+                for (b in utf8) {
+                    val byteId = byteTokenIds[b.toInt() and 0xFF]
+                    initial.add(if (byteId >= 0) byteId else unkId)
+                }
+            } else {
+                initial.add(unkId)
+            }
+            i += charCount
+        }
+
+        val merges = bpeMerges
+        var len = initial.size
+        if (merges == null || len <= 1) {
+            return IntArray(len) { initial[it] }
+        }
+
+        val work = IntArray(len) { initial[it] }
+        while (len > 1) {
+            var bestRank = Int.MAX_VALUE
+            var bestLeft = -1
+            var bestRight = -1
+            var bestMerged = -1
+
+            for (idx in 0 until len - 1) {
+                val left = work[idx]
+                val right = work[idx + 1]
+                val slot = merges.findSlot(left, right)
+                if (slot >= 0) {
+                    val rank = merges.rankAt(slot)
+                    if (rank < bestRank) {
+                        bestRank = rank
+                        bestLeft = left
+                        bestRight = right
+                        bestMerged = merges.mergedIdAt(slot)
+                    }
+                }
+            }
+
+            if (bestRank == Int.MAX_VALUE) break
+
+            var writeIdx = 0
+            var readIdx = 0
+            while (readIdx < len) {
+                if (readIdx + 1 < len && work[readIdx] == bestLeft && work[readIdx + 1] == bestRight) {
+                    work[writeIdx++] = bestMerged
+                    readIdx += 2
+                } else {
+                    work[writeIdx++] = work[readIdx++]
+                }
+            }
+            len = writeIdx
+        }
+
+        return work.copyOf(len)
+    }
+
+    /**
+     * SentencePiece Unigram 編碼（Viterbi 動態規劃尋找最大 log-likelihood 切分）。
+     */
+    private fun encodeUnigram(normalized: String): IntArray {
+        val scores = unigramScores ?: return IntArray(0)
+        val n = normalized.length
+        val bestScore = FloatArray(n + 1) { Float.NEGATIVE_INFINITY }
+        val bestPrev = IntArray(n + 1) { -1 }
+        val bestTokenId = IntArray(n + 1) { unkId }
+        bestScore[0] = 0f
+
+        for (start in 0 until n) {
+            val base = bestScore[start]
+            if (base == Float.NEGATIVE_INFINITY) continue
+
+            val maxEnd = minOf(n, start + maxUnigramPieceLen)
+            var matchedAny = false
+            for (end in start + 1..maxEnd) {
+                val piece = normalized.substring(start, end)
+                val sc = scores[piece] ?: continue
+                val id = tokenToId[piece] ?: continue
+                matchedAny = true
+                val candidate = base + sc
+                if (candidate > bestScore[end]) {
+                    bestScore[end] = candidate
+                    bestPrev[end] = start
+                    bestTokenId[end] = id
+                }
+            }
+
+            if (!matchedAny) {
+                val cp = normalized.codePointAt(start)
+                val charCount = Character.charCount(cp)
+                val end = start + charCount
+                val candidate = base + UNK_PENALTY
+                if (candidate > bestScore[end]) {
+                    bestScore[end] = candidate
+                    bestPrev[end] = start
+                    bestTokenId[end] = -1 // 標記為需 byte fallback
+                }
+            }
+        }
+
+        val reversed = ArrayList<Int>(n)
+        var pos = n
+        while (pos > 0) {
+            val prev = bestPrev[pos]
+            if (prev < 0) break
+            val id = bestTokenId[pos]
+            if (id >= 0) {
+                reversed.add(id)
+            } else if (byteFallback) {
+                val utf8 = normalized.substring(prev, pos).toByteArray(Charsets.UTF_8)
+                for (j in utf8.lastIndex downTo 0) {
+                    val byteId = byteTokenIds[utf8[j].toInt() and 0xFF]
+                    reversed.add(if (byteId >= 0) byteId else unkId)
+                }
+            } else {
+                reversed.add(unkId)
+            }
+            pos = prev
+        }
+        reversed.reverse()
+        return IntArray(reversed.size) { reversed[it] }
+    }
+
+    /**
+     * 零裝箱開放定址雜湊表：將 `(leftId, rightId)` 壓縮為 `Long` key，對應 `(rank, mergedId)`。
+     * 50 萬筆 BPE merges 僅約佔 16 MB 連續陣列記憶體，無 GC 碎片。
+     */
+    private class MergeTable(initialCapacityPow2: Int = 1 shl 20) {
+        private var keys = LongArray(initialCapacityPow2) { EMPTY_KEY }
+        private var ranks = IntArray(initialCapacityPow2)
+        private var mergedIds = IntArray(initialCapacityPow2)
+        private var mask = initialCapacityPow2 - 1
+        private var size = 0
+        private var resizeThreshold = (initialCapacityPow2 * 0.65).toInt()
+
+        fun put(leftId: Int, rightId: Int, rank: Int, mergedId: Int) {
+            if (size >= resizeThreshold) {
+                rehash(keys.size shl 1)
+            }
+            val key = pack(leftId, rightId)
+            var slot = mix(key) and mask
+            while (true) {
+                val existing = keys[slot]
+                if (existing == EMPTY_KEY) {
+                    keys[slot] = key
+                    ranks[slot] = rank
+                    mergedIds[slot] = mergedId
+                    size++
+                    return
+                }
+                if (existing == key) {
+                    if (rank < ranks[slot]) {
+                        ranks[slot] = rank
+                        mergedIds[slot] = mergedId
+                    }
+                    return
+                }
+                slot = (slot + 1) and mask
+            }
+        }
+
+        fun findSlot(leftId: Int, rightId: Int): Int {
+            val key = pack(leftId, rightId)
+            var slot = mix(key) and mask
+            while (true) {
+                val existing = keys[slot]
+                if (existing == EMPTY_KEY) return -1
+                if (existing == key) return slot
+                slot = (slot + 1) and mask
+            }
+        }
+
+        fun rankAt(slot: Int): Int = ranks[slot]
+        fun mergedIdAt(slot: Int): Int = mergedIds[slot]
+
+        private fun rehash(newCapacity: Int) {
+            val oldKeys = keys
+            val oldRanks = ranks
+            val oldMerged = mergedIds
+            keys = LongArray(newCapacity) { EMPTY_KEY }
+            ranks = IntArray(newCapacity)
+            mergedIds = IntArray(newCapacity)
+            mask = newCapacity - 1
+            resizeThreshold = (newCapacity * 0.65).toInt()
+            size = 0
+            for (i in oldKeys.indices) {
+                val k = oldKeys[i]
+                if (k == EMPTY_KEY) continue
+                var slot = mix(k) and mask
+                while (keys[slot] != EMPTY_KEY) {
+                    slot = (slot + 1) and mask
+                }
+                keys[slot] = k
+                ranks[slot] = oldRanks[i]
+                mergedIds[slot] = oldMerged[i]
+                size++
+            }
+        }
+
+        companion object {
+            private const val EMPTY_KEY = -1L
+
+            private fun pack(leftId: Int, rightId: Int): Long =
+                (leftId.toLong() shl 32) or (rightId.toLong() and 0xFFFFFFFFL)
+
+            private fun mix(key: Long): Int {
+                var z = key
+                z = (z xor (z ushr 33)) * -0xae502812aa7333L
+                z = (z xor (z ushr 33)) * -0x3b314601e57a13adL
+                return (z xor (z ushr 33)).toInt()
+            }
+        }
+    }
+
+    companion object {
+        private const val SPIECE_UNDERLINE = '▁'
+        private const val UNK_PENALTY = -100f
+
+        /**
+         * 使用 [JsonReader] 串流讀取 HuggingFace `tokenizer.json`（支援 32MB+ Gemma/SigLIP 2 BPE 與 Unigram）。
+         */
+        fun load(file: File, doLowerCase: Boolean = true): SentencePieceTokenizer {
+            require(file.exists() && file.length() > 0L) {
+                "找不到 tokenizer 檔案：${file.absolutePath}"
+            }
+
+            var modelType = ModelType.BPE
+            val tokenToId = HashMap<String, Int>(350_000)
+            val byteTokenIds = IntArray(256) { -1 }
+            var bpeMerges: MergeTable? = null
+            var unigramScores: HashMap<String, Float>? = null
+            var maxUnigramPieceLen = 1
+
+            var padId = 0
+            var eosId = 1
+            var bosId = 2
+            var unkId = 3
+            var addBos = false
+            var addEos = true
+            var byteFallback = true
+            var defaultMaxLength = 64
+            var unkTokenName = "<unk>"
+
+            BufferedReader(InputStreamReader(FileInputStream(file), Charsets.UTF_8), 64 * 1024).use { br ->
+                JsonReader(br).use { reader ->
+                    reader.beginObject()
+                    while (reader.hasNext()) {
+                        when (reader.nextName()) {
+                            "padding" -> {
+                                if (reader.peek() == JsonToken.NULL) {
+                                    reader.nextNull()
+                                } else {
+                                    reader.beginObject()
+                                    while (reader.hasNext()) {
+                                        when (reader.nextName()) {
+                                            "pad_id" -> padId = reader.nextInt()
+                                            "strategy" -> {
+                                                if (reader.peek() == JsonToken.BEGIN_OBJECT) {
+                                                    reader.beginObject()
+                                                    while (reader.hasNext()) {
+                                                        if (reader.nextName() == "Fixed" && reader.peek() == JsonToken.NUMBER) {
+                                                            defaultMaxLength = reader.nextInt()
+                                                        } else {
+                                                            reader.skipValue()
+                                                        }
+                                                    }
+                                                    reader.endObject()
+                                                } else {
+                                                    reader.skipValue()
+                                                }
+                                            }
+                                            else -> reader.skipValue()
+                                        }
+                                    }
+                                    reader.endObject()
+                                }
+                            }
+
+                            "post_processor" -> {
+                                if (reader.peek() == JsonToken.NULL) {
+                                    reader.nextNull()
+                                } else {
+                                    var sawBos = false
+                                    var sawEos = false
+                                    reader.beginObject()
+                                    while (reader.hasNext()) {
+                                        when (reader.nextName()) {
+                                            "single" -> {
+                                                if (reader.peek() == JsonToken.BEGIN_ARRAY) {
+                                                    reader.beginArray()
+                                                    while (reader.hasNext()) {
+                                                        if (reader.peek() == JsonToken.BEGIN_OBJECT) {
+                                                            reader.beginObject()
+                                                            while (reader.hasNext()) {
+                                                                if (reader.nextName() == "SpecialToken" && reader.peek() == JsonToken.BEGIN_OBJECT) {
+                                                                    reader.beginObject()
+                                                                    while (reader.hasNext()) {
+                                                                        if (reader.nextName() == "id" && reader.peek() == JsonToken.STRING) {
+                                                                            when (reader.nextString()) {
+                                                                                "<bos>", "<s>" -> sawBos = true
+                                                                                "<eos>", "</s>" -> sawEos = true
+                                                                            }
+                                                                        } else {
+                                                                            reader.skipValue()
+                                                                        }
+                                                                    }
+                                                                    reader.endObject()
+                                                                } else {
+                                                                    reader.skipValue()
+                                                                }
+                                                            }
+                                                            reader.endObject()
+                                                        } else {
+                                                            reader.skipValue()
+                                                        }
+                                                    }
+                                                    reader.endArray()
+                                                    addBos = sawBos
+                                                    addEos = sawEos
+                                                } else {
+                                                    reader.skipValue()
+                                                }
+                                            }
+                                            else -> reader.skipValue()
+                                        }
+                                    }
+                                    reader.endObject()
+                                }
+                            }
+
+                            "model" -> {
+                                reader.beginObject()
+                                while (reader.hasNext()) {
+                                    when (reader.nextName()) {
+                                        "type" -> {
+                                            val typeStr = reader.nextString()
+                                            modelType = if (typeStr.equals("Unigram", ignoreCase = true)) {
+                                                ModelType.UNIGRAM
+                                            } else {
+                                                ModelType.BPE
+                                            }
+                                        }
+                                        "unk_token" -> {
+                                            if (reader.peek() == JsonToken.STRING) {
+                                                unkTokenName = reader.nextString()
+                                            } else {
+                                                reader.skipValue()
+                                            }
+                                        }
+                                        "unk_id" -> {
+                                            if (reader.peek() == JsonToken.NUMBER) {
+                                                unkId = reader.nextInt()
+                                            } else {
+                                                reader.skipValue()
+                                            }
+                                        }
+                                        "byte_fallback" -> {
+                                            if (reader.peek() == JsonToken.BOOLEAN) {
+                                                byteFallback = reader.nextBoolean()
+                                            } else {
+                                                reader.skipValue()
+                                            }
+                                        }
+                                        "vocab" -> {
+                                            when (reader.peek()) {
+                                                JsonToken.BEGIN_OBJECT -> {
+                                                    // BPE 格式：{"token": id, ...}
+                                                    reader.beginObject()
+                                                    while (reader.hasNext()) {
+                                                        val token = reader.nextName()
+                                                        val id = reader.nextInt()
+                                                        tokenToId[token] = id
+                                                        maybeRegisterByteToken(token, id, byteTokenIds)
+                                                    }
+                                                    reader.endObject()
+                                                }
+                                                JsonToken.BEGIN_ARRAY -> {
+                                                    // Unigram 格式：[["piece", score], ...]
+                                                    val scores = HashMap<String, Float>(65_536)
+                                                    var idx = 0
+                                                    reader.beginArray()
+                                                    while (reader.hasNext()) {
+                                                        reader.beginArray()
+                                                        val piece = reader.nextString()
+                                                        val score = reader.nextDouble().toFloat()
+                                                        while (reader.hasNext()) reader.skipValue()
+                                                        reader.endArray()
+                                                        tokenToId[piece] = idx
+                                                        scores[piece] = score
+                                                        if (piece.length > maxUnigramPieceLen) {
+                                                            maxUnigramPieceLen = piece.length
+                                                        }
+                                                        maybeRegisterByteToken(piece, idx, byteTokenIds)
+                                                        idx++
+                                                    }
+                                                    reader.endArray()
+                                                    unigramScores = scores
+                                                }
+                                                else -> reader.skipValue()
+                                            }
+                                        }
+                                        "merges" -> {
+                                            if (reader.peek() == JsonToken.BEGIN_ARRAY) {
+                                                val table = MergeTable(1 shl 20)
+                                                var rank = 0
+                                                reader.beginArray()
+                                                while (reader.hasNext()) {
+                                                    var left: String? = null
+                                                    var right: String? = null
+                                                    when (reader.peek()) {
+                                                        JsonToken.BEGIN_ARRAY -> {
+                                                            reader.beginArray()
+                                                            if (reader.hasNext()) left = reader.nextString()
+                                                            if (reader.hasNext()) right = reader.nextString()
+                                                            while (reader.hasNext()) reader.skipValue()
+                                                            reader.endArray()
+                                                        }
+                                                        JsonToken.STRING -> {
+                                                            val line = reader.nextString()
+                                                            val sep = line.indexOf(' ')
+                                                            if (sep > 0 && sep + 1 < line.length) {
+                                                                left = line.substring(0, sep)
+                                                                right = line.substring(sep + 1)
+                                                            }
+                                                        }
+                                                        else -> reader.skipValue()
+                                                    }
+                                                    if (left != null && right != null) {
+                                                        val idL = tokenToId[left]
+                                                        val idR = tokenToId[right]
+                                                        if (idL != null && idR != null) {
+                                                            val idMerged = tokenToId[left + right]
+                                                            if (idMerged != null) {
+                                                                table.put(idL, idR, rank, idMerged)
+                                                            }
+                                                        }
+                                                    }
+                                                    rank++
+                                                }
+                                                reader.endArray()
+                                                bpeMerges = table
+                                            } else {
+                                                reader.skipValue()
+                                            }
+                                        }
+                                        else -> reader.skipValue()
+                                    }
+                                }
+                                reader.endObject()
+                            }
+
+                            else -> reader.skipValue()
+                        }
+                    }
+                    reader.endObject()
+                }
+            }
+
+            // 以實際詞表中的特殊 token ID 校正預設值
+            tokenToId["<pad>"]?.let { padId = it }
+            (tokenToId["<eos>"] ?: tokenToId["</s>"])?.let { eosId = it }
+            (tokenToId["<bos>"] ?: tokenToId["<s>"])?.let { bosId = it }
+            (tokenToId[unkTokenName] ?: tokenToId["<unk>"])?.let { unkId = it }
+
+            return SentencePieceTokenizer(
+                modelType = modelType,
+                tokenToId = tokenToId,
+                byteTokenIds = byteTokenIds,
+                bpeMerges = bpeMerges,
+                unigramScores = unigramScores,
+                maxUnigramPieceLen = maxUnigramPieceLen,
+                padId = padId,
+                eosId = eosId,
+                bosId = bosId,
+                unkId = unkId,
+                addBosToken = addBos,
+                addEosToken = addEos,
+                byteFallback = byteFallback,
+                doLowerCase = doLowerCase,
+                defaultMaxLength = defaultMaxLength
+            )
+        }
+
+        private fun maybeRegisterByteToken(token: String, id: Int, table: IntArray) {
+            // 匹配 SentencePiece 位元組 token："<0x00>" .. "<0xFF>"
+            if (token.length == 6 &&
+                token[0] == '<' && token[1] == '0' && token[2] == 'x' && token[5] == '>'
+            ) {
+                val hi = hexDigit(token[3])
+                val lo = hexDigit(token[4])
+                if (hi >= 0 && lo >= 0) {
+                    table[(hi shl 4) or lo] = id
+                }
+            }
+        }
+
+        private fun hexDigit(c: Char): Int = when (c) {
+            in '0'..'9' -> c - '0'
+            in 'A'..'F' -> c - 'A' + 10
+            in 'a'..'f' -> c - 'a' + 10
+            else -> -1
+        }
+    }
+}

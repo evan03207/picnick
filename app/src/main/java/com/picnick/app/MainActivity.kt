@@ -120,7 +120,6 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
         granted = hasMediaAccess()
-        if (granted) vm.onPermissionGranted()
     }
 
     LaunchedEffect(granted) {
@@ -159,7 +158,18 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
 
     var selectedTab by remember { mutableStateOf(MainTab.SEARCH) }
     var selectedPhotoId by remember { mutableStateOf<Long?>(null) }
+    var selectedPhotoIds by remember { mutableStateOf<List<Long>>(emptyList()) }
     var showSettings by remember { mutableStateOf(false) }
+
+    fun openPhotoViewer(mediaId: Long, orderedIds: List<Long>) {
+        selectedPhotoIds = if (orderedIds.isNotEmpty()) orderedIds else listOf(mediaId)
+        selectedPhotoId = mediaId
+    }
+
+    fun closePhotoViewer() {
+        selectedPhotoId = null
+        selectedPhotoIds = emptyList()
+    }
 
     val searchState by vm.searchState.collectAsStateWithLifecycle()
     val timelinePhotos by vm.timelinePhotos.collectAsStateWithLifecycle()
@@ -176,6 +186,15 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
     val eventCapsules by vm.eventCapsules.collectAsStateWithLifecycle()
     val pendingTimelineJumpId by vm.pendingTimelineJumpId.collectAsStateWithLifecycle()
     val placeResolveState by vm.placeResolveState.collectAsStateWithLifecycle()
+    val failedIndexCount by vm.failedIndexCount.collectAsStateWithLifecycle()
+    val embedderError by vm.embedderError.collectAsStateWithLifecycle()
+    val venues = remember(knowledgeSnapshot) { knowledgeSnapshot.venues.map { it.name } }
+
+    LaunchedEffect(showSettings, indexStats) {
+        if (showSettings) {
+            vm.refreshSettingsDiagnostics()
+        }
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
     val snackbarScope = rememberCoroutineScope()
@@ -191,7 +210,7 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
             selectedTab != MainTab.SEARCH
     ) {
         when {
-            selectedPhotoId != null -> selectedPhotoId = null
+            selectedPhotoId != null -> closePhotoViewer()
             showSettings -> showSettings = false
             selectedTab == MainTab.SEARCH && searchState.filter.hasActiveConstraints -> vm.clearSearch()
             selectedTab != MainTab.SEARCH -> selectedTab = MainTab.SEARCH
@@ -199,28 +218,39 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
     }
 
     if (selectedPhotoId != null) {
-        val photo by vm.observePhoto(selectedPhotoId!!).collectAsStateWithLifecycle(initialValue = null)
         PhotoDetailScreen(
-            photo = photo,
+            photoIds = selectedPhotoIds,
+            initialPhotoId = selectedPhotoId!!,
+            loadPhoto = vm::observePhoto,
             highlightTerms = searchState.highlightTerms,
-            onBack = { selectedPhotoId = null },
+            onBack = ::closePhotoViewer,
             onToggleFavorite = vm::toggleFavorite,
             onDeletedConfirmed = { deletedId ->
-                vm.removeDeletedPhotoFromIndex(deletedId) { selectedPhotoId = null }
+                vm.removeDeletedPhotoFromIndex(deletedId) {
+                    val remaining = selectedPhotoIds.filterNot { it == deletedId }
+                    if (remaining.isEmpty()) {
+                        closePhotoViewer()
+                    } else {
+                        selectedPhotoIds = remaining
+                        if (selectedPhotoId == deletedId) {
+                            selectedPhotoId = remaining.first()
+                        }
+                    }
+                }
             },
             onFindSameSession = { target ->
                 vm.openSameSession(target)
-                selectedPhotoId = null
+                closePhotoViewer()
                 selectedTab = MainTab.SEARCH
             },
             onFindSimilar = { target ->
                 vm.openSimilarPhotos(target)
-                selectedPhotoId = null
+                closePhotoViewer()
                 selectedTab = MainTab.SEARCH
             },
             onJumpToTimeline = { mediaId ->
                 vm.requestJumpToTimeline(mediaId)
-                selectedPhotoId = null
+                closePhotoViewer()
                 selectedTab = MainTab.TIMELINE
             },
             onShowMessage = ::showToast
@@ -279,7 +309,7 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                     recentSearches = recentSearches,
                     smartAlbums = smartAlbums,
                     cities = cities,
-                    venues = remember(knowledgeSnapshot) { knowledgeSnapshot.venues.map { it.name } },
+                    venues = venues,
                     buckets = buckets,
                     modelState = modelState,
                     onQueryChange = vm::updateQuery,
@@ -310,7 +340,7 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                     },
                     onClearRecent = vm::clearRecentSearches,
                     onOpenSettings = { showSettings = true },
-                    onPhotoClick = { selectedPhotoId = it }
+                    onPhotoClick = ::openPhotoViewer
                 )
 
                 MainTab.ALBUMS -> AlbumsScreen(
@@ -318,6 +348,8 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                     categories = categories,
                     smartAlbums = smartAlbums,
                     buckets = buckets,
+                    cities = cities,
+                    venues = venues,
                     onEventCapsuleClick = { capsule ->
                         vm.openEventCapsule(capsule)
                         selectedTab = MainTab.SEARCH
@@ -358,7 +390,7 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                     photos = timelinePhotos,
                     jumpToMediaId = pendingTimelineJumpId,
                     onJumpConsumed = vm::consumeTimelineJump,
-                    onPhotoClick = { selectedPhotoId = it }
+                    onPhotoClick = ::openPhotoViewer
                 )
             }
         }
@@ -373,15 +405,19 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
             knowledgeSnapshot = knowledgeSnapshot,
             knowledgeSyncState = knowledgeSyncState,
             placeResolveState = placeResolveState,
+            failedIndexCount = failedIndexCount,
+            embedderError = embedderError,
             onDismiss = { showSettings = false },
             onTogglePause = vm::togglePauseIndexing,
             onQuickIndexNow = vm::triggerQuickIndexNow,
+            onRetryFailedIndex = vm::retryFailedIndex,
             onToggleChargingIdleOnly = vm::setBackgroundChargingIdleOnly,
             onDownloadModels = vm::downloadModels,
             onDeleteModels = vm::deleteModels,
             onToggleAutoUpdateKnowledge = vm::setAutoUpdateKnowledgePacks,
             onCheckKnowledgeUpdateNow = vm::checkKnowledgePackUpdateNow,
-            onReResolvePlaces = vm::reResolveAllPlaces
+            onReResolvePlaces = vm::reResolveAllPlaces,
+            onCancelReResolvePlaces = vm::cancelReResolvePlaces
         )
     }
 }

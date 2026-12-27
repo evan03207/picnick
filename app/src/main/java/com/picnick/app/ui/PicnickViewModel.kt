@@ -27,6 +27,7 @@ import com.picnick.app.domain.SearchResultItem
 import com.picnick.app.domain.SearchScope
 import com.picnick.app.domain.TimeRangeFilter
 import com.picnick.app.indexing.IndexCoordinator
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -113,7 +114,14 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     private val _placeResolveState = MutableStateFlow<PlaceResolveState>(PlaceResolveState.Idle)
     val placeResolveState: StateFlow<PlaceResolveState> = _placeResolveState.asStateFlow()
 
+    private val _failedIndexCount = MutableStateFlow(0)
+    val failedIndexCount: StateFlow<Int> = _failedIndexCount.asStateFlow()
+
+    private val _embedderError = MutableStateFlow<String?>(null)
+    val embedderError: StateFlow<String?> = _embedderError.asStateFlow()
+
     private var searchJob: Job? = null
+    private var placeResolveJob: Job? = null
 
     fun onPermissionGranted() {
         viewModelScope.launch {
@@ -290,7 +298,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
                 isSearching = true,
                 activeHeaderTitle = "活動：${capsule.title}"
             )
-            val photos = container.photoDao.getPhotosInTimeWindow(capsule.startMillis, capsule.endMillis)
+            val photos = container.photoDao.getPhotosInTimeWindowNoScreenshots(capsule.startMillis, capsule.endMillis)
             val items = photos.map {
                 SearchResultItem(photo = it, score = 1f, matchReason = capsule.locationLabel ?: "")
             }
@@ -318,32 +326,62 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
 
     fun reResolveAllPlaces() {
         if (_placeResolveState.value is PlaceResolveState.Running) return
-        viewModelScope.launch(Dispatchers.IO) {
-            OfflineGeoResolver.clearCache()
-            val photos = container.photoDao.getPhotosWithGps()
-            val total = photos.size
-            if (total == 0) {
-                _placeResolveState.value = PlaceResolveState.Done(updated = 0, total = 0)
-                return@launch
-            }
-            _placeResolveState.value = PlaceResolveState.Running(done = 0, total = total)
-            var updated = 0
-            photos.forEachIndexed { idx, p ->
-                val lat = p.latitude
-                val lon = p.longitude
-                if (lat != null && lon != null) {
-                    val place = OfflineGeoResolver.resolvePrecise(appContext, lat, lon, forceRefresh = false)
+        placeResolveJob?.cancel()
+        placeResolveJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                OfflineGeoResolver.clearCache()
+                val photos = container.photoDao.getPhotosWithGpsLite()
+                val total = photos.size
+                if (total == 0) {
+                    _placeResolveState.value = PlaceResolveState.Done(updated = 0, total = 0)
+                    return@launch
+                }
+                _placeResolveState.value = PlaceResolveState.Running(done = 0, total = total)
+                var updated = 0
+                photos.forEachIndexed { idx, p ->
+                    val place = OfflineGeoResolver.resolvePrecise(
+                        context = appContext,
+                        lat = p.latitude,
+                        lon = p.longitude,
+                        forceRefresh = false,
+                        allowOfflineFallback = false
+                    )
                     if (place != null && (place.cityName != p.cityName || place.countryName != p.countryName)) {
                         container.photoDao.updatePlace(p.mediaId, place.cityName, place.countryName)
                         updated++
                     }
+                    val done = idx + 1
+                    if (done % 5 == 0 || done == total) {
+                        _placeResolveState.value = PlaceResolveState.Running(done = done, total = total)
+                    }
                 }
-                val done = idx + 1
-                if (done % 5 == 0 || done == total) {
-                    _placeResolveState.value = PlaceResolveState.Running(done = done, total = total)
-                }
+                _placeResolveState.value = PlaceResolveState.Done(updated = updated, total = total)
+            } catch (e: CancellationException) {
+                _placeResolveState.value = PlaceResolveState.Idle
+                throw e
             }
-            _placeResolveState.value = PlaceResolveState.Done(updated = updated, total = total)
+        }
+    }
+
+    fun cancelReResolvePlaces() {
+        placeResolveJob?.cancel()
+        placeResolveJob = null
+        _placeResolveState.value = PlaceResolveState.Idle
+    }
+
+    fun refreshSettingsDiagnostics() {
+        viewModelScope.launch {
+            _failedIndexCount.value = container.photoDao.countFailedIndex()
+            _embedderError.value = container.embedder.lastError
+        }
+    }
+
+    fun retryFailedIndex() {
+        viewModelScope.launch {
+            container.photoDao.resetFailedIndex()
+            _failedIndexCount.value = 0
+            container.preferences.setIndexingPaused(false)
+            IndexCoordinator.enqueueQuickStart(appContext, limit = Int.MAX_VALUE, replaceExisting = true)
         }
     }
 
@@ -454,9 +492,11 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
 
     fun downloadModels() {
         viewModelScope.launch {
+            _embedderError.value = null
             val result = container.modelManager.downloadAllModels()
             if (result.isSuccess) {
                 val loaded = container.embedder.ensureLoaded()
+                _embedderError.value = container.embedder.lastError
                 if (loaded && !indexingPrefs.value.isIndexingPaused) {
                     IndexCoordinator.enqueueQuickStart(appContext, limit = Int.MAX_VALUE, replaceExisting = true)
                 }
@@ -466,6 +506,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
 
     fun deleteModels() {
         container.modelManager.deleteModels()
+        _embedderError.value = null
     }
 
     fun setAutoUpdateKnowledgePacks(enabled: Boolean) {
