@@ -1,5 +1,6 @@
 package com.picnick.app.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -81,6 +82,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.buildAnnotatedString
@@ -166,12 +168,15 @@ fun SearchScreen(
     onPhotoClick: (mediaId: Long, orderedIds: List<Long>) -> Unit
 ) {
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
     val searchFocusRequester = remember { FocusRequester() }
     var showDatePicker by remember { mutableStateOf(false) }
     var pendingRemoveToken by remember { mutableStateOf<ActivePrefixToken?>(null) }
     var showSaveDialog by remember { mutableStateOf(false) }
     var albumTitleInput by remember { mutableStateOf("") }
     var isSearchFocused by remember { mutableStateOf(false) }
+    var isFilterDrawerExpanded by remember { mutableStateOf(false) }
+    var isAutocompleteDismissed by remember { mutableStateOf(false) }
 
     // 使用 TextFieldValue 管理游標，讓前綴偵測支援游標所在位置
     var fieldValue by remember {
@@ -202,12 +207,14 @@ fun SearchScreen(
 
     fun insertPrefixAndFocus(prefix: String) {
         val current = fieldValue.text
-        val next = if (current.isBlank()) {
-            prefix
-        } else {
-            val trimmed = current.trimEnd()
-            "$trimmed $prefix"
+        val trimmed = current.trimEnd()
+        val next = when {
+            current.isBlank() -> prefix
+            trimmed.endsWith(prefix) -> trimmed
+            else -> "$trimmed $prefix"
         }
+        isFilterDrawerExpanded = false
+        isAutocompleteDismissed = false
         fieldValue = TextFieldValue(next, TextRange(next.length))
         onQueryChange(next)
         runCatching { searchFocusRequester.requestFocus() }
@@ -335,8 +342,10 @@ fun SearchScreen(
             state.inferredChips.isNotEmpty()
     }
 
-    val showAutocompleteDrawer = activePrefix != null && autocompleteOptions.isNotEmpty()
-    val showEmptyFocusDrawer = !showAutocompleteDrawer && isSearchFocused && fieldValue.text.isBlank()
+    val showAutocompleteDrawer = activePrefix != null &&
+        autocompleteOptions.isNotEmpty() &&
+        isSearchFocused &&
+        !isAutocompleteDismissed
     val showingResults = state.filter.hasActiveConstraints || state.activeHeaderTitle != null
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -344,6 +353,7 @@ fun SearchScreen(
         OutlinedTextField(
             value = fieldValue,
             onValueChange = { next ->
+                isAutocompleteDismissed = false
                 fieldValue = next
                 onQueryChange(next.text)
             },
@@ -352,12 +362,15 @@ fun SearchScreen(
                 .padding(horizontal = 16.dp, vertical = 8.dp)
                 .focusRequester(searchFocusRequester)
                 .onFocusChanged { isSearchFocused = it.isFocused },
-            placeholder = { Text("搜尋文字／內容，或輸入 地點: 資料夾: 時間:") },
+            placeholder = { Text("搜尋內容、文字或活動", maxLines = 1, overflow = TextOverflow.Ellipsis) },
             leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
             trailingIcon = {
                 if (showingResults || fieldValue.text.isNotEmpty()) {
                     IconButton(onClick = {
                         fieldValue = TextFieldValue("")
+                        isFilterDrawerExpanded = false
+                        isAutocompleteDismissed = true
+                        focusManager.clearFocus()
                         onClearSearch()
                     }) {
                         Icon(Icons.Default.Clear, contentDescription = "清除搜尋")
@@ -367,7 +380,12 @@ fun SearchScreen(
             singleLine = true,
             shape = RoundedCornerShape(28.dp),
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            keyboardActions = KeyboardActions(onSearch = { onSubmitSearch(fieldValue.text) })
+            keyboardActions = KeyboardActions(onSearch = {
+                isFilterDrawerExpanded = false
+                isAutocompleteDismissed = true
+                focusManager.clearFocus()
+                onSubmitSearch(fieldValue.text)
+            })
         )
 
         // 單一真相來源：已套用條件膠囊列（FlowRow，點 × 立即移除單一條件）
@@ -457,127 +475,27 @@ fun SearchScreen(
             }
         }
 
-        // Discord 風格懸浮感自動補全抽屜：點選後立即轉成膠囊並移除文字前綴
-        if (showAutocompleteDrawer) {
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                tonalElevation = 6.dp,
-                shadowElevation = 6.dp,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp)
-                    .heightIn(max = 260.dp)
-            ) {
-                Column(
-                    modifier = Modifier
-                        .verticalScroll(rememberScrollState())
-                        .padding(vertical = 4.dp)
-                ) {
-                    Text(
-                        text = "${activePrefix!!.prefixKey}：點選後加入條件膠囊",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
-                    )
-                    autocompleteOptions.forEach { opt ->
-                        ListItem(
-                            headlineContent = { Text(opt.label, style = MaterialTheme.typography.bodyMedium) },
-                            supportingContent = opt.subtitle?.let { sub ->
-                                { Text(sub, style = MaterialTheme.typography.bodySmall) }
-                            },
-                            leadingContent = {
-                                Icon(
-                                    opt.icon,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            },
-                            modifier = Modifier.clickable {
-                                when (val act = opt.action) {
-                                    is AutocompleteAction.SelectCity -> {
-                                        removeTokenFromField(activePrefix)
-                                        onSelectCity(act.value)
-                                    }
-                                    is AutocompleteAction.SelectBucket -> {
-                                        removeTokenFromField(activePrefix)
-                                        onSelectBucket(act.value)
-                                    }
-                                    is AutocompleteAction.SelectTimeRange -> {
-                                        removeTokenFromField(activePrefix)
-                                        onSelectTimeRange(act.range)
-                                    }
-                                    is AutocompleteAction.SelectCustomDateRange -> {
-                                        removeTokenFromField(activePrefix)
-                                        onSelectCustomDateRange(act.startMillis, act.endMillis)
-                                    }
-                                    AutocompleteAction.OpenDatePicker -> {
-                                        pendingRemoveToken = activePrefix
-                                        showDatePicker = true
-                                    }
-                                    is AutocompleteAction.SelectScope -> {
-                                        removeTokenFromField(activePrefix)
-                                        onSelectScope(act.scope)
-                                    }
-                                    is AutocompleteAction.SelectSourceType -> {
-                                        removeTokenFromField(activePrefix)
-                                        onSelectSourceType(act.sourceType)
-                                    }
-                                    AutocompleteAction.EnableWithText -> {
-                                        removeTokenFromField(activePrefix)
-                                        if (!state.filter.onlyWithText) onToggleWithText()
-                                    }
-                                }
-                            }
-                        )
-                    }
-                }
-            }
-        } else if (showEmptyFocusDrawer) {
-            // 點進空白搜尋框：跳出 Discord 風格前綴觸發清單
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                tonalElevation = 6.dp,
-                shadowElevation = 6.dp,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp)
-            ) {
-                Column(modifier = Modifier.padding(vertical = 6.dp)) {
-                    Text(
-                        text = "加入篩選膠囊（點選後選擇條件）",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-                    )
-                    DiscordFilterRow(Icons.Default.LocationOn, "地點", "地點:", "依縣市、鄉鎮區或場館篩選") {
-                        insertPrefixAndFocus("地點:")
-                    }
-                    DiscordFilterRow(Icons.Default.Folder, "資料夾", "資料夾:", "依裝置資料夾（Camera、LINE…）篩選") {
-                        insertPrefixAndFocus("資料夾:")
-                    }
-                    DiscordFilterRow(Icons.Default.DateRange, "時間", "時間:", "近 7 天、近 3 個月、9 年～1 個月點選") {
-                        insertPrefixAndFocus("時間:")
-                    }
-                    DiscordFilterRow(Icons.Default.Category, "範圍", "範圍:", "僅文字、僅內容、活動／地點") {
-                        insertPrefixAndFocus("範圍:")
-                    }
-                    DiscordFilterRow(Icons.AutoMirrored.Filled.Input, "類型", "類型:", "相機實拍、下載／存圖、截圖或含文字") {
-                        insertPrefixAndFocus("類型:")
-                    }
-                }
-            }
-        }
-
-        // 輕量「＋篩選」捷徑（無 selected 狀態，不與膠囊列雙軌打架；統一喚起上方補全抽屜）
-        if (!showAutocompleteDrawer && !showEmptyFocusDrawer) {
+        // 輕量「＋篩選」捷徑列（含明確「篩選清單 ▾ / 收起篩選 ▴」開關，不自動撐開佔據畫面）
+        if (!showAutocompleteDrawer) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 40.dp)
                     .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp, vertical = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                FilterChip(
+                    selected = isFilterDrawerExpanded,
+                    onClick = { isFilterDrawerExpanded = !isFilterDrawerExpanded },
+                    label = {
+                        Text(
+                            text = if (isFilterDrawerExpanded) "收起篩選 ▴" else "篩選清單 ▾",
+                            maxLines = 1
+                        )
+                    }
+                )
                 AssistChip(
                     onClick = { insertPrefixAndFocus("地點:") },
                     leadingIcon = { Icon(Icons.Default.LocationOn, contentDescription = null, modifier = Modifier.size(16.dp)) },
@@ -590,6 +508,8 @@ fun SearchScreen(
                 )
                 AssistChip(
                     onClick = {
+                        isFilterDrawerExpanded = false
+                        focusManager.clearFocus()
                         pendingRemoveToken = null
                         showDatePicker = true
                     },
@@ -606,6 +526,187 @@ fun SearchScreen(
                     leadingIcon = { Icon(Icons.Default.TextFields, contentDescription = null, modifier = Modifier.size(16.dp)) },
                     label = { Text("類型") }
                 )
+            }
+        }
+
+        // Discord 風格懸浮感自動補全抽屜：點選後立即轉成膠囊、移除文字前綴並自動收合
+        if (showAutocompleteDrawer) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                tonalElevation = 6.dp,
+                shadowElevation = 6.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .heightIn(max = 200.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .verticalScroll(rememberScrollState())
+                        .padding(vertical = 4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "${activePrefix!!.prefixKey}：點選加入條件膠囊",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = "收起 ▴",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    if (activePrefix.partialValue.isBlank()) {
+                                        removeTokenFromField(activePrefix)
+                                    }
+                                    isAutocompleteDismissed = true
+                                    isFilterDrawerExpanded = false
+                                    focusManager.clearFocus()
+                                }
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                    autocompleteOptions.forEach { opt ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 42.dp)
+                                .clickable {
+                                    when (val act = opt.action) {
+                                        is AutocompleteAction.SelectCity -> {
+                                            removeTokenFromField(activePrefix)
+                                            onSelectCity(act.value)
+                                        }
+                                        is AutocompleteAction.SelectBucket -> {
+                                            removeTokenFromField(activePrefix)
+                                            onSelectBucket(act.value)
+                                        }
+                                        is AutocompleteAction.SelectTimeRange -> {
+                                            removeTokenFromField(activePrefix)
+                                            onSelectTimeRange(act.range)
+                                        }
+                                        is AutocompleteAction.SelectCustomDateRange -> {
+                                            removeTokenFromField(activePrefix)
+                                            onSelectCustomDateRange(act.startMillis, act.endMillis)
+                                        }
+                                        AutocompleteAction.OpenDatePicker -> {
+                                            pendingRemoveToken = activePrefix
+                                            showDatePicker = true
+                                        }
+                                        is AutocompleteAction.SelectScope -> {
+                                            removeTokenFromField(activePrefix)
+                                            onSelectScope(act.scope)
+                                        }
+                                        is AutocompleteAction.SelectSourceType -> {
+                                            removeTokenFromField(activePrefix)
+                                            onSelectSourceType(act.sourceType)
+                                        }
+                                        AutocompleteAction.EnableWithText -> {
+                                            removeTokenFromField(activePrefix)
+                                            if (!state.filter.onlyWithText) onToggleWithText()
+                                        }
+                                    }
+                                    isFilterDrawerExpanded = false
+                                    isAutocompleteDismissed = true
+                                    focusManager.clearFocus()
+                                }
+                                .padding(horizontal = 14.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                opt.icon,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = opt.label,
+                                style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            opt.subtitle?.let { sub ->
+                                Text(
+                                    text = sub,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 僅在使用者主動點擊「篩選清單 ▾」時才展開精簡單行篩選列表
+        AnimatedVisibility(visible = isFilterDrawerExpanded && !showAutocompleteDrawer) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                tonalElevation = 6.dp,
+                shadowElevation = 6.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+            ) {
+                Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "加入篩選膠囊",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = "收起 ▴",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    isFilterDrawerExpanded = false
+                                    focusManager.clearFocus()
+                                }
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                    CompactFilterDrawerRow(Icons.Default.LocationOn, "地點", "縣市、鄉鎮區或場館") {
+                        insertPrefixAndFocus("地點:")
+                    }
+                    CompactFilterDrawerRow(Icons.Default.Folder, "資料夾", "Camera、LINE 等資料夾") {
+                        insertPrefixAndFocus("資料夾:")
+                    }
+                    CompactFilterDrawerRow(Icons.Default.DateRange, "時間", "9 年～1 個月點選器") {
+                        isFilterDrawerExpanded = false
+                        focusManager.clearFocus()
+                        pendingRemoveToken = null
+                        showDatePicker = true
+                    }
+                    CompactFilterDrawerRow(Icons.Default.Category, "範圍", "僅文字、僅內容、活動") {
+                        insertPrefixAndFocus("範圍:")
+                    }
+                    CompactFilterDrawerRow(Icons.AutoMirrored.Filled.Input, "類型", "實拍、下載、截圖、含文字") {
+                        insertPrefixAndFocus("類型:")
+                    }
+                }
             }
         }
 
@@ -797,6 +898,13 @@ fun SearchScreen(
                 LaunchedEffect(state.filter, state.activeHeaderTitle) {
                     if (state.results.isNotEmpty()) {
                         resultGridState.scrollToItem(0)
+                    }
+                }
+                LaunchedEffect(resultGridState.isScrollInProgress) {
+                    if (resultGridState.isScrollInProgress) {
+                        isFilterDrawerExpanded = false
+                        isAutocompleteDismissed = true
+                        focusManager.clearFocus()
                     }
                 }
                 LazyVerticalGrid(
@@ -1457,6 +1565,45 @@ private fun monthBounds(year: Int, month: Int): Pair<Long, Long> {
         set(Calendar.MILLISECOND, 999)
     }
     return startCal.timeInMillis to endCal.timeInMillis
+}
+
+@Composable
+private fun CompactFilterDrawerRow(
+    icon: ImageVector,
+    title: String,
+    hint: String,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 40.dp)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Icon(
+            icon,
+            contentDescription = null,
+            modifier = Modifier.size(18.dp),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Text(
+            text = title,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1
+        )
+        Text(
+            text = hint,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+    }
 }
 
 @Composable
