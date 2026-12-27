@@ -17,6 +17,7 @@ import com.picnick.app.data.media.MediaStoreScanner
 import com.picnick.app.data.settings.AppPreferences
 import com.picnick.app.domain.HybridSearchEngine
 import com.picnick.app.ui.MediaStoreThumbFetcher
+import com.picnick.app.ui.screens.TimelineGroupCache
 
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
@@ -34,8 +35,26 @@ class AppContainer(context: Context) {
     val embedder: MultimodalEmbedder = OnnxMultimodalEmbedder(modelManager)
     val ocrEngine = OcrEngine()
     val faceQualityAnalyzer = FaceQualityAnalyzer()
-    val mediaStoreScanner = MediaStoreScanner(appContext, photoDao, database)
-    val searchEngine = HybridSearchEngine(photoDao, embedder, knowledgePackManager, eventLabelDao)
+    lateinit var searchEngine: HybridSearchEngine
+        private set
+    val mediaStoreScanner = MediaStoreScanner(
+        context = appContext,
+        photoDao = photoDao,
+        database = database,
+        onVisibilityChanged = { hiddenOrModifiedIds ->
+            if (::searchEngine.isInitialized) {
+                searchEngine.invalidateEmbeddingCache()
+            }
+            TimelineGroupCache.clear()
+            if (hiddenOrModifiedIds.isNotEmpty()) {
+                MediaStoreThumbFetcher.evictIds(appContext, hiddenOrModifiedIds)
+            }
+        }
+    )
+
+    init {
+        searchEngine = HybridSearchEngine(photoDao, embedder, knowledgePackManager, eventLabelDao)
+    }
 }
 
 class PicnickApp : Application(), ImageLoaderFactory {
@@ -50,7 +69,11 @@ class PicnickApp : Application(), ImageLoaderFactory {
     override fun newImageLoader(): ImageLoader {
         return ImageLoader.Builder(this)
             .components {
-                add(MediaStoreThumbFetcher.Factory(this@PicnickApp))
+                add(
+                    MediaStoreThumbFetcher.Factory(this@PicnickApp) { mediaId ->
+                        container.photoDao.isPhotoVisible(mediaId)
+                    }
+                )
             }
             .allowRgb565(true)
             .memoryCache {

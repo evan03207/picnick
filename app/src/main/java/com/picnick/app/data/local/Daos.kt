@@ -60,12 +60,21 @@ data class MediaModifiedRow(
 
 data class MediaSyncRow(
     val mediaId: Long,
+    val displayName: String,
+    val dateTakenMillis: Long,
     val dateModifiedSeconds: Long,
     val sourceType: String,
     val isScreenshot: Boolean,
     val width: Int,
     val height: Int,
-    val fileSizeBytes: Long = 0L
+    val fileSizeBytes: Long = 0L,
+    val isVisible: Boolean = true
+)
+
+data class EmbeddingFingerprint(
+    val count: Int,
+    val idSum: Long,
+    val maxIndexedAt: Long
 )
 
 data class EventCandidateRow(
@@ -117,7 +126,8 @@ data class PhotoSearchRow(
     val manualCategoryKey: String?,
     val faceCount: Int,
     val qualityScore: Float,
-    val blurScore: Float
+    val blurScore: Float,
+    val isVisible: Boolean = true
 ) {
     fun toLightPhotoEntity(): PhotoEntity = PhotoEntity(
         mediaId = mediaId,
@@ -148,7 +158,8 @@ data class PhotoSearchRow(
         manualCategoryKey = manualCategoryKey,
         faceCount = faceCount,
         qualityScore = qualityScore,
-        blurScore = blurScore
+        blurScore = blurScore,
+        isVisible = isVisible
     )
 }
 
@@ -158,31 +169,47 @@ interface PhotoDao {
         """
         SELECT mediaId, contentUri, displayName, dateTakenMillis, isFavorite, width, height, sourceType, isScreenshot
         FROM photos
+        WHERE isVisible = 1
         ORDER BY dateTakenMillis DESC
         """
     )
     fun observeTimelinePhotos(): Flow<List<TimelinePhotoRow>>
 
-    @Query("SELECT * FROM photos ORDER BY dateTakenMillis DESC")
+    @Query("SELECT * FROM photos WHERE isVisible = 1 ORDER BY dateTakenMillis DESC")
     fun observeAllPhotos(): Flow<List<PhotoEntity>>
 
-    @Query("SELECT * FROM photos WHERE mediaId = :mediaId LIMIT 1")
+    @Query("SELECT * FROM photos WHERE mediaId = :mediaId AND isVisible = 1 LIMIT 1")
     fun observePhoto(mediaId: Long): Flow<PhotoEntity?>
 
-    @Query("SELECT * FROM photos WHERE mediaId = :mediaId LIMIT 1")
+    @Query("SELECT * FROM photos WHERE mediaId = :mediaId AND isVisible = 1 LIMIT 1")
     suspend fun getPhoto(mediaId: Long): PhotoEntity?
 
-    @Query("SELECT * FROM photos WHERE mediaId IN (:ids)")
+    @Query("SELECT * FROM photos WHERE mediaId = :mediaId LIMIT 1")
+    suspend fun getPhotoAnyVisibility(mediaId: Long): PhotoEntity?
+
+    @Query("SELECT COUNT(*) > 0 FROM photos WHERE mediaId = :mediaId AND isVisible = 1")
+    suspend fun isPhotoVisible(mediaId: Long): Boolean
+
+    @Query("SELECT * FROM photos WHERE mediaId IN (:ids) AND isVisible = 1")
     suspend fun getPhotosByIds(ids: List<Long>): List<PhotoEntity>
 
-    @Query("SELECT mediaId FROM photos")
+    @Query("SELECT mediaId FROM photos WHERE isVisible = 1")
     suspend fun getAllMediaIds(): List<Long>
 
-    @Query("SELECT mediaId, dateModifiedSeconds FROM photos")
+    @Query("SELECT mediaId, dateModifiedSeconds FROM photos WHERE isVisible = 1")
     suspend fun getMediaModifiedRows(): List<MediaModifiedRow>
 
-    @Query("SELECT mediaId, dateModifiedSeconds, sourceType, isScreenshot, width, height, fileSizeBytes FROM photos")
+    @Query("SELECT mediaId, displayName, dateTakenMillis, dateModifiedSeconds, sourceType, isScreenshot, width, height, fileSizeBytes, isVisible FROM photos")
     suspend fun getMediaSyncRows(): List<MediaSyncRow>
+
+    @Query("UPDATE photos SET isVisible = 0 WHERE isVisible = 1")
+    suspend fun hideAllPhotos()
+
+    @Query("UPDATE photos SET isVisible = :visible WHERE mediaId IN (:ids)")
+    suspend fun setVisibilityByIds(ids: List<Long>, visible: Boolean)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertReplace(photos: List<PhotoEntity>)
 
     @Query("UPDATE photos SET sourceType = :sourceType, isScreenshot = :isScreenshot WHERE mediaId = :mediaId")
     suspend fun updateSourceType(mediaId: Long, sourceType: String, isScreenshot: Boolean)
@@ -193,13 +220,14 @@ interface PhotoDao {
     @Query("UPDATE photos SET fileSizeBytes = :fileSizeBytes WHERE mediaId = :mediaId")
     suspend fun updateFileSize(mediaId: Long, fileSizeBytes: Long)
 
-    @Query("SELECT * FROM photos WHERE dateTakenMillis BETWEEN :startMillis AND :endMillis ORDER BY dateTakenMillis ASC")
+    @Query("SELECT * FROM photos WHERE isVisible = 1 AND dateTakenMillis BETWEEN :startMillis AND :endMillis ORDER BY dateTakenMillis ASC")
     suspend fun getPhotosInTimeWindow(startMillis: Long, endMillis: Long): List<PhotoEntity>
 
     @Query(
         """
         SELECT * FROM photos
-        WHERE dateTakenMillis BETWEEN :startMillis AND :endMillis
+        WHERE isVisible = 1
+          AND dateTakenMillis BETWEEN :startMillis AND :endMillis
           AND isScreenshot = 0
         ORDER BY dateTakenMillis ASC
         """
@@ -209,39 +237,40 @@ interface PhotoDao {
     @Query(
         """
         SELECT * FROM photos
-        WHERE dateTakenMillis BETWEEN :startMillis AND :endMillis
+        WHERE isVisible = 1
+          AND dateTakenMillis BETWEEN :startMillis AND :endMillis
           AND isScreenshot = 0
         ORDER BY dateTakenMillis ASC
         """
     )
     fun observePhotosInTimeWindowNoScreenshots(startMillis: Long, endMillis: Long): Flow<List<PhotoEntity>>
 
-    @Query("SELECT MIN(dateTakenMillis) FROM photos WHERE isScreenshot = 0")
+    @Query("SELECT MIN(dateTakenMillis) FROM photos WHERE isVisible = 1 AND isScreenshot = 0")
     suspend fun getEarliestNonScreenshotMillis(): Long?
 
-    @Query("SELECT * FROM photos ORDER BY dateTakenMillis DESC LIMIT :limit OFFSET :offset")
+    @Query("SELECT * FROM photos WHERE isVisible = 1 ORDER BY dateTakenMillis DESC LIMIT :limit OFFSET :offset")
     suspend fun getPhotosPaged(limit: Int, offset: Int): List<PhotoEntity>
 
-    @Query("SELECT * FROM photos WHERE latitude IS NOT NULL AND longitude IS NOT NULL")
+    @Query("SELECT * FROM photos WHERE isVisible = 1 AND latitude IS NOT NULL AND longitude IS NOT NULL")
     suspend fun getPhotosWithGps(): List<PhotoEntity>
 
     @Query(
         """
         SELECT mediaId, latitude, longitude, cityName, countryName
         FROM photos
-        WHERE latitude IS NOT NULL AND longitude IS NOT NULL
+        WHERE isVisible = 1 AND latitude IS NOT NULL AND longitude IS NOT NULL
         """
     )
     suspend fun getPhotosWithGpsLite(): List<PhotoGpsRow>
 
-    @Query("UPDATE photos SET cityName = :cityName, countryName = :countryName WHERE mediaId = :mediaId")
+    @Query("UPDATE photos SET cityName = :cityName, countryName = :countryName WHERE mediaId = :mediaId AND isVisible = 1")
     suspend fun updatePlace(mediaId: Long, cityName: String?, countryName: String?)
 
     @Query(
         """
         SELECT mediaId, contentUri, dateTakenMillis, cityName, latitude, longitude, isScreenshot
         FROM photos
-        WHERE isScreenshot = 0
+        WHERE isVisible = 1 AND isScreenshot = 0
         ORDER BY dateTakenMillis ASC
         """
     )
@@ -251,27 +280,40 @@ interface PhotoDao {
         """
         UPDATE photos
         SET dateModifiedSeconds = :dateModifiedSeconds,
-            indexedAtMillis = 0,
+            ocrText = '',
+            ocrSearchTokens = '',
+            ocrBoxesJson = '',
+            categoryKey = NULL,
+            categoryScore = 0.0,
+            embedding = NULL,
             embeddingVersion = 0,
+            latitude = NULL,
+            longitude = NULL,
+            cityName = NULL,
+            countryName = NULL,
+            faceCount = -1,
+            qualityScore = 0.0,
+            blurScore = -1.0,
+            indexedAtMillis = 0,
             indexErrorCount = 0
         WHERE mediaId = :mediaId
         """
     )
     suspend fun resetForReindex(mediaId: Long, dateModifiedSeconds: Long)
 
-    @Query("SELECT COUNT(*) FROM photos WHERE indexedAtMillis = 0 AND indexErrorCount < 3")
+    @Query("SELECT COUNT(*) FROM photos WHERE isVisible = 1 AND indexedAtMillis = 0 AND indexErrorCount < 3")
     suspend fun countUnindexed(): Int
 
-    @Query("SELECT COUNT(*) FROM photos WHERE indexErrorCount >= 3")
+    @Query("SELECT COUNT(*) FROM photos WHERE isVisible = 1 AND indexErrorCount >= 3")
     suspend fun countFailedIndex(): Int
 
-    @Query("UPDATE photos SET indexErrorCount = 0 WHERE indexErrorCount >= 3")
+    @Query("UPDATE photos SET indexErrorCount = 0 WHERE isVisible = 1 AND indexErrorCount >= 3")
     suspend fun resetFailedIndex()
 
     @Query(
         """
         SELECT * FROM photos
-        WHERE indexedAtMillis = 0 AND indexErrorCount < 3
+        WHERE isVisible = 1 AND indexedAtMillis = 0 AND indexErrorCount < 3
         ORDER BY dateTakenMillis DESC
         LIMIT :limit
         """
@@ -281,7 +323,8 @@ interface PhotoDao {
     @Query(
         """
         SELECT * FROM photos
-        WHERE indexedAtMillis > 0
+        WHERE isVisible = 1
+          AND indexedAtMillis > 0
           AND (embedding IS NULL OR embeddingVersion < :targetVersion)
           AND indexErrorCount < 3
         ORDER BY dateTakenMillis DESC
@@ -294,36 +337,49 @@ interface PhotoDao {
         """
         SELECT COUNT(*) AS totalCount,
                COALESCE(SUM(CASE WHEN indexedAtMillis > 0 THEN 1 ELSE 0 END), 0) AS indexedCount,
-               COALESCE(SUM(CASE WHEN embedding IS NOT NULL THEN 1 ELSE 0 END), 0) AS embeddedCount
+               COALESCE(SUM(CASE WHEN indexedAtMillis > 0 AND embedding IS NOT NULL AND embeddingVersion > 0 THEN 1 ELSE 0 END), 0) AS embeddedCount
         FROM photos
+        WHERE isVisible = 1
         """
     )
     fun observeIndexStats(): Flow<IndexProgressStats>
 
-    @Query("SELECT mediaId, embedding FROM photos WHERE embedding IS NOT NULL")
+    @Query("SELECT mediaId, embedding FROM photos WHERE isVisible = 1 AND embedding IS NOT NULL AND embeddingVersion > 0")
     suspend fun getAllEmbeddings(): List<PhotoEmbeddingRow>
 
-    @Query("SELECT mediaId, embedding FROM photos WHERE embedding IS NOT NULL AND embeddingVersion = :version")
+    @Query("SELECT mediaId, embedding FROM photos WHERE isVisible = 1 AND embedding IS NOT NULL AND embeddingVersion = :version")
     suspend fun getEmbeddingsByVersion(version: Int): List<PhotoEmbeddingRow>
 
-    @Query("SELECT COUNT(*) FROM photos WHERE indexedAtMillis > 0 AND (embedding IS NULL OR embeddingVersion < :targetVersion) AND indexErrorCount < 3")
+    @Query("SELECT COUNT(*) FROM photos WHERE isVisible = 1 AND indexedAtMillis > 0 AND (embedding IS NULL OR embeddingVersion < :targetVersion) AND indexErrorCount < 3")
     suspend fun countNeedingEmbedding(targetVersion: Int): Int
 
-    @Query("SELECT COUNT(*) FROM photos WHERE embedding IS NOT NULL AND embeddingVersion = :version")
+    @Query("SELECT COUNT(*) FROM photos WHERE isVisible = 1 AND embedding IS NOT NULL AND embeddingVersion = :version")
     suspend fun countEmbeddedByVersion(version: Int): Int
+
+    @Query(
+        """
+        SELECT COUNT(*) AS count,
+               COALESCE(SUM(mediaId), 0) AS idSum,
+               COALESCE(MAX(indexedAtMillis), 0) AS maxIndexedAt
+        FROM photos
+        WHERE isVisible = 1 AND embedding IS NOT NULL AND embeddingVersion = :version
+        """
+    )
+    suspend fun getEmbeddingFingerprint(version: Int): EmbeddingFingerprint
 
     @Query(
         """
         SELECT mediaId, contentUri, displayName, bucketName, dateTakenMillis, dateModifiedSeconds,
                width, height, isScreenshot, isFavorite, latitude, longitude, cityName, countryName,
                ocrText, categoryKey, categoryScore, embeddingVersion, indexedAtMillis, indexErrorCount,
-               sourceType, fileSizeBytes, manualCategoryKey, faceCount, qualityScore, blurScore
+               sourceType, fileSizeBytes, manualCategoryKey, faceCount, qualityScore, blurScore, isVisible
         FROM photos
-        WHERE (:onlyScreenshots = 0 OR isScreenshot = 1)
+        WHERE isVisible = 1
+          AND (:onlyScreenshots = 0 OR isScreenshot = 1)
           AND (:onlyWithText = 0 OR length(trim(ocrText)) > 0)
           AND (:cityName IS NULL OR cityName LIKE '%' || :cityName || '%' OR countryName LIKE '%' || :cityName || '%')
           AND (:bucketName IS NULL OR bucketName = :bucketName)
-          AND (:categoryKey IS NULL OR categoryKey = :categoryKey)
+          AND (:categoryKey IS NULL OR COALESCE(manualCategoryKey, categoryKey) = :categoryKey)
           AND (:fromMillis IS NULL OR dateTakenMillis >= :fromMillis)
           AND (:toMillis IS NULL OR dateTakenMillis <= :toMillis)
           AND (:sourceType IS NULL OR sourceType = :sourceType)
@@ -344,7 +400,8 @@ interface PhotoDao {
     @Query(
         """
         SELECT * FROM photos
-        WHERE (:onlyScreenshots = 0 OR isScreenshot = 1)
+        WHERE isVisible = 1
+          AND (:onlyScreenshots = 0 OR isScreenshot = 1)
           AND (:onlyWithText = 0 OR length(trim(ocrText)) > 0)
           AND (:onlyFavorites = 0 OR isFavorite = 1)
           AND (:cityName IS NULL OR cityName LIKE '%' || :cityName || '%' OR countryName LIKE '%' || :cityName || '%')
@@ -375,9 +432,9 @@ interface PhotoDao {
     @Query(
         """
         SELECT COUNT(*) AS count,
-               (SELECT contentUri FROM photos WHERE isFavorite = 1 ORDER BY dateTakenMillis DESC LIMIT 1) AS coverUri
+               (SELECT contentUri FROM photos WHERE isVisible = 1 AND isFavorite = 1 ORDER BY dateTakenMillis DESC LIMIT 1) AS coverUri
         FROM photos
-        WHERE isFavorite = 1
+        WHERE isVisible = 1 AND isFavorite = 1
         """
     )
     fun observeFavoriteStats(): Flow<FavoriteAlbumStats>
@@ -387,10 +444,11 @@ interface PhotoDao {
         SELECT COALESCE(manualCategoryKey, categoryKey) AS categoryKey,
                COUNT(*) AS count,
                (SELECT contentUri FROM photos p2
-                WHERE COALESCE(p2.manualCategoryKey, p2.categoryKey) = COALESCE(p1.manualCategoryKey, p1.categoryKey)
+                WHERE p2.isVisible = 1
+                  AND COALESCE(p2.manualCategoryKey, p2.categoryKey) = COALESCE(p1.manualCategoryKey, p1.categoryKey)
                 ORDER BY dateTakenMillis DESC LIMIT 1) AS coverUri
         FROM photos p1
-        WHERE COALESCE(manualCategoryKey, categoryKey) IS NOT NULL
+        WHERE isVisible = 1 AND COALESCE(manualCategoryKey, categoryKey) IS NOT NULL
         GROUP BY COALESCE(manualCategoryKey, categoryKey)
         ORDER BY count DESC
         """
@@ -400,22 +458,24 @@ interface PhotoDao {
     @Query(
         """
         SELECT bucketName, COUNT(*) AS count,
-               (SELECT contentUri FROM photos p2 WHERE p2.bucketName = p1.bucketName ORDER BY dateTakenMillis DESC LIMIT 1) AS coverUri
+               (SELECT contentUri FROM photos p2 WHERE p2.isVisible = 1 AND p2.bucketName = p1.bucketName ORDER BY dateTakenMillis DESC LIMIT 1) AS coverUri
         FROM photos p1
+        WHERE isVisible = 1
         GROUP BY bucketName
         ORDER BY count DESC
         """
     )
     fun observeBucketCounts(): Flow<List<BucketCount>>
 
-    @Query("SELECT DISTINCT cityName FROM photos WHERE cityName IS NOT NULL ORDER BY cityName ASC")
+    @Query("SELECT DISTINCT cityName FROM photos WHERE isVisible = 1 AND cityName IS NOT NULL ORDER BY cityName ASC")
     fun observeCities(): Flow<List<String>>
 
     @Query(
         """
         SELECT sourceType, COUNT(*) AS count,
-               (SELECT contentUri FROM photos p2 WHERE p2.sourceType = p1.sourceType ORDER BY dateTakenMillis DESC LIMIT 1) AS coverUri
+               (SELECT contentUri FROM photos p2 WHERE p2.isVisible = 1 AND p2.sourceType = p1.sourceType ORDER BY dateTakenMillis DESC LIMIT 1) AS coverUri
         FROM photos p1
+        WHERE isVisible = 1
         GROUP BY sourceType
         ORDER BY count DESC
         """
@@ -425,9 +485,9 @@ interface PhotoDao {
     @Query(
         """
         SELECT cityName, COUNT(*) AS count,
-               (SELECT contentUri FROM photos p2 WHERE p2.cityName = p1.cityName ORDER BY dateTakenMillis DESC LIMIT 1) AS coverUri
+               (SELECT contentUri FROM photos p2 WHERE p2.isVisible = 1 AND p2.cityName = p1.cityName ORDER BY dateTakenMillis DESC LIMIT 1) AS coverUri
         FROM photos p1
-        WHERE cityName IS NOT NULL
+        WHERE isVisible = 1 AND cityName IS NOT NULL
         GROUP BY cityName
         ORDER BY count DESC, cityName ASC
         """
@@ -436,6 +496,50 @@ interface PhotoDao {
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertIgnore(photos: List<PhotoEntity>)
+
+    @Query(
+        """
+        UPDATE photos
+        SET ocrText = :ocrText,
+            ocrSearchTokens = :ocrSearchTokens,
+            ocrBoxesJson = :ocrBoxesJson,
+            categoryKey = :categoryKey,
+            categoryScore = :categoryScore,
+            embedding = :embedding,
+            embeddingVersion = :embeddingVersion,
+            latitude = :latitude,
+            longitude = :longitude,
+            cityName = :cityName,
+            countryName = :countryName,
+            indexedAtMillis = :indexedAtMillis,
+            faceCount = :faceCount,
+            blurScore = :blurScore,
+            qualityScore = :qualityScore,
+            indexErrorCount = 0
+        WHERE mediaId = :mediaId
+          AND isVisible = 1
+          AND dateModifiedSeconds = :expectedDateModifiedSeconds
+        """
+    )
+    suspend fun updateIndexResultGuarded(
+        mediaId: Long,
+        expectedDateModifiedSeconds: Long,
+        ocrText: String,
+        ocrSearchTokens: String,
+        ocrBoxesJson: String,
+        categoryKey: String?,
+        categoryScore: Float,
+        embedding: ByteArray?,
+        embeddingVersion: Int,
+        latitude: Double?,
+        longitude: Double?,
+        cityName: String?,
+        countryName: String?,
+        indexedAtMillis: Long,
+        faceCount: Int = -1,
+        blurScore: Float = -1f,
+        qualityScore: Float = 0f
+    ): Int
 
     @Query(
         """
@@ -487,6 +591,28 @@ interface PhotoDao {
             categoryScore = CASE WHEN :categoryKey IS NOT NULL THEN :categoryScore ELSE categoryScore END,
             indexErrorCount = 0
         WHERE mediaId = :mediaId
+          AND isVisible = 1
+          AND dateModifiedSeconds = :expectedDateModifiedSeconds
+        """
+    )
+    suspend fun updateEmbeddingBackfillGuarded(
+        mediaId: Long,
+        expectedDateModifiedSeconds: Long,
+        embedding: ByteArray,
+        embeddingVersion: Int,
+        categoryKey: String?,
+        categoryScore: Float
+    ): Int
+
+    @Query(
+        """
+        UPDATE photos
+        SET embedding = :embedding,
+            embeddingVersion = :embeddingVersion,
+            categoryKey = COALESCE(:categoryKey, categoryKey),
+            categoryScore = CASE WHEN :categoryKey IS NOT NULL THEN :categoryScore ELSE categoryScore END,
+            indexErrorCount = 0
+        WHERE mediaId = :mediaId
         """
     )
     suspend fun updateEmbeddingBackfill(
@@ -497,13 +623,14 @@ interface PhotoDao {
         categoryScore: Float
     )
 
-    @Query("SELECT COUNT(*) FROM photos WHERE indexedAtMillis > 0 AND indexErrorCount < 3 AND (blurScore < 0 OR (isScreenshot = 0 AND faceCount = -1))")
+    @Query("SELECT COUNT(*) FROM photos WHERE isVisible = 1 AND indexedAtMillis > 0 AND indexErrorCount < 3 AND (blurScore < 0 OR (isScreenshot = 0 AND faceCount = -1))")
     suspend fun countPhotosNeedingQualityOrFace(): Int
 
     @Query(
         """
         SELECT * FROM photos
-        WHERE indexedAtMillis > 0
+        WHERE isVisible = 1
+          AND indexedAtMillis > 0
           AND indexErrorCount < 3
           AND (blurScore < 0 OR (isScreenshot = 0 AND faceCount = -1))
         ORDER BY dateTakenMillis DESC
@@ -512,8 +639,36 @@ interface PhotoDao {
     )
     suspend fun getPhotosNeedingQualityOrFace(limit: Int): List<PhotoEntity>
 
+    @Query(
+        """
+        UPDATE photos
+        SET faceCount = :faceCount, blurScore = :blurScore, qualityScore = :qualityScore
+        WHERE mediaId = :mediaId
+          AND isVisible = 1
+          AND dateModifiedSeconds = :expectedDateModifiedSeconds
+        """
+    )
+    suspend fun updateQualityAndFaceGuarded(
+        mediaId: Long,
+        expectedDateModifiedSeconds: Long,
+        faceCount: Int,
+        blurScore: Float,
+        qualityScore: Float
+    ): Int
+
     @Query("UPDATE photos SET faceCount = :faceCount, blurScore = :blurScore, qualityScore = :qualityScore WHERE mediaId = :mediaId")
     suspend fun updateQualityAndFace(mediaId: Long, faceCount: Int, blurScore: Float, qualityScore: Float)
+
+    @Query(
+        """
+        UPDATE photos
+        SET indexErrorCount = indexErrorCount + 1
+        WHERE mediaId = :mediaId
+          AND isVisible = 1
+          AND dateModifiedSeconds = :expectedDateModifiedSeconds
+        """
+    )
+    suspend fun incrementIndexErrorGuarded(mediaId: Long, expectedDateModifiedSeconds: Long): Int
 
     @Query("UPDATE photos SET indexErrorCount = indexErrorCount + 1 WHERE mediaId = :mediaId")
     suspend fun incrementIndexError(mediaId: Long)

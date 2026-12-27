@@ -26,7 +26,8 @@ enum class PhotoSourceType(val key: String, val label: String) {
         Index(value = ["cityName"]),
         Index(value = ["sourceType"]),
         Index(value = ["isFavorite"]),
-        Index(value = ["manualCategoryKey"])
+        Index(value = ["manualCategoryKey"]),
+        Index(value = ["isVisible"])
     ]
 )
 data class PhotoEntity(
@@ -66,7 +67,9 @@ data class PhotoEntity(
     /** 0f..1f 綜合品質分數（清晰度 + 張眼 + 微笑） */
     val qualityScore: Float = 0f,
     /** -1f = 尚未分析；0f..1f 正規化 256px Laplacian 清晰度 */
-    val blurScore: Float = -1f
+    val blurScore: Float = -1f,
+    /** 是否在目前系統相片授權範圍內可見（縮小授權時改為 0，不刪除使用者標記） */
+    val isVisible: Boolean = true
 ) {
     val effectiveCategoryKey: String?
         get() = manualCategoryKey ?: categoryKey
@@ -89,6 +92,7 @@ data class PhotoEntity(
             faceCount == other.faceCount &&
             qualityScore == other.qualityScore &&
             blurScore == other.blurScore &&
+            isVisible == other.isVisible &&
             ocrText == other.ocrText &&
             ocrSearchTokens == other.ocrSearchTokens &&
             ocrBoxesJson == other.ocrBoxesJson

@@ -15,7 +15,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         EventLabelEntity::class,
         ClutterDismissalEntity::class
     ],
-    version = 8,
+    version = 9,
     exportSchema = true
 )
 abstract class PicnickDatabase : RoomDatabase() {
@@ -111,6 +111,14 @@ abstract class PicnickDatabase : RoomDatabase() {
             }
         }
 
+        /** 新增授權可見性欄位 isVisible，確保縮小授權範圍時只隱藏而不刪除使用者的收藏與手動分類 */
+        val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE photos ADD COLUMN isVisible INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_photos_isVisible ON photos (isVisible)")
+            }
+        }
+
         fun getInstance(context: Context): PicnickDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -123,7 +131,8 @@ abstract class PicnickDatabase : RoomDatabase() {
                         MIGRATION_4_5,
                         MIGRATION_5_6,
                         MIGRATION_6_7,
-                        MIGRATION_7_8
+                        MIGRATION_7_8,
+                        MIGRATION_8_9
                     )
                     .build()
                     .also { instance = it }

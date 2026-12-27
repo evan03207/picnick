@@ -150,25 +150,26 @@ class RoomMigrationTest {
         helper.close()
 
         val roomDb = Room.databaseBuilder(context, PicnickDatabase::class.java, dbName)
-            .addMigrations(PicnickDatabase.MIGRATION_7_8)
+            .addMigrations(PicnickDatabase.MIGRATION_7_8, PicnickDatabase.MIGRATION_8_9)
             .allowMainThreadQueries()
             .build()
 
         try {
             val writableDb = roomDb.openHelper.writableDatabase
-            assertEquals(8, writableDb.version)
+            assertEquals(9, writableDb.version)
 
-            val expectedHash = loadSchema(8).getJSONObject("database").getString("identityHash")
+            val expectedHash = loadSchema(9).getJSONObject("database").getString("identityHash")
             writableDb.query("SELECT identity_hash FROM room_master_table WHERE id = 42").use { cursor ->
                 assertTrue(cursor.moveToFirst())
                 assertEquals(expectedHash, cursor.getString(0))
             }
 
-            assertEquals(extractPhotoIndexNames(loadSchema(8)), queryPhotoIndexNames(writableDb))
+            assertEquals(extractPhotoIndexNames(loadSchema(9)), queryPhotoIndexNames(writableDb))
 
             val photo = roomDb.photoDao().getPhoto(1L)
             assertNotNull(photo)
-            assertEquals(0L, photo!!.fileSizeBytes)
+            assertTrue(photo!!.isVisible)
+            assertEquals(0L, photo.fileSizeBytes)
             assertNull(photo.manualCategoryKey)
             assertEquals(-1, photo.faceCount)
             assertEquals(0f, photo.qualityScore, 0.0001f)
@@ -206,21 +207,21 @@ class RoomMigrationTest {
         helper.close()
 
         val roomDb = Room.databaseBuilder(context, PicnickDatabase::class.java, dbName)
-            .addMigrations(PicnickDatabase.MIGRATION_6_7, PicnickDatabase.MIGRATION_7_8)
+            .addMigrations(PicnickDatabase.MIGRATION_6_7, PicnickDatabase.MIGRATION_7_8, PicnickDatabase.MIGRATION_8_9)
             .allowMainThreadQueries()
             .build()
 
         try {
             val writableDb = roomDb.openHelper.writableDatabase
-            assertEquals(8, writableDb.version)
+            assertEquals(9, writableDb.version)
 
-            val expectedHash = loadSchema(8).getJSONObject("database").getString("identityHash")
+            val expectedHash = loadSchema(9).getJSONObject("database").getString("identityHash")
             writableDb.query("SELECT identity_hash FROM room_master_table WHERE id = 42").use { cursor ->
                 assertTrue(cursor.moveToFirst())
                 assertEquals(expectedHash, cursor.getString(0))
             }
 
-            assertEquals(extractPhotoIndexNames(loadSchema(8)), queryPhotoIndexNames(writableDb))
+            assertEquals(extractPhotoIndexNames(loadSchema(9)), queryPhotoIndexNames(writableDb))
 
             val camera = roomDb.photoDao().getPhoto(1L)
             val line = roomDb.photoDao().getPhoto(2L)
@@ -231,10 +232,14 @@ class RoomMigrationTest {
             assertNotNull(line)
             assertNotNull(download)
             assertNotNull(screenshot)
-            assertEquals(PhotoSourceType.CAMERA.key, camera!!.sourceType)
-            assertEquals(PhotoSourceType.DOWNLOADED.key, line!!.sourceType)
-            assertEquals(PhotoSourceType.DOWNLOADED.key, download!!.sourceType)
-            assertEquals(PhotoSourceType.SCREENSHOT.key, screenshot!!.sourceType)
+            assertTrue(camera!!.isVisible)
+            assertTrue(line!!.isVisible)
+            assertTrue(download!!.isVisible)
+            assertTrue(screenshot!!.isVisible)
+            assertEquals(PhotoSourceType.CAMERA.key, camera.sourceType)
+            assertEquals(PhotoSourceType.DOWNLOADED.key, line.sourceType)
+            assertEquals(PhotoSourceType.DOWNLOADED.key, download.sourceType)
+            assertEquals(PhotoSourceType.SCREENSHOT.key, screenshot.sourceType)
             assertEquals(-1, camera.faceCount)
             assertEquals(-1f, camera.blurScore, 0.0001f)
             assertEquals(0L, camera.fileSizeBytes)
@@ -251,6 +256,38 @@ class RoomMigrationTest {
             assertNull(event.coverUri)
         } finally {
             roomDb.close()
+        }
+    }
+
+    @Test
+    fun migration8To9_directMigratePreservesAll10IndexesAndSetsVisibleDefault() {
+        val dbName = "picnick_direct_8to9_test.db"
+        createdDbNames += dbName
+        context.deleteDatabase(dbName)
+
+        val helper = createV7Helper(dbName)
+        try {
+            val db = helper.writableDatabase
+            seedV7Rows(db)
+            PicnickDatabase.MIGRATION_7_8.migrate(db)
+            PicnickDatabase.MIGRATION_8_9.migrate(db)
+
+            val expectedIndexNames = extractPhotoIndexNames(loadSchema(9))
+            assertEquals(10, expectedIndexNames.size)
+            assertTrue("index_photos_isVisible" in expectedIndexNames)
+            assertEquals(expectedIndexNames, queryPhotoIndexNames(db))
+
+            db.query("SELECT mediaId, isVisible, isFavorite FROM photos ORDER BY mediaId ASC").use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals(1L, cursor.getLong(0))
+                assertEquals(1, cursor.getInt(1))
+                assertEquals(1, cursor.getInt(2))
+                assertTrue(cursor.moveToNext())
+                assertEquals(2L, cursor.getLong(0))
+                assertEquals(1, cursor.getInt(1))
+            }
+        } finally {
+            helper.close()
         }
     }
 

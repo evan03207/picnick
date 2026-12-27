@@ -178,6 +178,16 @@ fun PhotoDetailScreen(
     val currentMediaId = effectiveIds.getOrNull(safePageIndex) ?: initialPhotoId
     val currentPhotoFlow = remember(currentMediaId, loadPhoto) { loadPhoto(currentMediaId) }
     val currentPhoto by currentPhotoFlow.collectAsStateWithLifecycle(initialValue = null)
+    var hasLoadedCurrentPhoto by remember(currentMediaId) { mutableStateOf(false) }
+    LaunchedEffect(currentMediaId, currentPhoto) {
+        if (currentPhoto != null) {
+            hasLoadedCurrentPhoto = true
+        } else if (hasLoadedCurrentPhoto && !isDismissing) {
+            // 目前檢視的照片在背景被撤權或刪除時立即關閉詳情頁，避免外洩舊資料
+            isDismissing = true
+            onBack()
+        }
+    }
 
     var pendingDeletePhoto by remember { mutableStateOf<PhotoEntity?>(null) }
     val latestPendingDelete by rememberUpdatedState(pendingDeletePhoto)

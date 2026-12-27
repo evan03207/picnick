@@ -19,6 +19,7 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.sqrt
 
 enum class SearchScope(val label: String) {
@@ -126,6 +127,9 @@ class HybridSearchEngine(
         val version: Int,
         val dim: Int,
         val count: Int,
+        val idSum: Long,
+        val maxIndexedAt: Long,
+        val invalidationGen: Long,
         val idToIndex: HashMap<Long, Int>,
         val packedVectors: ShortArray
     ) {
@@ -142,9 +146,15 @@ class HybridSearchEngine(
     }
 
     private val matrixMutex = Mutex()
+    private val cacheInvalidationCounter = AtomicLong(0L)
 
     @Volatile
     private var cachedMatrix: EmbeddingMatrix? = null
+
+    fun invalidateEmbeddingCache() {
+        cacheInvalidationCounter.incrementAndGet()
+        cachedMatrix = null
+    }
 
     suspend fun prewarmEmbeddingCache() = withContext(Dispatchers.IO) {
         val version = embedder.config.version
@@ -153,23 +163,37 @@ class HybridSearchEngine(
     }
 
     private suspend fun ensureEmbeddingMatrix(version: Int): EmbeddingMatrix? {
-        val dbCount = photoDao.countEmbeddedByVersion(version)
-        if (dbCount <= 0) {
+        val gen = cacheInvalidationCounter.get()
+        val fp = photoDao.getEmbeddingFingerprint(version)
+        if (fp.count <= 0) {
             cachedMatrix = null
             return null
         }
         val current = cachedMatrix
-        if (current != null && current.version == version && current.count == dbCount) {
+        if (current != null &&
+            current.version == version &&
+            current.invalidationGen == gen &&
+            current.count == fp.count &&
+            current.idSum == fp.idSum &&
+            current.maxIndexedAt == fp.maxIndexedAt
+        ) {
             return current
         }
         return matrixMutex.withLock {
-            val freshCount = photoDao.countEmbeddedByVersion(version)
-            if (freshCount <= 0) {
+            val freshGen = cacheInvalidationCounter.get()
+            val freshFp = photoDao.getEmbeddingFingerprint(version)
+            if (freshFp.count <= 0) {
                 cachedMatrix = null
                 return@withLock null
             }
             val latest = cachedMatrix
-            if (latest != null && latest.version == version && latest.count == freshCount) {
+            if (latest != null &&
+                latest.version == version &&
+                latest.invalidationGen == freshGen &&
+                latest.count == freshFp.count &&
+                latest.idSum == freshFp.idSum &&
+                latest.maxIndexedAt == freshFp.maxIndexedAt
+            ) {
                 return@withLock latest
             }
             val rows = photoDao.getEmbeddingsByVersion(version)
@@ -202,6 +226,9 @@ class HybridSearchEngine(
                 version = version,
                 dim = dim,
                 count = count,
+                idSum = freshFp.idSum,
+                maxIndexedAt = freshFp.maxIndexedAt,
+                invalidationGen = freshGen,
                 idToIndex = idToIndex,
                 packedVectors = packed
             ).also { cachedMatrix = it }
@@ -325,12 +352,12 @@ class HybridSearchEngine(
         )
 
         // Fast-path B：偵測純地點查詢或複合「地點 + 內容」查詢（如「雲林」「雲林 美食」）
-        val knownPlaces = rememberKnownPlaces(candidates)
         var skipSemanticForPurePlace = false
         var placeStrippedSemanticTarget: String? = null
         val scored = HashMap<Long, MutableScore>()
 
         if (effectiveScope == SearchScope.ALL && rawCityOrVenue == null) {
+            val knownPlaces = rememberKnownPlaces(candidates)
             val fullPlace = QueryIntentDetector.resolveExactPlace(residualText, knownPlaces)
             val fullPlaceKey = fullPlace?.let { "auto_loc_$it" }
             if (fullPlace != null && fullPlaceKey !in filter.dismissedInferenceKeys) {
@@ -583,57 +610,30 @@ class HybridSearchEngine(
     private suspend fun encodeSemanticQuery(target: String): FloatArray? {
         val trimmed = target.trim()
         if (trimmed.isEmpty()) return null
-        val prompts = LinkedHashSet<String>()
-        prompts.add(trimmed)
-
-        val hasCjk = trimmed.any { it.code in 0x3400..0x9FFF }
-        if (hasCjk) {
-            prompts.add("一張${trimmed}的照片")
-        } else {
-            prompts.add("a photo of $trimmed")
-        }
-
         val lower = trimmed.lowercase()
-        when {
-            lower in setOf("人", "人物", "合照", "人像", "自拍", "朋友", "people", "person", "portrait") -> {
-                prompts.add("a photo of people, person, portrait")
-            }
-            lower in setOf("美食", "食物", "聚餐", "吃飯", "餐點", "料理", "飲料", "food", "meal") -> {
-                prompts.add("delicious food, meal, dining")
-            }
-            lower in setOf("cosplay", "cos", "coser", "動漫", "角色") -> {
-                prompts.add("cosplay costume anime character portrait")
-            }
-            lower in setOf("風景", "山", "海", "海邊", "日落", "天空", "landscape", "nature") -> {
-                prompts.add("scenic landscape nature view")
-            }
-            lower in setOf("貓", "貓咪", "cat") -> {
-                prompts.add("a cute cat")
-            }
-            lower in setOf("狗", "狗狗", "dog") -> {
-                prompts.add("a cute dog")
-            }
-            lower in setOf("夜景", "夜晚", "night") -> {
-                prompts.add("night city lights view")
-            }
-            lower in setOf("旅遊", "街景", "建築", "travel") -> {
-                prompts.add("travel landmark street")
-            }
+        val hasCjk = trimmed.any { it.code in 0x3400..0x9FFF }
+        // 合併為單一高效率雙語提示詞，將 CPU Transformer 推論延遲降低 2～3 倍
+        val prompt = when {
+            lower in setOf("人", "人物", "合照", "人像", "自拍", "朋友", "people", "person", "portrait") ->
+                "一張${trimmed}的照片, people, person, portrait"
+            lower in setOf("美食", "食物", "聚餐", "吃飯", "餐點", "料理", "飲料", "food", "meal") ->
+                "一張${trimmed}的照片, delicious food, meal, dining"
+            lower in setOf("cosplay", "cos", "coser", "動漫", "角色") ->
+                "一張${trimmed}的照片, cosplay costume anime character portrait"
+            lower in setOf("風景", "山", "海", "海邊", "日落", "天空", "landscape", "nature") ->
+                "一張${trimmed}的照片, scenic landscape nature view"
+            lower in setOf("貓", "貓咪", "cat") ->
+                "一張${trimmed}的照片, cute cat"
+            lower in setOf("狗", "狗狗", "dog") ->
+                "一張${trimmed}的照片, cute dog"
+            lower in setOf("夜景", "夜晚", "night") ->
+                "一張${trimmed}的照片, night city lights view"
+            lower in setOf("旅遊", "街景", "建築", "travel") ->
+                "一張${trimmed}的照片, travel landmark street"
+            hasCjk -> "一張${trimmed}的照片"
+            else -> "a photo of $trimmed"
         }
-
-        val vectors = prompts.mapNotNull { embedder.encodeText(it) }
-        if (vectors.isEmpty()) return null
-        if (vectors.size == 1) return vectors.first()
-
-        val dim = vectors.first().size
-        val sum = FloatArray(dim)
-        var count = 0
-        for (v in vectors) {
-            if (v.size != dim) continue
-            for (i in 0 until dim) sum[i] += v[i]
-            count++
-        }
-        return if (count > 0) EmbeddingCodec.normalize(sum) else null
+        return embedder.encodeText(prompt)
     }
 
     suspend fun evaluateSmartAlbum(album: SmartAlbumEntity): SearchResponse {

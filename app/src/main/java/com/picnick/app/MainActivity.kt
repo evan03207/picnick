@@ -53,6 +53,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.picnick.app.data.media.MediaAccessLevel
+import com.picnick.app.data.media.MediaStoreScanner
 import com.picnick.app.ui.PicnickViewModel
 import com.picnick.app.ui.screens.AlbumsScreen
 import com.picnick.app.ui.screens.IndexSettingsSheet
@@ -100,20 +102,8 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
         }.toTypedArray()
     }
 
-    fun hasMediaAccess(): Boolean {
-        return when {
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> {
-                ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED ||
-                    ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
-            }
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> {
-                ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
-            }
-            else -> {
-                ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
-            }
-        }
-    }
+    fun hasMediaAccess(): Boolean =
+        MediaStoreScanner.resolveMediaAccessLevel(context) != MediaAccessLevel.NONE
 
     var granted by remember { mutableStateOf(hasMediaAccess()) }
     val launcher = rememberLauncherForActivityResult(
@@ -127,10 +117,16 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner, granted) {
+    DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME && granted) {
-                vm.onAppResumed()
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val nowGranted = hasMediaAccess()
+                granted = nowGranted
+                if (nowGranted) {
+                    vm.onAppResumed()
+                } else {
+                    vm.onPermissionRevoked()
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)

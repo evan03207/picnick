@@ -29,11 +29,18 @@ class MediaStoreThumbFetcher(
     private val uri: Uri,
     private val mediaId: Long,
     private val targetPx: Int,
-    private val cacheDir: File
+    private val cacheDir: File,
+    private val isMediaVisible: suspend (Long) -> Boolean = { true }
 ) : Fetcher {
 
     override suspend fun fetch(): FetchResult? {
         val cacheFile = File(cacheDir, "t_${mediaId}_${targetPx}.jpg")
+
+        // 0. 權限／可見性守門：撤權或已隱藏的照片不可讀取磁碟快取縮圖
+        if (!isMediaVisible(mediaId)) {
+            runCatching { cacheFile.delete() }
+            return null
+        }
 
         // 1. 磁碟命中：直接以 RGB_565 解碼小 JPEG
         if (cacheFile.exists() && cacheFile.length() > 0L) {
@@ -87,7 +94,10 @@ class MediaStoreThumbFetcher(
         }
     }
 
-    class Factory(context: Context) : Fetcher.Factory<Uri> {
+    class Factory(
+        context: Context,
+        private val isMediaVisible: suspend (Long) -> Boolean = { true }
+    ) : Fetcher.Factory<Uri> {
         private val appContext = context.applicationContext
         private val cacheDir = File(appContext.cacheDir, CACHE_DIR_NAME).apply { mkdirs() }
 
@@ -106,7 +116,8 @@ class MediaStoreThumbFetcher(
                 uri = data,
                 mediaId = mediaId,
                 targetPx = maxDim,
-                cacheDir = cacheDir
+                cacheDir = cacheDir,
+                isMediaVisible = isMediaVisible
             )
         }
     }
@@ -122,6 +133,23 @@ class MediaStoreThumbFetcher(
 
         private val writeCounter = AtomicInteger(0)
         private val trimLock = Any()
+
+        /** 立即移除指定 mediaId（撤權或內容變更時）的磁碟縮圖快取 */
+        fun evictIds(context: Context, mediaIds: Set<Long>) {
+            if (mediaIds.isEmpty()) return
+            runCatching {
+                val dir = File(context.applicationContext.cacheDir, CACHE_DIR_NAME)
+                if (!dir.exists()) return
+                val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".jpg") } ?: return
+                for (f in files) {
+                    val parts = f.name.removePrefix("t_").removeSuffix(".jpg").split('_')
+                    val id = parts.firstOrNull()?.toLongOrNull() ?: continue
+                    if (id in mediaIds) {
+                        f.delete()
+                    }
+                }
+            }
+        }
 
         private fun trimCacheIfNeeded(dir: File) {
             synchronized(trimLock) {

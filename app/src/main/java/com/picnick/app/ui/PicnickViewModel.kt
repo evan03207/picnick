@@ -155,14 +155,27 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
 
     fun onPermissionGranted() {
         viewModelScope.launch {
-            container.mediaStoreScanner.syncMediaStore()
+            val syncResult = container.mediaStoreScanner.syncMediaStoreWithResult()
+            if (syncResult is com.picnick.app.data.media.MediaSyncResult.Success &&
+                _searchState.value.filter.hasActiveConstraints
+            ) {
+                triggerSearch(debounceMs = 0L)
+            }
             val prefs = container.preferences.preferences.first()
             if (prefs.autoUpdateKnowledgePacks) {
                 KnowledgeSyncWorker.scheduleWeekly(appContext, wifiOnly = true)
             }
-            if (!prefs.isIndexingPaused) {
+            if (!prefs.isIndexingPaused && syncResult is com.picnick.app.data.media.MediaSyncResult.Success) {
                 IndexCoordinator.enqueueQuickStart(appContext, limit = Int.MAX_VALUE)
             }
+        }
+    }
+
+    fun onPermissionRevoked() {
+        viewModelScope.launch {
+            IndexCoordinator.cancelAll(appContext)
+            container.mediaStoreScanner.syncMediaStoreWithResult()
+            clearSearch()
         }
     }
 
@@ -173,7 +186,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
                 activeHeaderTitle = null
             )
         }
-        triggerSearch(debounceMs = 220L)
+        triggerSearch(debounceMs = 380L)
     }
 
     fun dismissInferenceChip(key: String) {
@@ -516,9 +529,16 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
 
     fun onAppResumed() {
         viewModelScope.launch {
-            container.mediaStoreScanner.syncMediaStore()
+            val syncResult = container.mediaStoreScanner.syncMediaStoreWithResult()
+            if (_searchState.value.filter.hasActiveConstraints) {
+                when (syncResult) {
+                    is com.picnick.app.data.media.MediaSyncResult.Success -> triggerSearch(debounceMs = 0L)
+                    com.picnick.app.data.media.MediaSyncResult.PermissionDenied -> clearSearch()
+                    else -> Unit
+                }
+            }
             val prefs = container.preferences.preferences.first()
-            if (!prefs.isIndexingPaused) {
+            if (!prefs.isIndexingPaused && syncResult is com.picnick.app.data.media.MediaSyncResult.Success) {
                 IndexCoordinator.enqueueQuickStart(appContext, limit = 30)
             }
         }

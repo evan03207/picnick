@@ -1289,10 +1289,16 @@ private fun SketchDatePickerDialog(
             day = nowCal.get(Calendar.DAY_OF_MONTH)
         )
     }
-    val years = remember(today.year) { ((today.year - 14)..today.year).toList() }
-
     val initStart = remember(initialStartMillis) { initialStartMillis?.let(::millisToSimpleDate) ?: today }
     val initEnd = remember(initialEndMillis) { initialEndMillis?.let(::millisToSimpleDate) ?: today }
+
+    val minYear = remember(today.year, initStart.year, initEnd.year) {
+        minOf(today.year - 40, initStart.year, initEnd.year)
+    }
+    val maxYear = remember(today.year, initStart.year, initEnd.year) {
+        maxOf(today.year, initStart.year, initEnd.year)
+    }
+    val years = remember(minYear, maxYear) { (minYear..maxYear).toList() }
 
     var isRangeMode by remember { mutableStateOf(false) }
     var editingEnd by remember { mutableStateOf(false) }

@@ -83,7 +83,7 @@ import kotlin.math.roundToInt
 private const val UNIFIED_THUMB_PX = 256
 private const val DETAIL_THUMB_PX = 800
 
-private enum class GroupingGranularity(val label: String) {
+internal enum class GroupingGranularity(val label: String) {
     DAY("日"),
     MONTH("月"),
     YEAR("年");
@@ -97,7 +97,7 @@ private enum class GroupingGranularity(val label: String) {
     }
 }
 
-private sealed interface TimelineGridItem {
+internal sealed interface TimelineGridItem {
     val key: String
     data class Header(
         override val key: String,
@@ -124,17 +124,28 @@ private data class PendingAnchor(
     val pivotY: Float
 )
 
-/** 輕量 3 槽分組結果快取（日／月／年各留一份），切回時間軸或切換檢視粒度時 0 ms 呈現 */
-private object TimelineGroupCache {
+/** 輕量 3 槽分組結果快取（日／月／年各留一份），使用完整內容 64-bit 雜湊防中間換圖碰撞 */
+internal object TimelineGroupCache {
     private val cache = LruCache<String, List<TimelineGridItem>>(3)
 
-    fun key(photos: List<TimelinePhotoRow>, granularity: GroupingGranularity): String =
-        "${granularity.name}_${photos.size}_${photos.firstOrNull()?.mediaId}_${photos.lastOrNull()?.mediaId}"
+    fun key(photos: List<TimelinePhotoRow>, granularity: GroupingGranularity): String {
+        var h = 1125899906842597L
+        for (p in photos) {
+            h = h * 31L + p.mediaId
+            h = h * 31L + p.dateTakenMillis
+            h = h * 31L + (if (p.isFavorite) 1L else 0L)
+        }
+        return "${granularity.name}_${photos.size}_$h"
+    }
 
     fun get(key: String): List<TimelineGridItem>? = synchronized(cache) { cache.get(key) }
 
     fun put(key: String, items: List<TimelineGridItem>) {
         synchronized(cache) { cache.put(key, items) }
+    }
+
+    fun clear() {
+        synchronized(cache) { cache.evictAll() }
     }
 }
 

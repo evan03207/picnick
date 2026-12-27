@@ -18,6 +18,7 @@ import com.picnick.app.PicnickApp
 import com.picnick.app.ai.FaceQualityResult
 import com.picnick.app.data.geo.OfflineGeoResolver
 import com.picnick.app.data.local.EmbeddingCodec
+import com.picnick.app.data.media.MediaSyncResult
 import com.picnick.app.domain.SearchTextNormalizer
 import kotlinx.coroutines.flow.first
 
@@ -44,7 +45,10 @@ class PhotoIndexWorker(
             runCatching { setForeground(createForegroundInfo("正在準備索引最近照片…")) }
         }
 
-        container.mediaStoreScanner.syncMediaStore()
+        val syncResult = container.mediaStoreScanner.syncMediaStoreWithResult()
+        if (syncResult !is MediaSyncResult.Success) {
+            return Result.success()
+        }
         val pendingOcr = container.photoDao.countUnindexed()
         val targetCfg = container.modelManager.loadModelConfig()
         val pendingEmbed = if (container.modelManager.isVisionReady()) {
@@ -52,7 +56,8 @@ class PhotoIndexWorker(
         } else {
             0
         }
-        if (pendingOcr == 0 && pendingEmbed == 0) {
+        val pendingQuality = container.photoDao.countPhotosNeedingQualityOrFace()
+        if (pendingOcr == 0 && pendingEmbed == 0 && pendingQuality == 0) {
             if (isQuickStart) {
                 container.preferences.markQuickStartCompleted()
                 IndexCoordinator.enqueueBackgroundRemaining(
@@ -62,6 +67,8 @@ class PhotoIndexWorker(
             }
             return Result.success()
         }
+
+        var wroteEmbeddings = false
 
         val modelReady = container.embedder.ensureLoaded()
         if (modelReady && (pendingOcr + pendingEmbed) >= 80) {
@@ -85,7 +92,7 @@ class PhotoIndexWorker(
                 try {
                     val bitmap = container.mediaStoreScanner.decodeSampledBitmap(photo.contentUri)
                     if (bitmap == null) {
-                        container.photoDao.incrementIndexError(photo.mediaId)
+                        container.photoDao.incrementIndexErrorGuarded(photo.mediaId, photo.dateModifiedSeconds)
                         continue
                     }
 
@@ -109,8 +116,9 @@ class PhotoIndexWorker(
                     val location = container.mediaStoreScanner.readExifLocation(photo.contentUri)
                     val place = location?.let { OfflineGeoResolver.resolvePrecise(applicationContext, it.lat, it.lon) }
 
-                    container.photoDao.updateIndexResult(
+                    val updated = container.photoDao.updateIndexResultGuarded(
                         mediaId = photo.mediaId,
+                        expectedDateModifiedSeconds = photo.dateModifiedSeconds,
                         ocrText = ocrText,
                         ocrSearchTokens = ocrSearchTokens,
                         ocrBoxesJson = ocrResult.boxesJson,
@@ -127,6 +135,9 @@ class PhotoIndexWorker(
                         blurScore = fqResult.blurScore,
                         qualityScore = fqResult.qualityScore
                     )
+                    if (updated > 0 && encodedEmbedding != null) {
+                        wroteEmbeddings = true
+                    }
                     processed++
                     if (isQuickStart && processed % 15 == 0) {
                         val displayTotal = if (maxCount == Int.MAX_VALUE) totalPending else minOf(maxCount, totalPending)
@@ -135,7 +146,7 @@ class PhotoIndexWorker(
                         }
                     }
                 } catch (_: Throwable) {
-                    container.photoDao.incrementIndexError(photo.mediaId)
+                    container.photoDao.incrementIndexErrorGuarded(photo.mediaId, photo.dateModifiedSeconds)
                 }
             }
         }
@@ -156,7 +167,7 @@ class PhotoIndexWorker(
                             maxDimension = container.embedder.config.imageSize * 2
                         )
                         if (bitmap == null) {
-                            container.photoDao.incrementIndexError(photo.mediaId)
+                            container.photoDao.incrementIndexErrorGuarded(photo.mediaId, photo.dateModifiedSeconds)
                             continue
                         }
                         val rawEmbedding = container.embedder.encodeImage(bitmap)
@@ -168,19 +179,21 @@ class PhotoIndexWorker(
                             } else {
                                 container.embedder.classifyImageEmbedding(rawEmbedding)
                             }
-                            container.photoDao.updateEmbeddingBackfill(
+                            val updated = container.photoDao.updateEmbeddingBackfillGuarded(
                                 mediaId = photo.mediaId,
+                                expectedDateModifiedSeconds = photo.dateModifiedSeconds,
                                 embedding = encoded,
                                 embeddingVersion = modelVersion,
                                 categoryKey = categoryPair?.first,
                                 categoryScore = categoryPair?.second ?: 0f
                             )
+                            if (updated > 0) wroteEmbeddings = true
                         } else {
-                            container.photoDao.incrementIndexError(photo.mediaId)
+                            container.photoDao.incrementIndexErrorGuarded(photo.mediaId, photo.dateModifiedSeconds)
                         }
                         processed++
                     } catch (_: Throwable) {
-                        container.photoDao.incrementIndexError(photo.mediaId)
+                        container.photoDao.incrementIndexErrorGuarded(photo.mediaId, photo.dateModifiedSeconds)
                     }
                 }
             }
@@ -203,7 +216,7 @@ class PhotoIndexWorker(
                         maxDimension = 512
                     )
                     if (bitmap == null) {
-                        container.photoDao.incrementIndexError(photo.mediaId)
+                        container.photoDao.incrementIndexErrorGuarded(photo.mediaId, photo.dateModifiedSeconds)
                         continue
                     }
                     val fqResult = runCatching {
@@ -211,8 +224,9 @@ class PhotoIndexWorker(
                     }.getOrDefault(FaceQualityResult(faceCount = 0, blurScore = 0.5f, qualityScore = 0.5f))
                     bitmap.recycle()
 
-                    container.photoDao.updateQualityAndFace(
+                    container.photoDao.updateQualityAndFaceGuarded(
                         mediaId = photo.mediaId,
+                        expectedDateModifiedSeconds = photo.dateModifiedSeconds,
                         faceCount = fqResult.faceCount,
                         blurScore = fqResult.blurScore,
                         qualityScore = fqResult.qualityScore
@@ -225,9 +239,13 @@ class PhotoIndexWorker(
                         }
                     }
                 } catch (_: Throwable) {
-                    container.photoDao.incrementIndexError(photo.mediaId)
+                    container.photoDao.incrementIndexErrorGuarded(photo.mediaId, photo.dateModifiedSeconds)
                 }
             }
+        }
+
+        if (wroteEmbeddings) {
+            container.searchEngine.invalidateEmbeddingCache()
         }
 
         if (isQuickStart) {
