@@ -575,7 +575,7 @@ class HybridSearchEngine(
             }
         }
 
-        val results = scored.entries
+        val resultsRaw = scored.entries
             .mapNotNull { (id, s) ->
                 val photo = candidateMap[id] ?: return@mapNotNull null
                 val total = s.ocrScore + s.semanticScore + s.categoryScore + s.timeScore + s.locationScore
@@ -590,6 +590,17 @@ class HybridSearchEngine(
                 compareByDescending<SearchResultItem> { it.score }
                     .thenByDescending { it.photo.dateTakenMillis }
             )
+
+        // QA-29：回傳前再次核對最新可見性，避免在途搜尋將剛撤權的照片回填至 UI
+        val results = if (resultsRaw.isEmpty()) {
+            resultsRaw
+        } else {
+            val stillVisibleIds = HashSet<Long>(resultsRaw.size)
+            resultsRaw.map { it.photo.mediaId }.chunked(500).forEach { chunk ->
+                stillVisibleIds.addAll(photoDao.getVisibleIds(chunk))
+            }
+            resultsRaw.filter { it.photo.mediaId in stillVisibleIds }
+        }
 
         SearchResponse(
             items = results,

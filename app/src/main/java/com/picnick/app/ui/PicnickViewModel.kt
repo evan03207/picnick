@@ -428,8 +428,16 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
                         allowOfflineFallback = false
                     )
                     if (place != null && (place.cityName != p.cityName || place.countryName != p.countryName)) {
-                        container.photoDao.updatePlace(p.mediaId, place.cityName, place.countryName)
-                        updated++
+                        val rows = container.photoDao.updatePlaceGuarded(
+                            mediaId = p.mediaId,
+                            expectedDateModifiedSeconds = p.dateModifiedSeconds,
+                            expectedContentVersion = p.contentVersion,
+                            expectedLatitude = p.latitude,
+                            expectedLongitude = p.longitude,
+                            cityName = place.cityName,
+                            countryName = place.countryName
+                        )
+                        if (rows > 0) updated++
                     }
                     val done = idx + 1
                     if (done % 5 == 0 || done == total) {

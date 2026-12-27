@@ -412,16 +412,18 @@ class Phase1DataSafetyRegressionTest {
         seedIndexedPhoto(2L, favorite = true)
         provider.rows = listOf(row(1L), row(2L))
 
-        // Null cursor
+        // Null cursor (QA-27 fail-closed: hide unconfirmed rows, never delete marks)
         provider.returnNullCursor = true
         assertTrue(scanner.syncMediaStoreWithResult() is MediaSyncResult.Failed)
-        assertEquals(2, db.photoDao().observeTimelinePhotos().first().size)
+        assertTrue(db.photoDao().observeTimelinePhotos().first().isEmpty())
+        assertTrue(db.photoDao().getPhotoAnyVisibility(2L)!!.isFavorite)
         provider.returnNullCursor = false
 
-        // Mid-cursor failure
+        // Mid-cursor failure (QA-27 fail-closed: hide unconfirmed rows, never delete marks)
         provider.failAtRowIndex = 1
         assertTrue(scanner.syncMediaStoreWithResult() is MediaSyncResult.Failed)
-        assertEquals(2, db.photoDao().observeTimelinePhotos().first().size)
+        assertTrue(db.photoDao().observeTimelinePhotos().first().isEmpty())
+        assertTrue(db.photoDao().getPhotoAnyVisibility(2L)!!.isFavorite)
         provider.failAtRowIndex = null
 
         // SecurityException hides safely without deleting marks
@@ -651,7 +653,7 @@ class Phase1DataSafetyRegressionTest {
 
         // C2: 3 consecutive failures keep old data absent; retry succeeds with new OCR
         repeat(3) {
-            assertEquals(1, db.photoDao().incrementIndexErrorGuarded(10L, 250L))
+            assertEquals(1, db.photoDao().incrementIndexErrorGuarded(10L, 250L, expectedContentVersion = 2L))
         }
         assertEquals(1, db.photoDao().countFailedIndex())
         assertEquals("", db.photoDao().getPhoto(10L)!!.ocrText)
@@ -674,7 +676,8 @@ class Phase1DataSafetyRegressionTest {
             indexedAtMillis = 900L,
             faceCount = 0,
             blurScore = 0.9f,
-            qualityScore = 0.9f
+            qualityScore = 0.9f,
+            expectedContentVersion = 2L
         )
         assertEquals(1, ok)
         assertEquals(listOf(10L), searchEngine.search(SearchFilter(query = "fresh_text_999", scope = SearchScope.TEXT)).items.map { it.photo.mediaId })

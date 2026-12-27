@@ -13,9 +13,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         SmartAlbumEntity::class,
         RecentSearchEntity::class,
         EventLabelEntity::class,
-        ClutterDismissalEntity::class
+        ClutterDismissalEntity::class,
+        SyncMetadataEntity::class
     ],
-    version = 9,
+    version = 10,
     exportSchema = true
 )
 abstract class PicnickDatabase : RoomDatabase() {
@@ -119,6 +120,21 @@ abstract class PicnickDatabase : RoomDatabase() {
             }
         }
 
+        /** 新增內容版本號 contentVersion 與同步狀態表 sync_metadata，封住同秒覆寫與冷啟動未確認授權窗口 */
+        val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE photos ADD COLUMN contentVersion INTEGER NOT NULL DEFAULT 1")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS sync_metadata (
+                        id INTEGER NOT NULL PRIMARY KEY,
+                        lastConfirmedAccessLevel TEXT NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: Context): PicnickDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -132,7 +148,8 @@ abstract class PicnickDatabase : RoomDatabase() {
                         MIGRATION_5_6,
                         MIGRATION_6_7,
                         MIGRATION_7_8,
-                        MIGRATION_8_9
+                        MIGRATION_8_9,
+                        MIGRATION_9_10
                     )
                     .build()
                     .also { instance = it }

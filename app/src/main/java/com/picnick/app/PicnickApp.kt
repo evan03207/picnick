@@ -17,6 +17,7 @@ import com.picnick.app.data.media.MediaStoreScanner
 import com.picnick.app.data.settings.AppPreferences
 import com.picnick.app.domain.HybridSearchEngine
 import com.picnick.app.ui.MediaStoreThumbFetcher
+import com.picnick.app.ui.VisibilityGuardInterceptor
 import com.picnick.app.ui.screens.TimelineGroupCache
 
 class AppContainer(context: Context) {
@@ -48,6 +49,17 @@ class AppContainer(context: Context) {
             TimelineGroupCache.clear()
             if (hiddenOrModifiedIds.isNotEmpty()) {
                 MediaStoreThumbFetcher.evictIds(appContext, hiddenOrModifiedIds)
+                runCatching {
+                    val memCache = coil.Coil.imageLoader(appContext).memoryCache
+                    if (memCache != null) {
+                        val keysToRemove = memCache.keys.filter { key ->
+                            hiddenOrModifiedIds.any { id -> key.key.endsWith("_$id") }
+                        }
+                        keysToRemove.forEach { memCache.remove(it) }
+                    }
+                }
+            } else {
+                runCatching { coil.Coil.imageLoader(appContext).memoryCache?.clear() }
             }
         }
     )
@@ -69,6 +81,11 @@ class PicnickApp : Application(), ImageLoaderFactory {
     override fun newImageLoader(): ImageLoader {
         return ImageLoader.Builder(this)
             .components {
+                add(
+                    VisibilityGuardInterceptor(this@PicnickApp) { mediaId ->
+                        container.photoDao.isPhotoVisible(mediaId)
+                    }
+                )
                 add(
                     MediaStoreThumbFetcher.Factory(this@PicnickApp) { mediaId ->
                         container.photoDao.isPhotoVisible(mediaId)

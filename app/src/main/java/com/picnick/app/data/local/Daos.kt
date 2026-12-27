@@ -61,6 +61,7 @@ data class MediaModifiedRow(
 data class MediaSyncRow(
     val mediaId: Long,
     val displayName: String,
+    val bucketName: String,
     val dateTakenMillis: Long,
     val dateModifiedSeconds: Long,
     val sourceType: String,
@@ -68,7 +69,8 @@ data class MediaSyncRow(
     val width: Int,
     val height: Int,
     val fileSizeBytes: Long = 0L,
-    val isVisible: Boolean = true
+    val isVisible: Boolean = true,
+    val contentVersion: Long = 1L
 )
 
 data class EmbeddingFingerprint(
@@ -97,7 +99,9 @@ data class PhotoGpsRow(
     val latitude: Double,
     val longitude: Double,
     val cityName: String?,
-    val countryName: String?
+    val countryName: String?,
+    val dateModifiedSeconds: Long = 0L,
+    val contentVersion: Long = 1L
 )
 
 data class PhotoSearchRow(
@@ -127,7 +131,8 @@ data class PhotoSearchRow(
     val faceCount: Int,
     val qualityScore: Float,
     val blurScore: Float,
-    val isVisible: Boolean = true
+    val isVisible: Boolean = true,
+    val contentVersion: Long = 1L
 ) {
     fun toLightPhotoEntity(): PhotoEntity = PhotoEntity(
         mediaId = mediaId,
@@ -159,7 +164,8 @@ data class PhotoSearchRow(
         faceCount = faceCount,
         qualityScore = qualityScore,
         blurScore = blurScore,
-        isVisible = isVisible
+        isVisible = isVisible,
+        contentVersion = contentVersion
     )
 }
 
@@ -190,6 +196,15 @@ interface PhotoDao {
     @Query("SELECT COUNT(*) > 0 FROM photos WHERE mediaId = :mediaId AND isVisible = 1")
     suspend fun isPhotoVisible(mediaId: Long): Boolean
 
+    @Query("SELECT mediaId FROM photos WHERE isVisible = 1 AND mediaId IN (:ids)")
+    suspend fun getVisibleIds(ids: List<Long>): List<Long>
+
+    @Query("SELECT lastConfirmedAccessLevel FROM sync_metadata WHERE id = 1 LIMIT 1")
+    suspend fun getLastConfirmedAccessLevel(): String?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun saveSyncMetadata(meta: SyncMetadataEntity)
+
     @Query("SELECT * FROM photos WHERE mediaId IN (:ids) AND isVisible = 1")
     suspend fun getPhotosByIds(ids: List<Long>): List<PhotoEntity>
 
@@ -199,7 +214,7 @@ interface PhotoDao {
     @Query("SELECT mediaId, dateModifiedSeconds FROM photos WHERE isVisible = 1")
     suspend fun getMediaModifiedRows(): List<MediaModifiedRow>
 
-    @Query("SELECT mediaId, displayName, dateTakenMillis, dateModifiedSeconds, sourceType, isScreenshot, width, height, fileSizeBytes, isVisible FROM photos")
+    @Query("SELECT mediaId, displayName, bucketName, dateTakenMillis, dateModifiedSeconds, sourceType, isScreenshot, width, height, fileSizeBytes, isVisible, contentVersion FROM photos")
     suspend fun getMediaSyncRows(): List<MediaSyncRow>
 
     @Query("UPDATE photos SET isVisible = 0 WHERE isVisible = 1")
@@ -256,12 +271,34 @@ interface PhotoDao {
 
     @Query(
         """
-        SELECT mediaId, latitude, longitude, cityName, countryName
+        SELECT mediaId, latitude, longitude, cityName, countryName, dateModifiedSeconds, contentVersion
         FROM photos
         WHERE isVisible = 1 AND latitude IS NOT NULL AND longitude IS NOT NULL
         """
     )
     suspend fun getPhotosWithGpsLite(): List<PhotoGpsRow>
+
+    @Query(
+        """
+        UPDATE photos
+        SET cityName = :cityName, countryName = :countryName
+        WHERE mediaId = :mediaId
+          AND isVisible = 1
+          AND dateModifiedSeconds = :expectedDateModifiedSeconds
+          AND contentVersion = :expectedContentVersion
+          AND latitude = :expectedLatitude
+          AND longitude = :expectedLongitude
+        """
+    )
+    suspend fun updatePlaceGuarded(
+        mediaId: Long,
+        expectedDateModifiedSeconds: Long,
+        expectedContentVersion: Long,
+        expectedLatitude: Double,
+        expectedLongitude: Double,
+        cityName: String?,
+        countryName: String?
+    ): Int
 
     @Query("UPDATE photos SET cityName = :cityName, countryName = :countryName WHERE mediaId = :mediaId AND isVisible = 1")
     suspend fun updatePlace(mediaId: Long, cityName: String?, countryName: String?)
@@ -280,6 +317,7 @@ interface PhotoDao {
         """
         UPDATE photos
         SET dateModifiedSeconds = :dateModifiedSeconds,
+            contentVersion = contentVersion + 1,
             ocrText = '',
             ocrSearchTokens = '',
             ocrBoxesJson = '',
@@ -372,7 +410,7 @@ interface PhotoDao {
         SELECT mediaId, contentUri, displayName, bucketName, dateTakenMillis, dateModifiedSeconds,
                width, height, isScreenshot, isFavorite, latitude, longitude, cityName, countryName,
                ocrText, categoryKey, categoryScore, embeddingVersion, indexedAtMillis, indexErrorCount,
-               sourceType, fileSizeBytes, manualCategoryKey, faceCount, qualityScore, blurScore, isVisible
+               sourceType, fileSizeBytes, manualCategoryKey, faceCount, qualityScore, blurScore, isVisible, contentVersion
         FROM photos
         WHERE isVisible = 1
           AND (:onlyScreenshots = 0 OR isScreenshot = 1)
@@ -519,6 +557,7 @@ interface PhotoDao {
         WHERE mediaId = :mediaId
           AND isVisible = 1
           AND dateModifiedSeconds = :expectedDateModifiedSeconds
+          AND contentVersion = :expectedContentVersion
         """
     )
     suspend fun updateIndexResultGuarded(
@@ -538,7 +577,8 @@ interface PhotoDao {
         indexedAtMillis: Long,
         faceCount: Int = -1,
         blurScore: Float = -1f,
-        qualityScore: Float = 0f
+        qualityScore: Float = 0f,
+        expectedContentVersion: Long = 1L
     ): Int
 
     @Query(
@@ -593,6 +633,7 @@ interface PhotoDao {
         WHERE mediaId = :mediaId
           AND isVisible = 1
           AND dateModifiedSeconds = :expectedDateModifiedSeconds
+          AND contentVersion = :expectedContentVersion
         """
     )
     suspend fun updateEmbeddingBackfillGuarded(
@@ -601,7 +642,8 @@ interface PhotoDao {
         embedding: ByteArray,
         embeddingVersion: Int,
         categoryKey: String?,
-        categoryScore: Float
+        categoryScore: Float,
+        expectedContentVersion: Long = 1L
     ): Int
 
     @Query(
@@ -646,6 +688,7 @@ interface PhotoDao {
         WHERE mediaId = :mediaId
           AND isVisible = 1
           AND dateModifiedSeconds = :expectedDateModifiedSeconds
+          AND contentVersion = :expectedContentVersion
         """
     )
     suspend fun updateQualityAndFaceGuarded(
@@ -653,7 +696,8 @@ interface PhotoDao {
         expectedDateModifiedSeconds: Long,
         faceCount: Int,
         blurScore: Float,
-        qualityScore: Float
+        qualityScore: Float,
+        expectedContentVersion: Long = 1L
     ): Int
 
     @Query("UPDATE photos SET faceCount = :faceCount, blurScore = :blurScore, qualityScore = :qualityScore WHERE mediaId = :mediaId")
@@ -666,9 +710,14 @@ interface PhotoDao {
         WHERE mediaId = :mediaId
           AND isVisible = 1
           AND dateModifiedSeconds = :expectedDateModifiedSeconds
+          AND contentVersion = :expectedContentVersion
         """
     )
-    suspend fun incrementIndexErrorGuarded(mediaId: Long, expectedDateModifiedSeconds: Long): Int
+    suspend fun incrementIndexErrorGuarded(
+        mediaId: Long,
+        expectedDateModifiedSeconds: Long,
+        expectedContentVersion: Long = 1L
+    ): Int
 
     @Query("UPDATE photos SET indexErrorCount = indexErrorCount + 1 WHERE mediaId = :mediaId")
     suspend fun incrementIndexError(mediaId: Long)

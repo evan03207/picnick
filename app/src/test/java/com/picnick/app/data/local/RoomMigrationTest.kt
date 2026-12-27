@@ -150,25 +150,26 @@ class RoomMigrationTest {
         helper.close()
 
         val roomDb = Room.databaseBuilder(context, PicnickDatabase::class.java, dbName)
-            .addMigrations(PicnickDatabase.MIGRATION_7_8, PicnickDatabase.MIGRATION_8_9)
+            .addMigrations(PicnickDatabase.MIGRATION_7_8, PicnickDatabase.MIGRATION_8_9, PicnickDatabase.MIGRATION_9_10)
             .allowMainThreadQueries()
             .build()
 
         try {
             val writableDb = roomDb.openHelper.writableDatabase
-            assertEquals(9, writableDb.version)
+            assertEquals(10, writableDb.version)
 
-            val expectedHash = loadSchema(9).getJSONObject("database").getString("identityHash")
+            val expectedHash = loadSchema(10).getJSONObject("database").getString("identityHash")
             writableDb.query("SELECT identity_hash FROM room_master_table WHERE id = 42").use { cursor ->
                 assertTrue(cursor.moveToFirst())
                 assertEquals(expectedHash, cursor.getString(0))
             }
 
-            assertEquals(extractPhotoIndexNames(loadSchema(9)), queryPhotoIndexNames(writableDb))
+            assertEquals(extractPhotoIndexNames(loadSchema(10)), queryPhotoIndexNames(writableDb))
 
             val photo = roomDb.photoDao().getPhoto(1L)
             assertNotNull(photo)
             assertTrue(photo!!.isVisible)
+            assertEquals(1L, photo.contentVersion)
             assertEquals(0L, photo.fileSizeBytes)
             assertNull(photo.manualCategoryKey)
             assertEquals(-1, photo.faceCount)
@@ -207,21 +208,26 @@ class RoomMigrationTest {
         helper.close()
 
         val roomDb = Room.databaseBuilder(context, PicnickDatabase::class.java, dbName)
-            .addMigrations(PicnickDatabase.MIGRATION_6_7, PicnickDatabase.MIGRATION_7_8, PicnickDatabase.MIGRATION_8_9)
+            .addMigrations(
+                PicnickDatabase.MIGRATION_6_7,
+                PicnickDatabase.MIGRATION_7_8,
+                PicnickDatabase.MIGRATION_8_9,
+                PicnickDatabase.MIGRATION_9_10
+            )
             .allowMainThreadQueries()
             .build()
 
         try {
             val writableDb = roomDb.openHelper.writableDatabase
-            assertEquals(9, writableDb.version)
+            assertEquals(10, writableDb.version)
 
-            val expectedHash = loadSchema(9).getJSONObject("database").getString("identityHash")
+            val expectedHash = loadSchema(10).getJSONObject("database").getString("identityHash")
             writableDb.query("SELECT identity_hash FROM room_master_table WHERE id = 42").use { cursor ->
                 assertTrue(cursor.moveToFirst())
                 assertEquals(expectedHash, cursor.getString(0))
             }
 
-            assertEquals(extractPhotoIndexNames(loadSchema(9)), queryPhotoIndexNames(writableDb))
+            assertEquals(extractPhotoIndexNames(loadSchema(10)), queryPhotoIndexNames(writableDb))
 
             val camera = roomDb.photoDao().getPhoto(1L)
             val line = roomDb.photoDao().getPhoto(2L)
@@ -233,6 +239,7 @@ class RoomMigrationTest {
             assertNotNull(download)
             assertNotNull(screenshot)
             assertTrue(camera!!.isVisible)
+            assertEquals(1L, camera.contentVersion)
             assertTrue(line!!.isVisible)
             assertTrue(download!!.isVisible)
             assertTrue(screenshot!!.isVisible)
@@ -285,6 +292,40 @@ class RoomMigrationTest {
                 assertTrue(cursor.moveToNext())
                 assertEquals(2L, cursor.getLong(0))
                 assertEquals(1, cursor.getInt(1))
+            }
+        } finally {
+            helper.close()
+        }
+    }
+
+    @Test
+    fun migration9To10_directMigrateAddsContentVersionAndSyncMetadata() {
+        val dbName = "picnick_direct_9to10_test.db"
+        createdDbNames += dbName
+        context.deleteDatabase(dbName)
+
+        val helper = createV7Helper(dbName)
+        try {
+            val db = helper.writableDatabase
+            seedV7Rows(db)
+            PicnickDatabase.MIGRATION_7_8.migrate(db)
+            PicnickDatabase.MIGRATION_8_9.migrate(db)
+            PicnickDatabase.MIGRATION_9_10.migrate(db)
+
+            val expectedIndexNames = extractPhotoIndexNames(loadSchema(10))
+            assertEquals(10, expectedIndexNames.size)
+            assertEquals(expectedIndexNames, queryPhotoIndexNames(db))
+
+            db.query("SELECT mediaId, isVisible, contentVersion, isFavorite FROM photos ORDER BY mediaId ASC").use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals(1L, cursor.getLong(0))
+                assertEquals(1, cursor.getInt(1))
+                assertEquals(1L, cursor.getLong(2))
+                assertEquals(1, cursor.getInt(3))
+            }
+
+            db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sync_metadata'").use { cursor ->
+                assertTrue(cursor.moveToFirst())
             }
         } finally {
             helper.close()

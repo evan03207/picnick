@@ -12,6 +12,9 @@ import coil.decode.DataSource
 import coil.fetch.DrawableResult
 import coil.fetch.FetchResult
 import coil.fetch.Fetcher
+import coil.intercept.Interceptor
+import coil.request.ErrorResult
+import coil.request.ImageResult
 import coil.request.Options
 import coil.size.Dimension
 import java.io.File
@@ -64,6 +67,13 @@ class MediaStoreThumbFetcher(
             context.contentResolver.loadThumbnail(uri, Size(targetPx, targetPx), null)
         }.getOrNull() ?: return null
 
+        // 2b. QA-29：loadThumbnail 返回後再次確認可見性，防止在途縮圖重建撤權檔案
+        if (!isMediaVisible(mediaId)) {
+            runCatching { thumb.recycle() }
+            runCatching { cacheFile.delete() }
+            return null
+        }
+
         // 3. 原子寫入壓縮 JPEG 並每 40 次寫入檢查一次 48 MB 容量上限
         writeThumbToDisk(thumb, cacheFile)
         if (writeCounter.incrementAndGet() % TRIM_INTERVAL == 0) {
@@ -78,7 +88,7 @@ class MediaStoreThumbFetcher(
     }
 
     private fun writeThumbToDisk(bitmap: Bitmap, target: File) {
-        val tmp = File(target.parentFile, "${target.name}.tmp")
+        val tmp = File(target.parentFile, "${target.name}.${System.nanoTime()}.tmp")
         runCatching {
             if (!cacheDir.exists()) cacheDir.mkdirs()
             FileOutputStream(tmp).use { out ->
@@ -151,6 +161,16 @@ class MediaStoreThumbFetcher(
             }
         }
 
+        fun extractMediaIdFromData(data: Any?): Long? {
+            val uri = when (data) {
+                is Uri -> data
+                is String -> runCatching { Uri.parse(data) }.getOrNull()
+                else -> null
+            } ?: return null
+            if (uri.scheme != "content" || uri.authority != "media") return null
+            return runCatching { ContentUris.parseId(uri) }.getOrNull()?.takeIf { it > 0L }
+        }
+
         private fun trimCacheIfNeeded(dir: File) {
             synchronized(trimLock) {
                 runCatching {
@@ -170,5 +190,35 @@ class MediaStoreThumbFetcher(
                 }
             }
         }
+    }
+}
+
+/**
+ * QA-29：Coil 記憶體快取前的權限／可見性攔截器。
+ * 即使舊的 `thumb_256_<id>` 或詳情圖仍在 `MemoryCache` 中，只要 DB 判定不可見，立即驅逐並拒絕回傳 `SuccessResult`。
+ */
+class VisibilityGuardInterceptor(
+    private val context: Context,
+    private val isMediaVisible: suspend (Long) -> Boolean
+) : Interceptor {
+    override suspend fun intercept(chain: Interceptor.Chain): ImageResult {
+        val request = chain.request
+        val mediaId = MediaStoreThumbFetcher.extractMediaIdFromData(request.data)
+        if (mediaId != null && !isMediaVisible(mediaId)) {
+            val memCache = coil.Coil.imageLoader(context).memoryCache
+            if (memCache != null) {
+                request.memoryCacheKey?.let { memCache.remove(it) }
+                val suffix = "_$mediaId"
+                memCache.keys.filter { it.key.endsWith(suffix) || it.key == "thumb_256_$mediaId" || it.key == "thumb_800_$mediaId" }
+                    .forEach { memCache.remove(it) }
+            }
+            MediaStoreThumbFetcher.evictIds(context, setOf(mediaId))
+            return ErrorResult(
+                drawable = null,
+                request = request,
+                throwable = SecurityException("Media $mediaId is not visible")
+            )
+        }
+        return chain.proceed(request)
     }
 }

@@ -388,6 +388,7 @@ ui/screens/IndexSettingsSheet.kt 標示每週 Wi-Fi 更新。實際 WorkInfo 為
 ### 1. 版本與變更檔案
 
 - **基準 HEAD**：`ed039c5`（含既有 Room v8 與 `AI_REVIEW.md`）
+- **交付提交（Commit）**：`4f58204`（已推送至 `origin/main`）
 - **資料庫版本**：Room `v8 → v9`（正式非破壞性遷移 `MIGRATION_8_9`，schema 已匯出至 `app/schemas/com.picnick.app.data.local.PicnickDatabase/9.json`；未啟用 `fallbackToDestructiveMigration()`）
 - **變更檔案**：
   - `app/src/main/java/com/picnick/app/data/local/Entities.kt`（新增 `isVisible: Boolean = true` 與 `index_photos_isVisible`）
@@ -443,6 +444,7 @@ ui/screens/IndexSettingsSheet.kt 標示每週 Wi-Fi 更新。實際 WorkInfo 為
   - `SearchTextNormalizerTest`：2/2
 - **報告位置**：`app/build/test-results/testDebugUnitTest/`、`app/schemas/com.picnick.app.data.local.PicnickDatabase/9.json`
 - **打包驗證**：`app/build/outputs/apk/debug/app-debug.apk`（`jar -tf` 驗證 590 條目、`EXIT=0`）
+- **實機安全覆蓋安裝確認**：於測試機 `a4b22b2e` 以 `adb install -r` 覆蓋安裝成功、啟動行程存活（PID `11304`）、`logcat -b crash` 零閃退；未執行撤權等破壞性操作，遵守資料保護規範。
 
 ### 5. 未驗證項目與剩餘風險
 
@@ -452,3 +454,234 @@ ui/screens/IndexSettingsSheet.kt 標示每週 Wi-Fi 更新。實際 WorkInfo 為
 - **已知風險**：
   - 本階段於 `MediaStoreScanner` 新增 `isMediaIdReused`（`dateTakenMillis` 差異 > 60 秒且 `displayName` 與 `dateModifiedSeconds` 皆變動）；若使用者同時「大量改拍時＋改檔名＋修改內容」，可能被判定為不同照片而重置標記。
   - 測試日誌中出現既有的使用者 Gradle 快取 `journal-1/file-access.bin` 損壞警告，不影響編譯與測試結果，本階段未動使用者快取。
+- **使用者最新實測回饋（暫緩實作，待後續評估）**：
+  - 使用者實測新版「美食」搜尋召回 258 張（含文字與內容），回饋內容準確率已達標；目前正評估是否改採「兩階段漸進顯示（先秒出文字／主題，再補入 AI 語意）」以優化搜尋體感，**本輪暫未改動程式碼，維持 `4f58204` 現狀供獨立 QA 複驗第一階段修復**。
+
+---
+
+## 2026-12-27｜第五輪獨立驗收 · 第一階段 QA-01、QA-19、QA-20
+
+**判定：退回修復，三項均未結案。** 驗收提交 `4f58204`，Room v9。一般部分授權與恢復、明確跨秒覆寫及部分延遲寫入已改善，但仍可重現收藏遺失、撤權內容被讀取和舊分析覆蓋新結果。建議先修 QA-27～29，再處理媒體身分與分析版本。下列編號補充原問題的重現條件，未擴大至第二階段功能。
+
+### 驗收方法與結果
+
+先讀開發交付紀錄，再以全新專案外副本驗證。比對原專案 app/src、app/schemas、app/build.gradle.kts、gradle/libs.versions.toml 與副本對應檔案雜湊，未見差異。全程使用合成媒體、隔離 Room 及 Robolectric，沒有操作正式測試機或讀取使用者相簿。
+
+| 測試批次 | 通過 | 失敗 | 說明 |
+|---|---:|---:|---|
+| 原交付版獨立重跑 | 42 | 0 | 8 組，含 5 項遷移、10 項第一階段回歸。Debug APK 建置成功 |
+| 第五輪補測 | 11 | 12 | 23 項，沿用交付測試的模擬提供者和初始化，另寫驗收步驟與斷言 |
+| 最後一次合併執行 | 53 | 12 | 共 65 項，0 錯誤、0 跳過。原 42 項仍全過，測試任務因新增斷言失敗 |
+
+不累加中間重跑。12 項失敗不等於 12 個獨立缺陷。開發交付已涵蓋的成功路徑仍記為通過，若同一項另有反例，整項不予結案。
+
+### A1～C3 逐項判定
+
+| 編號 | 判定 | 獨立複驗證據與剩餘缺口 |
+|---|---|---|
+| A1 | 部分通過 | A、B → A → A、B 的七欄位、搜尋、詳情資料流、分類、城市、資料夾封面、來源計數、活動候選與向量統計符合預期。已預熱的 B 縮圖仍能從記憶體取得，見 B2 |
+| A2 | 未通過 | 部分改選、受限空集合、完全撤權及正常同步後重開檔案型 Room 通過。離線期間由全集改為部分授權時，重開資料庫至首次同步完成前仍能查到 B。未證實真機畫面一定閃現 |
+| A3 | 通過 | 3,688 → 10 → 3,688，逐 ID 比對收藏、手動分類、OCR、城市、向量版本、索引時間、人臉數及向量內容，差異 0。原交付測試另確認智慧相簿名稱與活動名稱保留 |
+| A4 | 未通過 | 安全例外會隱藏資料且可恢復，取消可傳遞，完整授權查詢失敗未清庫。縮小授權後 null 游標與讀取中斷均保留舊可見集合，B 仍可搜到。下一次成功同步才修正 |
+| A5 | 未通過 | 真正刪除、完整空集合、不同檔名且時間明顯改變的 ID 重用通過。模擬同名不同照片重用 ID，舊收藏和分類被沿用 |
+| B1 | 未通過 | 提交鎖前暫停的原測試通過。進入交易並通過世代檢查後才暫停，較舊工作仍可刪除 B，最新掃描補回 B 時收藏已消失 |
+| B2 | 未通過 | 原測試的舊全集被拒絕，磁碟讀取器拒讀隱藏 ID 並移除檔案。正式 Compose 詳情收到已載入照片變 null 的資料流後退出一次。正式 Coil 記憶體命中仍可取得 B |
+| B3 | 未通過 | 等量換圖後新查詢、分組鍵、已隱藏 ID 的索引、向量、品質及錯誤寫回通過。已開始的搜尋仍回傳 B，已開始的縮圖工作仍回傳並重建 B 的磁碟檔 |
+| C1 | 未通過 | 修改秒數增加時，檢查 OCR 文字、正規化欄、文字框、座標、地名、向量、分類、人臉、品質、進度及人工標記均符合預期。同秒覆寫且尺寸及大小已改變時仍命中舊詞 |
+| C2 | 通過，限資料層 | 已偵測修改後連續三次失敗，關閉再重開檔案型 Room，舊詞不可搜。重設失敗並寫入新結果後只命中新詞，進度計一次，收藏與分類保留。未執行真機程序回收及實際模型重試 |
+| C3 | 未通過 | 不同修改秒數可拒絕舊 OCR、向量、人臉品質及錯誤回呼。同秒版本仍接受舊結果及錯誤，另有舊地名寫回可蓋掉新版城市 |
+
+### 新發現及交回開發 AI 的重現步驟
+
+#### QA-27 · P1 · 可見性確認失敗時仍沿用舊授權範圍（QA-01／19，A2、A4）
+
+- `a2StartupBeforeSync` 將可見 A、B 寫入檔案型 Room，關閉後把授權縮成 A 才重開。同步前時間軸為 [1,2]，僅文字搜尋回 [2]，完成同步後才剩 [1]。這是資料層讀取窗口。
+- `a4NullOnShrink`、`a4CursorOnShrink` 由全集 [1,2] 改為部分 [1,3]，分別回傳 null 或讀到中途失敗。兩次均回 Failed，未部分寫入 3，卻仍顯示 [1,2]，舊詞回 [2]。`b1ChangedAccessDuringQuery` 在查詢與提交之間切換 FULL → PARTIAL，回 Superseded 後 B 也仍可讀。
+- **位置與驗收**　MediaStoreScanner.kt:112–124,185–209、PicnickViewModel.kt:530–539、PicnickDatabase.kt:115–118。新授權尚未確認時，舊資料可保留但不可直接供應畫面或快取。需涵蓋冷啟動、同級改選、同步失敗、取消及範圍改變。若暫時無法確認範圍，先隱藏並提示重試，成功後恢復有效資料。不可將錯誤當成空相簿刪除。
+
+#### QA-28 · P1 · 通過世代檢查後仍可能遺失收藏（QA-01／19，B1）
+
+- `b1AfterGuard` 使用同一掃描器及正式 Room 交易。以委派 DAO 在第一次 getMediaSyncRows 暫停舊全集 [A]，此時它已通過世代檢查。新全集 [A,B] 查詢完成並抵達提交鎖前才放行舊工作。兩次都回 Success，最終 [1,2]，B 原本的收藏卻由 true 變成 false。
+- **位置與驗收**　MediaStoreScanner.kt:75,197–215,269–285。舊交易刪除 B 後，新掃描只能插回預設資料。需讓新請求登記與舊交易能否提交具有一致順序，對失效交易進行回滾或避免過期差集刪除。保留原鎖前測試，加入交易內交錯及反向撤權測試，逐欄驗證，禁止只核對筆數。
+
+#### QA-29 · P1 · 撤權後的記憶體命中與在途工作可繞過限制（QA-19，B2、B3）
+
+- `b2CoilHot` 使用正式 PicnickApp、應用程式 ImageLoader 和掃描回呼，先在正式時間軸鍵 thumb_256_2 放入合成 Bitmap。撤回完整授權並只保留 A，確認 isPhotoVisible(2) 為 false，再用相同 URI、大小和鍵執行請求，實得 SuccessResult，來源 MEMORY_CACHE。此例直接預填記憶體，沒有假設實機必然仍有快取。
+- `b3LateThumb` 用系統縮圖替身停在 loadThumbnail，從 [A,B] 換成 [A,C] 並執行 evictIds，確認 B 不可見後放行。讀取器仍回傳縮圖且重新寫入 t_2_256.jpg。
+- `b3SearchInFlight` 讓已讀取舊候選的搜尋停在模擬文字編碼，換圖後再放行。時間軸 [1,3]，搜尋引擎仍回 [2]。這證明引擎能回傳舊結果，未斷言每次 ViewModel 都會發布到畫面。
+- **位置與驗收**　PicnickApp.kt:40–53、TimelineScreen.kt:279,536、MediaStoreThumbFetcher.kt:35–75、PicnickViewModel.kt:627–654。記憶體命中前也要驗證範圍，失效時移除相關鍵並取消舊工作。縮圖寫檔與回傳、搜尋發布時核對最新授權及內容版本。驗收要求撤權後舊請求不可成功、不可回填磁碟或 UI，新授權的 C 仍可正常讀取。
+
+#### QA-30 · P1 · 同名 ID 重用可繼承舊標記（QA-01，A5）
+
+`a5ReuseSameName` 先隱藏收藏且有手動分類的 B，再讓模擬來源以相同 ID、檔名及不同資料夾、拍攝時間、修改時間、尺寸與檔案大小回傳另一張照片。新列仍有舊收藏與 food 分類。MediaStoreScanner.kt:318–326 必須檔名也變更才判定重用。這是合成身分衝突，未量測真機重用機率。應區分同一照片修圖、改名、搬移與不同媒體重用 ID。身分不確定時隔離舊標記，不直接繼承或永久抹除。
+
+#### QA-31 · P1 · 修改時間相同時無法區分兩版內容（QA-20，C1、C3）
+
+`c1SameSecond` 固定修改秒數，檔案由 100,000 變 200,000 bytes，寬度由 4,000 變 2,000，舊 OCR 仍命中 ID 2。`c3SameSecondLateWrite` 先寫新版，後送舊成功與舊錯誤回呼，兩者各影響 1 列，舊詞重新命中。MediaStoreScanner.kt:234 只接受修改時間遞增，Daos.kt:520–521,594–595,647–648,667–668 只比可見性和秒數。應使用能識別內容變化的版本，讓所有回呼驗證相同版本。補測同秒大小變更、時間回退與純改名，避免誤清人工標記。
+
+#### QA-32 · P1 · 舊地名解析仍能覆蓋新版（QA-20，C3）
+
+`c3LateGeo` 將修改秒數由 200 更新到 250，寫入新版分析後模擬舊解析結果呼叫 updatePlace，新城市被換回舊城市。PicnickViewModel.kt:410–431 與 Daos.kt:266–267 此路徑只核對 ID 和可見性。此為直接模擬延遲寫回，未呼叫真實地理服務。地名重解析也須核對來源版本與座標，舊工作不可覆寫新地點或恢復已移除的位置。
+
+### 證據、限制與下次驗收
+
+- 暫存根目錄 `%TEMP%\picnick-qa5-4f58204\`。原交付版證據在 baseline.log、baseline-xml 及 app/build/outputs/apk/debug/app-debug.apk。補測檔在 app/src/test/java/com/picnick/app/domain/FifthAuditTest.kt，最終結果在 final.log 和 app/build/test-results/testDebugUnitTest/TEST-com.picnick.app.domain.FifthAuditTest.xml。均在專案外，暫存檔可能被清除。
+- Gradle 8.11.1、JDK 17，離線執行 `gradle --offline --no-daemon --no-watch-fs :app:testDebugUnitTest :app:assembleDebug --console=plain`。兩次中間啟動曾有 JVM 崩潰，最終以交付紀錄的 JDK 17 和受限編譯層級、4 個處理器重跑完成。12 個未通過結果全部有 XML 斷言紀錄，不含 JVM 啟動失敗。
+- 主要環境為 Robolectric API 34。olderBranchLogic 僅在同一測試環境暫時模擬 SDK 32／33，完整授權與拒絕分支通過。未確認有可供撤權測試的隔離 AVD，未以正式測試機代替。尚待實際舊版 Android、系統設定改選、背景及程序回收、分享入口與短暫畫面外洩驗證。Room 重開不等同整個 App 重啟，詳情關閉測試使用正式 Compose 畫面與受控資料流。
+- **再次交付要求**　把以上反例納入正式回歸套件，保留既有 42 項及 A1～C3 對照。先交付授權失效、交易內競爭與快取修正，再複驗媒體身分和內容版本。未完成隔離裝置驗收前不得宣告三項全部結案。
+
+
+---
+
+## 2026-12-27｜給開發 AI 的第一階段第二次修復指令（QA-27～QA-32）
+
+**狀態為退回修復，尚未驗收。** 請以第五輪驗收提交 `4f58204`（Room v9）為重現基準，在目前工作樹實作修復、正式回歸測試及交付紀錄。先讀 AI_REVIEW.md 第 1 節、本日誌第一階段 A1～C3 驗收矩陣及第五輪反例。若目前版本已有後續變更，保留既有工作，逐項確認哪些反例仍可重現。此輪只處理 QA-27～32 及其必要依賴，原 QA-01、19、20 仍開放。
+
+### 修復順序與共同要求
+
+1. **先修 QA-27、28、29**，封住授權未確認、交易交錯及快取回傳的缺口。**再修 QA-30、31、32**，統一媒體身分、內容版本及非同步寫回條件。兩組都須回跑 A1～C3。
+2. 分清三件事。授權決定現在能否讀取，媒體身分決定人工標記屬於誰，內容版本決定分析結果是否仍有效。不要只依賴 isVisible、mediaId 或修改秒數中的任一項。對延遲工作，記錄啟動時的依據，在提交、寫檔及發布結果時驗證仍有效；舊工作不能借用新版本完成寫回。
+3. 禁止清庫、破壞性遷移、解除安裝、清除 App 資料、刪除原圖或以全量重建掩蓋資料遺失。需要變更 schema 時，從 v9 提供正式遷移、匯出 schema、保留既有遷移鏈，驗證可見與隱藏列、收藏、手動分類、智慧相簿與活動命名完整保留。
+4. 只用合成資料及隔離裝置重現故障。不得在既有 3,688+ 張索引的正式測試機上做撤權、改選、覆寫、故障注入或清除測試。測試與報告不得包含真實照片、OCR、GPS 或可識別個資。
+
+### 逐項修復要求與驗收標準
+
+#### QA-27｜授權未確認期間不得沿用舊可見範圍（A2、A4、B1）
+
+**修復要求**　檢查 MainActivity、PicnickViewModel、MediaStoreScanner 與 Room 首次訂閱。冷啟動、恢復前景、部分授權改選和背景重查時，在新範圍確認前隔離尚未驗證的舊列、既有搜尋結果及快取。區分完整成功、受限成功、失敗、取消與被取代。null 游標、中斷或權限改變不能當成空相簿，也不能放行舊全集。過期工作的錯誤處理不得反過來清掉較新成功結果。
+
+**驗收**
+
+- [ ] `a2StartupBeforeSync`：先持久化 A、B，關閉資料庫，將範圍縮至 A 再重開。刻意暫停首次同步，從第一筆可觀察結果起，時間軸、搜尋、封面、詳情、分享及縮圖都不得出現 B。同步後 A 正常，恢復授權後 B 的人工標記仍在。
+- [ ] `a4NullOnShrink`、`a4CursorOnShrink`：由 A、B 改選 A、C，分別注入 null 與讀取中斷。不可見 B、不得部分新增 C、不得刪除舊標記。重試成功後恰為 A、C。另測 SecurityException、取消及部分授權同級改選。
+- [ ] `b1ChangedAccessDuringQuery`：查詢期間 FULL 轉 PARTIAL，過期清單不得提交。即使回傳 Superseded，尚未確認的 B 也不可繼續讀取。觀察整段狀態，不只比對最後畫面。
+
+#### QA-28｜交易內失效的舊掃描不得先刪後補（B1、B2）
+
+**修復要求**　所有同步入口共用協調機制。讓新請求登記、授權失效及舊交易提交有明確順序。過期交易不得留下差集刪除、可見性修改或快取通知。只在取得提交鎖時檢查一次，或交易提交後才發現過期，都不足以保住人工標記。
+
+**驗收**
+
+- [ ] `b1AfterGuard`：B 已收藏、分類且有有效索引。舊完整清單 [A] 通過世代檢查後，暫停在交易內首次讀取既有列的位置。讓新請求 [A,B] 登記，再放行舊工作。B 不得遭刪除後以預設值重建。逐欄比對 A1 七項資料及向量內容，確認最新請求生效。
+- [ ] 反向執行舊 [A,B]、新 [A] 撤權案例，確認 B 不會重新出現。保留原鎖前交錯、正常刪圖與可信完整空清單對照。若採序列化，測試仍須能在舊工作進行中送達更新意圖，並驗證無死鎖或遺失更新。
+
+#### QA-29｜記憶體命中及已開始的工作也要遵守撤權（B2、B3）
+
+**修復要求**　統一處理 PicnickApp 的 Coil ImageLoader、時間軸各尺寸與預載、磁碟縮圖、向量矩陣、搜尋引擎及 ViewModel。記憶體命中前須能拒絕過期請求。撤權或內容變更時使相關快取失效，取消舊工作，並在解碼後、寫入或發布時防止過期結果重新出現。不能只清磁碟、只換新請求的鍵或只在 UI 過濾。
+
+**驗收**
+
+- [ ] `b2CoilHot`：以正式 ImageLoader 預熱 B，確認撤權前能命中。撤權後重送相同 URI、尺寸及舊鍵，不得取得 B 的 SuccessResult。涵蓋格狀、單欄、封面及預載。已開啟的 B 詳情退出或清空，分享入口不可用。
+- [ ] `b3LateThumb`：停在 loadThumbnail，將 [A,B] 換為 [A,C] 並完成快取失效，再釋放舊工作。不得回傳 B、重建磁碟檔或回填記憶體；C 仍能正常顯示。
+- [ ] `b3SearchInFlight`：搜尋取得舊候選後暫停編碼，等量換圖後再放行。引擎必須取消、拒絕或重新驗證舊結果，ViewModel 不得發布 B。以狀態流紀錄確認無短暫回填，並驗證新搜尋可命中 C。
+
+#### QA-30｜同名 ID 重用不得繼承不同照片的資料（A5）
+
+**修復要求**　改善 isMediaIdReused 與人工標記的關聯方式。檔名相同不能排除 ID 重用，改名或搬移也不能單獨證明是新照片。綜合可用的媒體來源、身分與變更證據，記錄各 Android 版本的判定及退回策略。身分不明時隔離舊標記，既不能套給新圖，也不能永久抹除。
+
+**驗收**
+
+- [ ] `a5ReuseSameName`：隱藏有收藏與手動分類的 B，以同 ID、同檔名但不同資料夾、拍攝時間、修改時間、尺寸與大小的另一張照片重新出現。新圖不可繼承舊收藏、分類、OCR、位置、向量或縮圖。舊工作不得回寫新圖。
+- [ ] 對照同一照片純改名、搬移、修圖、撤權後重新授權及真正刪除。可確認同一身分時保留人工標記，內容未變時保留有效分析。證據不足時需展示隔離與恢復方式。
+
+#### QA-31｜同秒覆寫與時間回退也要使舊分析失效（C1～C3）
+
+**修復要求**　修改偵測不能只比較 dateModifiedSeconds 是否增加。建立可區分同秒內容變更的版本依據，並讓 OCR、向量、分類、定位、人臉、品質、進度、錯誤及縮圖共用。偵測變更時立即隔離舊分析，保留同一照片的人工標記。說明同秒且大小、尺寸都相同時可用的變更訊號與限制。
+
+**驗收**
+
+- [ ] `c1SameSecond`：固定修改秒數，大小由 100,000 變 200,000 bytes、寬度由 4,000 變 2,000。新分析完成前，舊詞在全部及僅文字搜尋皆零命中，舊文字不可複製，舊衍生資料、縮圖及有效進度均失效。另測時間回退與純改名。
+- [ ] `c3SameSecondLateWrite`：同秒舊工作先取得輸入，新版先完成，再放行舊成功和錯誤回呼。兩者均須被拒絕，資料庫影響 0 列或提供等價證據。新版文字、位置、向量、品質、錯誤數及進度均不變。
+- [ ] 回跑 C2。暫停、連續失敗三次、重開後都不得恢復舊分析。重試成功只計一次，收藏和手動分類保留。
+
+#### QA-32｜地名重解析不得覆蓋新內容或恢復已移除的位置（C3）
+
+**修復要求**　檢查 PicnickViewModel 的批次地名重解析及所有 updatePlace 呼叫。解析前保存媒體身分、內容版本、來源座標及可見範圍，寫入時以同一個有條件更新或等價交易核對。拒絕過期結果時不可增加成功更新數。
+
+**驗收**
+
+- [ ] `c3LateGeo`：暫停舊版 200 的地名解析，先完成新版 250 的位置更新，再放行舊結果。舊回呼影響 0 列，新城市與國家保持不變。
+- [ ] 分別在解析中移除 GPS、改換座標、同秒覆寫、撤權與重用 ID。舊位置均不可恢復。使用定位替身，另以未變更的可見照片確認合法結果能寫入一次，進度與實際更新數一致。
+
+### 測試與交付門檻
+
+1. 將第五輪上述 **12 個失敗案例** 納入正式回歸套件。可參考暫存副本 `%TEMP%\picnick-qa5-4f58204\app\src\test\java\com\picnick\app\domain\FifthAuditTest.kt`，若已清除則依本節重建。保留既有 42 項與第五輪 11 個通過對照的覆蓋。若合併案例或更改介面，附舊測試名稱到新測試的對照，不能刪除或弱化斷言。
+2. 先保存修復前可重現的失敗證據，再以相同輸入及可控制的鎖閂、游標、資料流或回呼重跑。不得以固定延遲代替順序控制。逐項回跑 A1～C3，A3 仍須核對全部 3,688 筆合成資料，包含人工標記及向量內容。
+3. 執行 `.\gradlew.bat :app:testDebugUnitTest :app:assembleDebug --console=plain`。既有及新增正式測試全部通過、零錯誤、零跳過，Debug APK 建置成功。若變更資料庫，另附遷移測試及 schema 差異。
+4. 在隔離 Android 14+ 環境驗證設定頁改選、背景撤權、程序重建、開啟中詳情、分享與快取；另驗證 Android 13 以下完整授權及拒絕路徑。沒有可用環境時，明列待驗證案例與阻礙，不以修改 SDK 常數或重開 Room 代替裝置驗收。
+5. 在本日誌末尾追加「第一階段第二次開發交付紀錄」，列出提交版本、變更檔案、授權與版本判定策略、各 QA 編號及 A1～C3 的修復前後結果、測試名稱、執行指令、XML／APK 路徑、剩餘風險與待驗證項目。狀態標記為「待獨立 QA 複驗」。由獨立 QA 完成下一輪複驗後再判定是否結案。
+
+
+---
+
+## 2026-12-27｜第一階段第二次開發交付紀錄（QA-27～QA-32）
+
+**狀態：待獨立 QA 複驗**
+
+### 1. 版本與變更檔案
+
+- **基準 HEAD**：`4f58204`（Room v9）
+- **資料庫版本**：Room `v9 → v10`（正式非破壞性遷移 `MIGRATION_9_10`，schema 匯出至 `app/schemas/com.picnick.app.data.local.PicnickDatabase/10.json`；未啟用 `fallbackToDestructiveMigration()`）
+- **變更檔案**：
+  - `app/src/main/java/com/picnick/app/data/local/Entities.kt`（`PhotoEntity` 新增 `contentVersion: Long = 1L`；新增單列資料表 `SyncMetadataEntity` `sync_metadata` 記錄上次已確認授權層級）
+  - `app/src/main/java/com/picnick/app/data/local/PicnickDatabase.kt`（`version = 10`、新增 `MIGRATION_9_10` 並保留 `3→4`～`9→10` 完整遷移鏈）
+  - `app/src/main/java/com/picnick/app/data/local/Daos.kt`（`MediaSyncRow` 補 `bucketName`/`contentVersion`；`PhotoGpsRow` 補 `dateModifiedSeconds`/`contentVersion`；`PhotoSearchRow` 補 `contentVersion`；新增 `getVisibleIds`、`getLastConfirmedAccessLevel`、`saveSyncMetadata`；`resetForReindex` 原子遞增 `contentVersion = contentVersion + 1`；全部 guarded 寫回新增 `AND contentVersion = :expectedContentVersion`；新增 `updatePlaceGuarded`）
+  - `app/src/main/java/com/picnick/app/data/media/MediaStoreScanner.kt`（冷啟動時若當前授權小於上次確認層級即立即隱藏未確認舊列；`null` 游標／讀取中斷／授權改變改為 fail-closed 隱藏而非沿用舊集合且絕不刪標記；交易內讀後與提交前皆執行 `ensureStillCurrent()`，失效拋出 `SyncSupersededException` 觸發 Room 整筆回滾；升級 `isMediaIdReused` 偵測同名 ID 重用；偵測同秒大小／寬高變化與修改時間回退）
+  - `app/src/main/java/com/picnick/app/ui/MediaStoreThumbFetcher.kt`（`loadThumbnail()` 返回後二次驗證 `isMediaVisible(mediaId)`，不可見即回收並刪除磁碟檔；暫存檔名加入 `System.nanoTime()`；新增 `VisibilityGuardInterceptor` 於 Coil 讀取 `MemoryCache` 前攔截撤權項目並移除記憶體／磁碟鍵）
+  - `app/src/main/java/com/picnick/app/PicnickApp.kt`（在 `newImageLoader()` 註冊 `VisibilityGuardInterceptor`，並於 `onVisibilityChanged` 驅逐記憶體快取鍵）
+  - `app/src/main/java/com/picnick/app/domain/SearchEngine.kt`（回傳結果前呼叫 `photoDao.getVisibleIds(...)` 二次核對最新可見性，擋掉在途搜尋回填）
+  - `app/src/main/java/com/picnick/app/indexing/PhotoIndexWorker.kt`（全部 guarded 寫回補傳 `expectedContentVersion = photo.contentVersion`）
+  - `app/src/main/java/com/picnick/app/ui/PicnickViewModel.kt`（`reResolveAllPlaces()` 改用 `updatePlaceGuarded`，僅於實際更新列數 `> 0` 時累加更新進度）
+  - `app/src/test/java/com/picnick/app/data/local/RoomMigrationTest.kt`（新增 `migration9To10_directMigrateAddsContentVersionAndSyncMetadata` 並更新 Room v10 schema 驗證）
+  - `app/src/test/java/com/picnick/app/domain/Phase1DataSafetyRegressionTest.kt`（更新 `a4` fail-closed 斷言、`c1_c2` 補傳 `contentVersion = 2L`）
+  - `app/src/test/java/com/picnick/app/domain/Phase1Round2RegressionTest.kt`（正式納入第五輪全部 12 項反例與關鍵對照，共 15 項測試）
+
+### 2. 授權、媒體身分與內容版本判定策略
+
+- **授權層級（能不能讀）**：`sync_metadata.lastConfirmedAccessLevel` 記錄最後一次成功提交的授權層級；冷啟動若當前為 `NONE` 或由非 `PARTIAL` 降為 `PARTIAL`，首次同步完成前立即隱藏舊列；同步失敗（`null`／讀取中斷／`SecurityException`）與查詢途中授權降級皆採 fail-closed 隱藏而不刪除標記；Coil 記憶體攔截器、磁碟縮圖二次守門、搜尋回傳前 `getVisibleIds` 三層共同把關。
+- **媒體身分（人工標記屬於誰）**：`isMediaIdReused` 不再要求 `displayName` 必變；只要 `dateTakenMillis` 差距 > 60 秒且 `dateModifiedSeconds` 改變，同時「檔名、資料夾、尺寸或檔案大小」任一不同即判定為重用 ID，以全新列隔離避免繼承舊收藏與手動分類（純改名、純搬移或同次修圖仍保留標記）。
+- **內容版本（分析結果是否仍有效）**：偵測 `dateModifiedSeconds != prev`（含回退）或同秒 `fileSizeBytes` / `width` / `height` 變化，即於 `resetForReindex` 原子清空全部衍生分析欄位並遞增 `contentVersion`；OCR、向量、品質、錯誤與地名解析寫回皆必須同時核對 `isVisible = 1`、`dateModifiedSeconds` 與 `contentVersion`（地名額外核對原 `latitude`/`longitude`）。
+
+### 3. QA-27～QA-32 與第五輪反例修復前後結果
+
+| 編號／測試名稱 | 修復前（第五輪） | 修復後（正式回歸測試） | 狀態 |
+|---|---|---|---|
+| QA-27 · `a2StartupBeforeSync` | 同步前時間軸／搜尋仍回 B | 啟動建構掃描器即隱藏未確認舊列，同步後為 `[1]`，重授恢復標記 | 通過 |
+| QA-27 · `a2Reopen` | 通過對照 | 維持通過 | 通過 |
+| QA-27 · `a4NullOnShrink` / `a4CursorOnShrink` | 縮小授權遇 null／中斷仍顯示 B | 改為 fail-closed 隱藏，不部分寫入 C、不刪 B 標記，重試恢復 `[1,3]` | 通過 |
+| QA-27 · `b1ChangedAccessDuringQuery` | 回 `Superseded` 後 B 仍可讀 | 查詢途中授權改變即隱藏未確認列並回 `Superseded`，B 不可讀 | 通過 |
+| QA-28 · `b1AfterGuard` | 舊交易先刪 B 後補回，收藏遺失 | 交易內 `ensureStillCurrent()` 拋出 `SyncSupersededException` 整筆回滾，最終 `[1,2]` 且 B 收藏保留 | 通過 |
+| QA-29 · `b2CoilHot` | 記憶體命中回傳 `SuccessResult` | `VisibilityGuardInterceptor` 攔截並驅逐鍵，拒絕回傳 `SuccessResult` | 通過 |
+| QA-29 · `b2DetailClose` | 通過對照 | 維持通過（退出計數 = 1） | 通過 |
+| QA-29 · `b3LateThumb` | 在途縮圖仍回傳並重建 `t_2_256.jpg` | `loadThumbnail()` 後二次檢查不可見即回收並回 `null`，磁碟無殘留檔 | 通過 |
+| QA-29 · `b3SearchInFlight` | 在途搜尋仍回傳 B | 回傳前 `getVisibleIds` 過濾撤權項目，結果不含 B | 通過 |
+| QA-30 · `a5ReuseSameName` | 同名不同照片重用 ID 繼承舊標記 | 以全新列取代，不繼承收藏、手動分類或舊 OCR | 通過 |
+| QA-31 · `c1SameSecondAndTimestampRollback` | 同秒改大小／寬高仍命中舊詞 | `contentVersion` 遞增並原子清空舊分析，時間回退亦正確失效，保留人工標記 | 通過 |
+| QA-31 · `c3SameSecondLateWrite` | 同秒舊寫入與舊錯誤各影響 1 列 | 兩者皆因 `contentVersion` 不符影響 0 列 | 通過 |
+| QA-32 · `c3LateGeo` | 舊地名 `updatePlace` 覆蓋新城市 | `updatePlaceGuarded` 核對版本與原座標，舊結果與錯座標影響 0 列，符合者更新 1 列 | 通過 |
+| 對照 · `olderBranchLogic` | 通過對照 | 維持通過（API 32／33 邏輯分支） | 通過 |
+
+### 4. 測試指令、報告與實機確認
+
+- **指令**（`JAVA_HOME=C:\Users\evan1\AppData\Local\Programs\jdk-17-clean\jdk-17.0.21.1+2`）：
+  `.\gradlew.bat :app:testDebugUnitTest :app:assembleDebug --console=plain`
+- **結果**：`BUILD SUCCESSFUL in 45s`，**58 項測試全數通過（0 失敗、0 錯誤、0 跳過）**：
+  - `FaceQualityAnalyzerTest`：3/3
+  - `PlaceNameLocalizerTest`：7/7
+  - `RoomMigrationTest`：6/6（含 `MIGRATION_9_10` 與 schema 10 驗證）
+  - `MediaStoreSourceClassifierTest`：4/4
+  - `Phase1DataSafetyRegressionTest`：10/10（A1～C3）
+  - `Phase1Round2RegressionTest`：15/15（QA-27～QA-32 全部 12 項反例＋對照）
+  - `QueryIntentAndSemanticSearchTest`：5/5
+  - `SearchEngineSyntaxTest`：6/6
+  - `SearchTextNormalizerTest`：2/2
+- **報告與產物**：`app/build/test-results/testDebugUnitTest/`、`app/schemas/com.picnick.app.data.local.PicnickDatabase/10.json`、`app/build/outputs/apk/debug/app-debug.apk`（`jar -tf` 驗證 590 條目、`EXIT=0`）
+
+### 5. 未驗證項目與剩餘風險
+
+- **待驗證（隔離實機／模擬器）**：
+  - Android 14+ 實機系統設定頁改選授權、背景撤權、程序回收重建、開啟中詳情頁撤權與分享入口之端對端驗證；以及真實 Android 13 以下裝置（無可供測試之隔離 AVD，且嚴禁於含 3,688+ 索引的正式測試機上執行破壞性撤權）。
+- **已知限制**：
+  - 若外部 App 在「**同一秒**」內覆寫照片，且 **檔案大小（bytes）與長寬像素完全相同**，僅靠 MediaStore 欄位仍無法區分（需額外讀取檔案內容雜湊，對萬張相簿效能成本過高，現階段記錄為已知邊界）。
+  - `b2CoilHot` 測試於 Robolectric 同 JVM 重跑時，透過重置 `PicnickDatabase.instance` 模擬乾淨啟動；實機不存在此測試框架指標問題。
+  - Gradle 使用者快取既有的 `journal-1/file-access.bin` 損壞警告仍維持原狀不介入。
