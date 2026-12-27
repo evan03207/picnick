@@ -20,6 +20,7 @@ import com.picnick.app.data.local.PicnickDatabase
 import com.picnick.app.data.local.SyncMetadataEntity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -57,7 +58,8 @@ class MediaStoreScanner(
     private val photoDao: PhotoDao,
     private val database: PicnickDatabase? = null,
     private val accessLevelProvider: () -> MediaAccessLevel = { resolveMediaAccessLevel(context) },
-    private val onVisibilityChanged: ((hiddenOrModifiedIds: Set<Long>) -> Unit)? = null
+    private val onVisibilityChanged: ((hiddenOrModifiedIds: Set<Long>) -> Unit)? = null,
+    private val onInMemoryInvalidate: (() -> Unit)? = null
 ) {
     private val syncGeneration = AtomicLong(0L)
     private val commitMutex = Mutex()
@@ -83,11 +85,54 @@ class MediaStoreScanner(
             val lastConfirmed = sqliteDb.query("SELECT lastConfirmedAccessLevel FROM sync_metadata WHERE id = 1 LIMIT 1").use { c ->
                 if (c.moveToFirst()) c.getString(0) else null
             }
-            val needsIsolation = currentAccess == MediaAccessLevel.NONE ||
+            if (currentAccess == MediaAccessLevel.NONE ||
                 (currentAccess == MediaAccessLevel.PARTIAL && lastConfirmed != MediaAccessLevel.PARTIAL.name)
-            if (needsIsolation) {
+            ) {
                 sqliteDb.execSQL("UPDATE photos SET isVisible = 0 WHERE isVisible = 1")
-                onVisibilityChanged?.invoke(emptySet())
+                onInMemoryInvalidate?.invoke() ?: onVisibilityChanged?.invoke(emptySet())
+            } else if (currentAccess == MediaAccessLevel.PARTIAL && lastConfirmed == MediaAccessLevel.PARTIAL.name) {
+                val allowedIds = runCatching {
+                    val ids = HashSet<Long>()
+                    val cursor = context.contentResolver.query(
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                        arrayOf(MediaStore.Images.Media._ID),
+                        "${MediaStore.Images.Media.MIME_TYPE} != ?",
+                        arrayOf("image/gif"),
+                        null
+                    ) ?: throw IllegalStateException("null_cursor")
+                    cursor.use { c ->
+                        val idCol = c.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+                        while (c.moveToNext()) {
+                            ids.add(c.getLong(idCol))
+                        }
+                    }
+                    ids
+                }.getOrNull()
+
+                if (allowedIds == null) {
+                    sqliteDb.execSQL("UPDATE photos SET isVisible = 0 WHERE isVisible = 1")
+                    onInMemoryInvalidate?.invoke() ?: onVisibilityChanged?.invoke(emptySet())
+                } else {
+                    val toHide = mutableListOf<Long>()
+                    sqliteDb.query("SELECT mediaId FROM photos WHERE isVisible = 1").use { c ->
+                        while (c.moveToNext()) {
+                            val id = c.getLong(0)
+                            if (id !in allowedIds) {
+                                toHide.add(id)
+                            }
+                        }
+                    }
+                    if (toHide.isNotEmpty()) {
+                        toHide.chunked(300).forEach { batch ->
+                            val placeholders = batch.joinToString(",") { "?" }
+                            sqliteDb.execSQL(
+                                "UPDATE photos SET isVisible = 0 WHERE mediaId IN ($placeholders)",
+                                batch.map { it as Any }.toTypedArray()
+                            )
+                        }
+                        onVisibilityChanged?.invoke(toHide.toSet())
+                    }
+                }
             }
         }
     }
@@ -104,6 +149,27 @@ class MediaStoreScanner(
         val startAccess = runCatching { accessLevelProvider() }.getOrDefault(MediaAccessLevel.NONE)
         if (startAccess == MediaAccessLevel.NONE) {
             return@withContext commitHideAllIfLatest(myGen, MediaSyncResult.PermissionDenied)
+        }
+
+        // QA-33：PARTIAL 同級改選或查詢期間，提交前先將既有可見列隔離為不可見，避免查詢耗時途中讀取未確認舊列
+        if (startAccess == MediaAccessLevel.PARTIAL) {
+            val preIsolated = commitMutex.withLock {
+                if (syncGeneration.get() != myGen) return@withLock false
+                val nextId = resolveNextInstanceIdLocked()
+                photoDao.hideAllPhotos()
+                photoDao.saveSyncMetadata(
+                    SyncMetadataEntity(
+                        id = 1,
+                        lastConfirmedAccessLevel = "",
+                        nextInstanceId = nextId
+                    )
+                )
+                true
+            }
+            if (!preIsolated) {
+                return@withContext MediaSyncResult.Superseded
+            }
+            onInMemoryInvalidate?.invoke() ?: onVisibilityChanged?.invoke(emptySet())
         }
 
         val projection = arrayOf(
@@ -128,103 +194,108 @@ class MediaStoreScanner(
         val scanned = mutableListOf<PhotoEntity>()
         val activeIds = HashSet<Long>()
 
-        val cursor = try {
-            context.contentResolver.query(
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                projection,
-                selection,
-                selectionArgs,
-                sortOrder
-            )
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: SecurityException) {
-            return@withContext commitHideAllIfLatest(myGen, MediaSyncResult.PermissionDenied)
-        } catch (t: Throwable) {
-            return@withContext commitHideAllIfLatest(
-                myGen,
-                MediaSyncResult.Failed(t.message ?: t.javaClass.simpleName)
-            )
-        }
-
-        if (cursor == null) {
-            val latestAccess = runCatching { accessLevelProvider() }.getOrDefault(MediaAccessLevel.NONE)
-            if (latestAccess == MediaAccessLevel.NONE) {
-                return@withContext commitHideAllIfLatest(myGen, MediaSyncResult.PermissionDenied)
-            }
-            return@withContext commitHideAllIfLatest(myGen, MediaSyncResult.Failed("null_cursor"))
-        }
-
         try {
-            cursor.use { c ->
-                val idCol = c.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
-                val nameCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
-                val bucketCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
-                val takenCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_TAKEN)
-                val addedCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
-                val modifiedCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_MODIFIED)
-                val widthCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.WIDTH)
-                val heightCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.HEIGHT)
-                val orientationCol = c.getColumnIndex(MediaStore.Images.Media.ORIENTATION)
-                val pathCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.RELATIVE_PATH)
-                val sizeCol = c.getColumnIndex(MediaStore.Images.Media.SIZE)
-
-                while (c.moveToNext()) {
-                    coroutineContext.ensureActive()
-                    val id = c.getLong(idCol)
-                    val name = c.getString(nameCol) ?: "IMG_$id"
-                    val bucket = c.getString(bucketCol) ?: "其他"
-                    val taken = c.getLong(takenCol)
-                    val added = c.getLong(addedCol)
-                    val modified = c.getLong(modifiedCol)
-                    val rawWidth = c.getInt(widthCol)
-                    val rawHeight = c.getInt(heightCol)
-                    val orientation = if (orientationCol >= 0) c.getInt(orientationCol) else 0
-                    val (width, height) = applyOrientation(rawWidth, rawHeight, orientation)
-                    val relativePath = c.getString(pathCol) ?: ""
-                    val fileSizeBytes = if (sizeCol >= 0) c.getLong(sizeCol).coerceAtLeast(0L) else 0L
-
-                    val timestamp = if (taken > 0L) taken else added * 1000L
-                    val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
-                    val sourceType = classifySourceType(
-                        relativePath = relativePath,
-                        bucketName = bucket,
-                        displayName = name
-                    )
-                    val isScreenshot = sourceType == PhotoSourceType.SCREENSHOT
-
-                    activeIds.add(id)
-                    scanned.add(
-                        PhotoEntity(
-                            mediaId = id,
-                            contentUri = uri.toString(),
-                            displayName = name,
-                            bucketName = bucket,
-                            dateTakenMillis = timestamp,
-                            dateModifiedSeconds = modified,
-                            width = width,
-                            height = height,
-                            isScreenshot = isScreenshot,
-                            sourceType = sourceType.key,
-                            fileSizeBytes = fileSizeBytes,
-                            isVisible = true
-                        )
-                    )
-                }
+            val cursor = try {
+                context.contentResolver.query(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    projection,
+                    selection,
+                    selectionArgs,
+                    sortOrder
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: SecurityException) {
+                return@withContext commitHideAllIfLatest(myGen, MediaSyncResult.PermissionDenied)
+            } catch (t: Throwable) {
+                return@withContext commitHideAllIfLatest(
+                    myGen,
+                    MediaSyncResult.Failed(t.message ?: t.javaClass.simpleName)
+                )
             }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: SecurityException) {
-            return@withContext commitHideAllIfLatest(myGen, MediaSyncResult.PermissionDenied)
-        } catch (t: Throwable) {
-            return@withContext commitHideAllIfLatest(
-                myGen,
-                MediaSyncResult.Failed(t.message ?: t.javaClass.simpleName)
-            )
-        }
 
-        beforeCommitHook?.invoke(myGen)
-        coroutineContext.ensureActive()
+            if (cursor == null) {
+                val latestAccess = runCatching { accessLevelProvider() }.getOrDefault(MediaAccessLevel.NONE)
+                if (latestAccess == MediaAccessLevel.NONE) {
+                    return@withContext commitHideAllIfLatest(myGen, MediaSyncResult.PermissionDenied)
+                }
+                return@withContext commitHideAllIfLatest(myGen, MediaSyncResult.Failed("null_cursor"))
+            }
+
+            try {
+                cursor.use { c ->
+                    val idCol = c.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+                    val nameCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
+                    val bucketCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
+                    val takenCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_TAKEN)
+                    val addedCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
+                    val modifiedCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_MODIFIED)
+                    val widthCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.WIDTH)
+                    val heightCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.HEIGHT)
+                    val orientationCol = c.getColumnIndex(MediaStore.Images.Media.ORIENTATION)
+                    val pathCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.RELATIVE_PATH)
+                    val sizeCol = c.getColumnIndex(MediaStore.Images.Media.SIZE)
+
+                    while (c.moveToNext()) {
+                        coroutineContext.ensureActive()
+                        val id = c.getLong(idCol)
+                        val name = c.getString(nameCol) ?: "IMG_$id"
+                        val bucket = c.getString(bucketCol) ?: "其他"
+                        val taken = c.getLong(takenCol)
+                        val added = c.getLong(addedCol)
+                        val modified = c.getLong(modifiedCol)
+                        val rawWidth = c.getInt(widthCol)
+                        val rawHeight = c.getInt(heightCol)
+                        val orientation = if (orientationCol >= 0) c.getInt(orientationCol) else 0
+                        val (width, height) = applyOrientation(rawWidth, rawHeight, orientation)
+                        val relativePath = c.getString(pathCol) ?: ""
+                        val fileSizeBytes = if (sizeCol >= 0) c.getLong(sizeCol).coerceAtLeast(0L) else 0L
+
+                        val timestamp = if (taken > 0L) taken else added * 1000L
+                        val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                        val sourceType = classifySourceType(
+                            relativePath = relativePath,
+                            bucketName = bucket,
+                            displayName = name
+                        )
+                        val isScreenshot = sourceType == PhotoSourceType.SCREENSHOT
+
+                        activeIds.add(id)
+                        scanned.add(
+                            PhotoEntity(
+                                mediaId = id,
+                                contentUri = uri.toString(),
+                                displayName = name,
+                                bucketName = bucket,
+                                dateTakenMillis = timestamp,
+                                dateModifiedSeconds = modified,
+                                width = width,
+                                height = height,
+                                isScreenshot = isScreenshot,
+                                sourceType = sourceType.key,
+                                fileSizeBytes = fileSizeBytes,
+                                isVisible = true
+                            )
+                        )
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: SecurityException) {
+                return@withContext commitHideAllIfLatest(myGen, MediaSyncResult.PermissionDenied)
+            } catch (t: Throwable) {
+                return@withContext commitHideAllIfLatest(
+                    myGen,
+                    MediaSyncResult.Failed(t.message ?: t.javaClass.simpleName)
+                )
+            }
+
+            beforeCommitHook?.invoke(myGen)
+            coroutineContext.ensureActive()
+        } catch (ce: CancellationException) {
+            handleCancellationIsolation(myGen)
+            throw ce
+        }
 
         var affectedIds: Set<Long> = emptySet()
         val result: MediaSyncResult = commitMutex.withLock {
@@ -234,16 +305,30 @@ class MediaStoreScanner(
             val currentAccess = runCatching { accessLevelProvider() }.getOrDefault(MediaAccessLevel.NONE)
             if (currentAccess == MediaAccessLevel.NONE) {
                 val existingIds = photoDao.getMediaSyncRows().filter { it.isVisible }.map { it.mediaId }.toSet()
+                val nextId = resolveNextInstanceIdLocked()
                 photoDao.hideAllPhotos()
-                photoDao.saveSyncMetadata(SyncMetadataEntity(id = 1, lastConfirmedAccessLevel = MediaAccessLevel.NONE.name))
+                photoDao.saveSyncMetadata(
+                    SyncMetadataEntity(
+                        id = 1,
+                        lastConfirmedAccessLevel = MediaAccessLevel.NONE.name,
+                        nextInstanceId = nextId
+                    )
+                )
                 affectedIds = existingIds
                 return@withLock MediaSyncResult.PermissionDenied
             }
             if (currentAccess != startAccess) {
                 // 查詢期間授權層級已變動：立即隔離尚未確認的可見舊列，拒絕提交過期查詢結果
                 val existingIds = photoDao.getMediaSyncRows().filter { it.isVisible }.map { it.mediaId }.toSet()
+                val nextId = resolveNextInstanceIdLocked()
                 photoDao.hideAllPhotos()
-                photoDao.saveSyncMetadata(SyncMetadataEntity(id = 1, lastConfirmedAccessLevel = ""))
+                photoDao.saveSyncMetadata(
+                    SyncMetadataEntity(
+                        id = 1,
+                        lastConfirmedAccessLevel = "",
+                        nextInstanceId = nextId
+                    )
+                )
                 affectedIds = existingIds
                 return@withLock MediaSyncResult.Superseded
             }
@@ -261,6 +346,13 @@ class MediaStoreScanner(
                 // QA-28：在交易內讀完既有列後立即再次核對世代序號與授權，防止舊交易先刪後補
                 ensureStillCurrent()
 
+                val baseNext = maxOf(
+                    photoDao.getSyncMetadata()?.nextInstanceId ?: 1L,
+                    (existingRows.maxOfOrNull { it.mediaInstanceId } ?: 0L) + 1L,
+                    (photoDao.getMaxMediaInstanceId() ?: 0L) + 1L
+                )
+                var nextInstanceId = baseNext
+
                 val existingMap = existingRows.associateBy { it.mediaId }
                 val missingIds = existingMap.keys.filterNot { it in activeIds }
 
@@ -271,10 +363,10 @@ class MediaStoreScanner(
                 for (photo in scanned) {
                     val prev = existingMap[photo.mediaId]
                     if (prev == null) {
-                        toInsert.add(photo)
+                        toInsert.add(photo.copy(mediaInstanceId = nextInstanceId++))
                     } else if (isMediaIdReused(prev, photo)) {
-                        // 不同照片重用舊 mediaId：強制以全新列覆寫，絕不繼承舊收藏或手動分類
-                        toReplace.add(photo)
+                        // 不同照片重用舊 mediaId：強制以全新列與全新實例身分覆寫，絕不繼承舊收藏或手動分類
+                        toReplace.add(photo.copy(mediaInstanceId = nextInstanceId++))
                         changed.add(photo.mediaId)
                     } else {
                         if (!prev.isVisible) {
@@ -286,6 +378,10 @@ class MediaStoreScanner(
                             (prev.height > 0 && photo.height > 0 && photo.height != prev.height)
                         if (contentChanged) {
                             photoDao.resetForReindex(photo.mediaId, photo.dateModifiedSeconds)
+                            changed.add(photo.mediaId)
+                        }
+                        if (photo.displayName != prev.displayName || photo.bucketName != prev.bucketName) {
+                            photoDao.updateNames(photo.mediaId, photo.displayName, photo.bucketName)
                             changed.add(photo.mediaId)
                         }
                         if (photo.sourceType != prev.sourceType || photo.isScreenshot != prev.isScreenshot) {
@@ -334,7 +430,11 @@ class MediaStoreScanner(
                 }
 
                 photoDao.saveSyncMetadata(
-                    SyncMetadataEntity(id = 1, lastConfirmedAccessLevel = currentAccess.name)
+                    SyncMetadataEntity(
+                        id = 1,
+                        lastConfirmedAccessLevel = currentAccess.name,
+                        nextInstanceId = nextInstanceId
+                    )
                 )
                 // 提交前最終確認：若交易期間有新請求抵達則回滾整筆交易
                 ensureStillCurrent()
@@ -349,7 +449,41 @@ class MediaStoreScanner(
                 affectedIds = changed
                 MediaSyncResult.Success(visibleCount = scanned.size, accessLevel = currentAccess)
             } catch (_: SyncSupersededException) {
-                MediaSyncResult.Superseded
+                // QA-34：交易回滾保留收藏後，若仍是最新世代且發生真實失權／授權降級，立即隔離可見列
+                val latestGen = syncGeneration.get()
+                val latestAccess = runCatching { accessLevelProvider() }.getOrDefault(MediaAccessLevel.NONE)
+                if (latestGen == myGen) {
+                    val nextId = resolveNextInstanceIdLocked()
+                    when {
+                        latestAccess == MediaAccessLevel.NONE -> {
+                            affectedIds = photoDao.getMediaSyncRows().filter { it.isVisible }.map { it.mediaId }.toSet()
+                            photoDao.hideAllPhotos()
+                            photoDao.saveSyncMetadata(
+                                SyncMetadataEntity(
+                                    id = 1,
+                                    lastConfirmedAccessLevel = MediaAccessLevel.NONE.name,
+                                    nextInstanceId = nextId
+                                )
+                            )
+                            MediaSyncResult.PermissionDenied
+                        }
+                        latestAccess != currentAccess -> {
+                            affectedIds = photoDao.getMediaSyncRows().filter { it.isVisible }.map { it.mediaId }.toSet()
+                            photoDao.hideAllPhotos()
+                            photoDao.saveSyncMetadata(
+                                SyncMetadataEntity(
+                                    id = 1,
+                                    lastConfirmedAccessLevel = "",
+                                    nextInstanceId = nextId
+                                )
+                            )
+                            MediaSyncResult.Superseded
+                        }
+                        else -> MediaSyncResult.Superseded
+                    }
+                } else {
+                    MediaSyncResult.Superseded
+                }
             }
         }
 
@@ -357,6 +491,42 @@ class MediaStoreScanner(
             onVisibilityChanged?.invoke(affectedIds)
         }
         result
+    }
+
+    private suspend fun resolveNextInstanceIdLocked(): Long {
+        val metaNext = photoDao.getSyncMetadata()?.nextInstanceId ?: 1L
+        val maxRow = (photoDao.getMaxMediaInstanceId() ?: 0L) + 1L
+        return maxOf(metaNext, maxRow)
+    }
+
+    private suspend fun handleCancellationIsolation(myGen: Long) = withContext(NonCancellable) {
+        var affected: Set<Long> = emptySet()
+        var shouldNotify = false
+        commitMutex.withLock {
+            if (syncGeneration.get() == myGen) {
+                val latestAccess = runCatching { accessLevelProvider() }.getOrDefault(MediaAccessLevel.NONE)
+                if (latestAccess != MediaAccessLevel.FULL) {
+                    affected = photoDao.getMediaSyncRows().filter { it.isVisible }.map { it.mediaId }.toSet()
+                    val nextId = resolveNextInstanceIdLocked()
+                    photoDao.hideAllPhotos()
+                    photoDao.saveSyncMetadata(
+                        SyncMetadataEntity(
+                            id = 1,
+                            lastConfirmedAccessLevel = if (latestAccess == MediaAccessLevel.NONE) {
+                                MediaAccessLevel.NONE.name
+                            } else {
+                                ""
+                            },
+                            nextInstanceId = nextId
+                        )
+                    )
+                    shouldNotify = true
+                }
+            }
+        }
+        if (shouldNotify) {
+            onVisibilityChanged?.invoke(affected)
+        }
     }
 
     private suspend fun commitHideAllIfLatest(
@@ -367,13 +537,20 @@ class MediaStoreScanner(
         val applied = commitMutex.withLock {
             if (syncGeneration.get() != myGen) return@withLock false
             hiddenIds = photoDao.getMediaSyncRows().filter { it.isVisible }.map { it.mediaId }.toSet()
+            val nextId = resolveNextInstanceIdLocked()
             photoDao.hideAllPhotos()
             val savedLevel = if (returnResult == MediaSyncResult.PermissionDenied) {
                 MediaAccessLevel.NONE.name
             } else {
                 ""
             }
-            photoDao.saveSyncMetadata(SyncMetadataEntity(id = 1, lastConfirmedAccessLevel = savedLevel))
+            photoDao.saveSyncMetadata(
+                SyncMetadataEntity(
+                    id = 1,
+                    lastConfirmedAccessLevel = savedLevel,
+                    nextInstanceId = nextId
+                )
+            )
             true
         }
         if (!applied) return MediaSyncResult.Superseded
@@ -388,16 +565,17 @@ class MediaStoreScanner(
         incoming: PhotoEntity
     ): Boolean {
         val takenDiffMs = abs(incoming.dateTakenMillis - prev.dateTakenMillis)
-        if (takenDiffMs <= 60_000L || incoming.dateModifiedSeconds == prev.dateModifiedSeconds) {
+        if (takenDiffMs <= 60_000L) {
             return false
         }
         val nameChanged = incoming.displayName != prev.displayName
         val bucketChanged = incoming.bucketName != prev.bucketName
+        val sourceChanged = incoming.sourceType != prev.sourceType || incoming.isScreenshot != prev.isScreenshot
         val dimsChanged = prev.width > 0 && incoming.width > 0 &&
             (incoming.width != prev.width || incoming.height != prev.height)
         val sizeChanged = prev.fileSizeBytes > 0L && incoming.fileSizeBytes > 0L &&
             incoming.fileSizeBytes != prev.fileSizeBytes
-        return nameChanged || bucketChanged || dimsChanged || sizeChanged
+        return dimsChanged || sizeChanged || bucketChanged || sourceChanged || nameChanged
     }
 
     /** 以節省記憶體的方式解碼適合 OCR 與模型推論的縮圖並修正 EXIF 旋轉 */

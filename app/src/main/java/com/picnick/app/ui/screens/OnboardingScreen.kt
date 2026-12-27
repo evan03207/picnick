@@ -57,16 +57,28 @@ enum class OnboardingStep {
 object OnboardingPolicy {
     fun shouldAutoShowOnboarding(
         prefs: IndexingPreferences,
-        accessLevel: MediaAccessLevel
-    ): Boolean = prefs.onboardingCompletedVersion < AppPreferences.CURRENT_ONBOARDING_VERSION &&
-        !prefs.quickStartCompleted &&
-        accessLevel == MediaAccessLevel.NONE
+        accessLevel: MediaAccessLevel,
+        inActiveSession: Boolean = false
+    ): Boolean {
+        if (inActiveSession || prefs.onboardingInProgress) {
+            return prefs.onboardingCompletedVersion < AppPreferences.CURRENT_ONBOARDING_VERSION
+        }
+        return prefs.onboardingCompletedVersion < AppPreferences.CURRENT_ONBOARDING_VERSION &&
+            !prefs.quickStartCompleted &&
+            accessLevel == MediaAccessLevel.NONE
+    }
 
     fun shouldSilentlyUpgradeExistingUser(
         prefs: IndexingPreferences,
-        accessLevel: MediaAccessLevel
-    ): Boolean = prefs.onboardingCompletedVersion < AppPreferences.CURRENT_ONBOARDING_VERSION &&
-        (prefs.quickStartCompleted || accessLevel != MediaAccessLevel.NONE)
+        accessLevel: MediaAccessLevel,
+        inActiveSession: Boolean = false
+    ): Boolean {
+        if (inActiveSession || prefs.onboardingInProgress) {
+            return false
+        }
+        return prefs.onboardingCompletedVersion < AppPreferences.CURRENT_ONBOARDING_VERSION &&
+            (prefs.quickStartCompleted || accessLevel != MediaAccessLevel.NONE)
+    }
 
     fun photoPermissionsForSdk(sdkInt: Int = Build.VERSION.SDK_INT): Array<String> = when {
         sdkInt >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> arrayOf(

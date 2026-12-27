@@ -10,6 +10,7 @@ import com.picnick.app.data.local.PhotoDao
 import com.picnick.app.data.local.PhotoEntity
 import com.picnick.app.data.local.PhotoSearchRow
 import com.picnick.app.data.local.PhotoSourceType
+import com.picnick.app.data.local.PhotoVisibilityStamp
 import com.picnick.app.data.local.SmartAlbumEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -130,6 +131,8 @@ class HybridSearchEngine(
         val count: Int,
         val idSum: Long,
         val maxIndexedAt: Long,
+        val instanceIdSum: Long,
+        val versionSum: Long,
         val invalidationGen: Long,
         val idToIndex: HashMap<Long, Int>,
         val packedVectors: ShortArray
@@ -176,7 +179,9 @@ class HybridSearchEngine(
             current.invalidationGen == gen &&
             current.count == fp.count &&
             current.idSum == fp.idSum &&
-            current.maxIndexedAt == fp.maxIndexedAt
+            current.maxIndexedAt == fp.maxIndexedAt &&
+            current.instanceIdSum == fp.instanceIdSum &&
+            current.versionSum == fp.versionSum
         ) {
             return current
         }
@@ -193,7 +198,9 @@ class HybridSearchEngine(
                 latest.invalidationGen == freshGen &&
                 latest.count == freshFp.count &&
                 latest.idSum == freshFp.idSum &&
-                latest.maxIndexedAt == freshFp.maxIndexedAt
+                latest.maxIndexedAt == freshFp.maxIndexedAt &&
+                latest.instanceIdSum == freshFp.instanceIdSum &&
+                latest.versionSum == freshFp.versionSum
             ) {
                 return@withLock latest
             }
@@ -229,6 +236,8 @@ class HybridSearchEngine(
                 count = count,
                 idSum = freshFp.idSum,
                 maxIndexedAt = freshFp.maxIndexedAt,
+                instanceIdSum = freshFp.instanceIdSum,
+                versionSum = freshFp.versionSum,
                 invalidationGen = freshGen,
                 idToIndex = idToIndex,
                 packedVectors = packed
@@ -313,8 +322,11 @@ class HybridSearchEngine(
         }
 
         if (residualText.isBlank()) {
+            val rawItems = candidates.map {
+                SearchResultItem(photo = it.toLightPhotoEntity(), score = 1f, matchReason = "")
+            }
             return@withContext SearchResponse(
-                items = candidates.map { SearchResultItem(photo = it.toLightPhotoEntity(), score = 1f, matchReason = "") },
+                items = verifyVisibleStamps(rawItems),
                 parsedQuery = parsedBase,
                 highlightTerms = emptyList()
             )
@@ -333,14 +345,15 @@ class HybridSearchEngine(
                             (fastSource == PhotoSourceType.SCREENSHOT && row.isScreenshot)
                     }
                     extraChips += InferredChip(chipKey, "已直接篩選：${fastSource.label}")
+                    val rawItems = matched.map {
+                        SearchResultItem(
+                            photo = it.toLightPhotoEntity(),
+                            score = 1.0f,
+                            matchReason = fastSource.label
+                        )
+                    }
                     return@withContext SearchResponse(
-                        items = matched.map {
-                            SearchResultItem(
-                                photo = it.toLightPhotoEntity(),
-                                score = 1.0f,
-                                matchReason = fastSource.label
-                            )
-                        },
+                        items = verifyVisibleStamps(rawItems),
                         parsedQuery = parsedBase.copy(chips = parsedBase.chips + extraChips),
                         highlightTerms = emptyList()
                     )
@@ -592,22 +605,30 @@ class HybridSearchEngine(
                     .thenByDescending { it.photo.dateTakenMillis }
             )
 
-        // QA-29：回傳前再次核對最新可見性，避免在途搜尋將剛撤權的照片回填至 UI
-        val results = if (resultsRaw.isEmpty()) {
-            resultsRaw
-        } else {
-            val stillVisibleIds = HashSet<Long>(resultsRaw.size)
-            resultsRaw.map { it.photo.mediaId }.chunked(500).forEach { chunk ->
-                stillVisibleIds.addAll(photoDao.getVisibleIds(chunk))
-            }
-            resultsRaw.filter { it.photo.mediaId in stillVisibleIds }
-        }
+        // QA-35：回傳前核對最新可見性、媒體實例身分與內容版本，擋掉撤權、同秒編輯或同 ID 換圖的舊結果
+        val results = verifyVisibleStamps(resultsRaw)
 
         SearchResponse(
             items = results,
             parsedQuery = parsed,
             highlightTerms = highlightTerms
         )
+    }
+
+    private suspend fun verifyVisibleStamps(items: List<SearchResultItem>): List<SearchResultItem> {
+        if (items.isEmpty()) return items
+        val stampMap = HashMap<Long, PhotoVisibilityStamp>(items.size)
+        items.map { it.photo.mediaId }.distinct().chunked(500).forEach { chunk ->
+            for (stamp in photoDao.getVisibleStamps(chunk)) {
+                stampMap[stamp.mediaId] = stamp
+            }
+        }
+        return items.filter { item ->
+            val stamp = stampMap[item.photo.mediaId] ?: return@filter false
+            stamp.isVisible &&
+                stamp.mediaInstanceId == item.photo.mediaInstanceId &&
+                stamp.contentVersion == item.photo.contentVersion
+        }
     }
 
     private fun rememberKnownPlaces(candidates: List<PhotoSearchRow>): Set<String> {

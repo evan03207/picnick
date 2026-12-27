@@ -93,7 +93,7 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
+internal fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
     val context = LocalContext.current
     val photoPermissions = remember { OnboardingPolicy.photoPermissionsForSdk() }
     val notificationPermission = remember { OnboardingPolicy.optionalNotificationPermission() }
@@ -119,6 +119,9 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
     var permissionDeniedOnce by rememberSaveable { mutableStateOf(false) }
     var onboardingStep by rememberSaveable { mutableStateOf(OnboardingStep.PRIVACY) }
     var pendingExampleQuery by rememberSaveable { mutableStateOf<String?>(null) }
+    var activeOnboardingSession by rememberSaveable { mutableStateOf(false) }
+    var awaitingPhotoPermissionResult by remember { mutableStateOf(false) }
+    var skipNextResumeSync by remember { mutableStateOf(false) }
 
     val prefsReady by vm.prefsReady.collectAsStateWithLifecycle()
     val prefs by vm.indexingPrefs.collectAsStateWithLifecycle()
@@ -130,17 +133,27 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
     val placeResolveState by vm.placeResolveState.collectAsStateWithLifecycle()
     val failedIndexCount by vm.failedIndexCount.collectAsStateWithLifecycle()
     val embedderError by vm.embedderError.collectAsStateWithLifecycle()
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     val photoPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
+        val hadAwaiting = awaitingPhotoPermissionResult
+        awaitingPhotoPermissionResult = false
         val updated = currentAccessLevel()
         accessLevel = updated
         if (updated == MediaAccessLevel.NONE) {
             permissionDeniedOnce = true
         } else {
             permissionDeniedOnce = false
-            vm.onAccessLevelObserved(updated, quickStartLimit = Int.MAX_VALUE)
+            if (hadAwaiting && !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                skipNextResumeSync = true
+            }
+            vm.onAccessLevelObserved(
+                level = updated,
+                quickStartLimit = Int.MAX_VALUE,
+                forceResync = true
+            )
         }
     }
 
@@ -156,19 +169,34 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
         locationGranted = granted || isPermissionGranted(locationPermission)
     }
 
-    LaunchedEffect(prefsReady, accessLevel) {
-        if (prefsReady) {
-            vm.markExistingUserUpgradedIfNeeded(accessLevel)
-            if (accessLevel != MediaAccessLevel.NONE) {
-                vm.onAccessLevelObserved(accessLevel, quickStartLimit = Int.MAX_VALUE)
+    LaunchedEffect(prefsReady) {
+        if (!prefsReady) return@LaunchedEffect
+        val initialAccess = currentAccessLevel()
+        accessLevel = initialAccess
+        val shouldAutoShow = OnboardingPolicy.shouldAutoShowOnboarding(
+            prefs = prefs,
+            accessLevel = initialAccess,
+            inActiveSession = activeOnboardingSession
+        )
+        if (shouldAutoShow) {
+            if (!activeOnboardingSession) {
+                activeOnboardingSession = true
+                vm.markOnboardingSessionStarted()
             }
+        } else {
+            vm.markExistingUserUpgradedIfNeeded(initialAccess, inActiveSession = activeOnboardingSession)
+        }
+        if (initialAccess != MediaAccessLevel.NONE) {
+            vm.onAccessLevelObserved(initialAccess, quickStartLimit = Int.MAX_VALUE)
         }
     }
 
-    val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
+            if (event == Lifecycle.Event.ON_PAUSE) {
+                skipNextResumeSync = false
+            } else if (event == Lifecycle.Event.ON_RESUME) {
+                val prevUiLevel = accessLevel
                 val nowLevel = currentAccessLevel()
                 accessLevel = nowLevel
                 notificationGranted = isPermissionGranted(notificationPermission)
@@ -176,7 +204,19 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                 if (nowLevel != MediaAccessLevel.NONE) {
                     permissionDeniedOnce = false
                 }
-                vm.onAccessLevelObserved(nowLevel, quickStartLimit = 30)
+                if (awaitingPhotoPermissionResult) {
+                    return@LifecycleEventObserver
+                }
+                if (skipNextResumeSync) {
+                    skipNextResumeSync = false
+                    return@LifecycleEventObserver
+                }
+                val grantedFromNone = prevUiLevel == MediaAccessLevel.NONE && nowLevel != MediaAccessLevel.NONE
+                vm.onAccessLevelObserved(
+                    level = nowLevel,
+                    quickStartLimit = if (grantedFromNone) Int.MAX_VALUE else 30,
+                    forceResync = (nowLevel == MediaAccessLevel.PARTIAL)
+                )
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -221,7 +261,10 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                     vm.startOnboardingReplay()
                 },
                 hasMediaAccess = accessLevel != MediaAccessLevel.NONE,
-                onRequestMediaPermission = { photoPermissionLauncher.launch(photoPermissions) },
+                onRequestMediaPermission = {
+                    awaitingPhotoPermissionResult = true
+                    photoPermissionLauncher.launch(photoPermissions)
+                },
                 onOpenAppSettings = ::openAppSystemSettings
             )
         }
@@ -233,7 +276,11 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
     }
 
     val showOnboarding = replayingOnboarding ||
-        OnboardingPolicy.shouldAutoShowOnboarding(prefs, accessLevel)
+        OnboardingPolicy.shouldAutoShowOnboarding(
+            prefs = prefs,
+            accessLevel = accessLevel,
+            inActiveSession = activeOnboardingSession
+        )
 
     if (showOnboarding) {
         OnboardingScreen(
@@ -248,7 +295,10 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
             indexStats = indexStats,
             isReplay = replayingOnboarding,
             onStepChange = { onboardingStep = it },
-            onRequestPhotoPermission = { photoPermissionLauncher.launch(photoPermissions) },
+            onRequestPhotoPermission = {
+                awaitingPhotoPermissionResult = true
+                photoPermissionLauncher.launch(photoPermissions)
+            },
             onRequestNotificationPermission = {
                 notificationPermission?.let { notificationPermissionLauncher.launch(it) }
             },
@@ -259,12 +309,15 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
             onDownloadModels = vm::downloadModels,
             onTryExampleQuery = { query ->
                 pendingExampleQuery = query
+                activeOnboardingSession = false
                 if (replayingOnboarding) vm.finishOnboardingReplay() else vm.completeOnboarding()
             },
             onSkip = {
+                activeOnboardingSession = false
                 if (replayingOnboarding) vm.finishOnboardingReplay() else vm.completeOnboarding()
             },
             onComplete = {
+                activeOnboardingSession = false
                 if (replayingOnboarding) vm.finishOnboardingReplay() else vm.completeOnboarding()
             }
         )
@@ -298,7 +351,10 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Button(onClick = { photoPermissionLauncher.launch(photoPermissions) }) {
+                Button(onClick = {
+                    awaitingPhotoPermissionResult = true
+                    photoPermissionLauncher.launch(photoPermissions)
+                }) {
                     Text("授權相片存取")
                 }
                 OutlinedButton(onClick = ::openAppSystemSettings) {

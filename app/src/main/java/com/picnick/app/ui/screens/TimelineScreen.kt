@@ -70,7 +70,9 @@ import android.util.LruCache
 import coil.compose.AsyncImage
 import coil.imageLoader
 import coil.request.ImageRequest
+import coil.request.Parameters
 import com.picnick.app.data.local.TimelinePhotoRow
+import com.picnick.app.ui.MediaStoreThumbFetcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
@@ -132,6 +134,8 @@ internal object TimelineGroupCache {
         var h = 1125899906842597L
         for (p in photos) {
             h = h * 31L + p.mediaId
+            h = h * 31L + p.mediaInstanceId
+            h = h * 31L + p.contentVersion
             h = h * 31L + p.dateTakenMillis
             h = h * 31L + (if (p.isFavorite) 1L else 0L)
         }
@@ -276,7 +280,13 @@ fun TimelineScreen(
                 val req = ImageRequest.Builder(context)
                     .data(row.contentUri)
                     .size(UNIFIED_THUMB_PX)
-                    .memoryCacheKey("thumb_${UNIFIED_THUMB_PX}_${row.mediaId}")
+                    .memoryCacheKey(MediaStoreThumbFetcher.memoryKey(UNIFIED_THUMB_PX, row.mediaId, row.mediaInstanceId, row.contentVersion))
+                    .parameters(
+                        Parameters.Builder()
+                            .set(MediaStoreThumbFetcher.PARAM_INSTANCE_ID, row.mediaInstanceId)
+                            .set(MediaStoreThumbFetcher.PARAM_CONTENT_VERSION, row.contentVersion)
+                            .build()
+                    )
                     .crossfade(false)
                     .build()
                 imageLoader.enqueue(req)
@@ -529,11 +539,30 @@ fun TimelineScreen(
                         val isSingleColumn = activeColumns == 1
                         // 2..8 欄統一固定 256px 縮圖鍵值，切欄數命中同一份記憶體快取；1 欄大圖用 800px
                         val targetPx = if (isSingleColumn) DETAIL_THUMB_PX else UNIFIED_THUMB_PX
-                        val request = remember(photo.mediaId, photo.contentUri, targetPx) {
+                        val request = remember(
+                            photo.mediaId,
+                            photo.mediaInstanceId,
+                            photo.contentVersion,
+                            photo.contentUri,
+                            targetPx
+                        ) {
                             ImageRequest.Builder(context)
                                 .data(photo.contentUri)
                                 .size(targetPx)
-                                .memoryCacheKey("thumb_${targetPx}_${photo.mediaId}")
+                                .memoryCacheKey(
+                                    MediaStoreThumbFetcher.memoryKey(
+                                        targetPx,
+                                        photo.mediaId,
+                                        photo.mediaInstanceId,
+                                        photo.contentVersion
+                                    )
+                                )
+                                .parameters(
+                                    Parameters.Builder()
+                                        .set(MediaStoreThumbFetcher.PARAM_INSTANCE_ID, photo.mediaInstanceId)
+                                        .set(MediaStoreThumbFetcher.PARAM_CONTENT_VERSION, photo.contentVersion)
+                                        .build()
+                                )
                                 .crossfade(false)
                                 .build()
                         }

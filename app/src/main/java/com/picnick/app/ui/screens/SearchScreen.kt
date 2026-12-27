@@ -107,7 +107,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import coil.request.Parameters
 import com.picnick.app.ai.DefaultCategories
+import com.picnick.app.ui.MediaStoreThumbFetcher
 import com.picnick.app.ai.ModelDownloadState
 import com.picnick.app.data.geo.PlaceNameLocalizer
 import com.picnick.app.data.local.BucketCount
@@ -1036,11 +1038,29 @@ fun SearchScreen(
                     modifier = Modifier.fillMaxSize()
                 ) {
                     items(state.results, key = { it.photo.mediaId }) { item ->
-                        val thumbReq = remember(item.photo.mediaId, item.photo.contentUri) {
+                        val thumbReq = remember(
+                            item.photo.mediaId,
+                            item.photo.mediaInstanceId,
+                            item.photo.contentVersion,
+                            item.photo.contentUri
+                        ) {
                             ImageRequest.Builder(context)
                                 .data(item.photo.contentUri)
                                 .size(256)
-                                .memoryCacheKey("thumb_256_${item.photo.mediaId}")
+                                .memoryCacheKey(
+                                    MediaStoreThumbFetcher.memoryKey(
+                                        256,
+                                        item.photo.mediaId,
+                                        item.photo.mediaInstanceId,
+                                        item.photo.contentVersion
+                                    )
+                                )
+                                .parameters(
+                                    Parameters.Builder()
+                                        .set(MediaStoreThumbFetcher.PARAM_INSTANCE_ID, item.photo.mediaInstanceId)
+                                        .set(MediaStoreThumbFetcher.PARAM_CONTENT_VERSION, item.photo.contentVersion)
+                                        .build()
+                                )
                                 .crossfade(false)
                                 .build()
                         }

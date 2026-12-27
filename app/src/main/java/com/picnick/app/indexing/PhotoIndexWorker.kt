@@ -92,7 +92,12 @@ class PhotoIndexWorker(
                 try {
                     val bitmap = container.mediaStoreScanner.decodeSampledBitmap(photo.contentUri)
                     if (bitmap == null) {
-                        container.photoDao.incrementIndexErrorGuarded(photo.mediaId, photo.dateModifiedSeconds, photo.contentVersion)
+                        container.photoDao.incrementIndexErrorGuarded(
+                            mediaId = photo.mediaId,
+                            expectedDateModifiedSeconds = photo.dateModifiedSeconds,
+                            expectedContentVersion = photo.contentVersion,
+                            expectedMediaInstanceId = photo.mediaInstanceId
+                        )
                         continue
                     }
 
@@ -120,6 +125,7 @@ class PhotoIndexWorker(
                         mediaId = photo.mediaId,
                         expectedDateModifiedSeconds = photo.dateModifiedSeconds,
                         expectedContentVersion = photo.contentVersion,
+                        expectedMediaInstanceId = photo.mediaInstanceId,
                         ocrText = ocrText,
                         ocrSearchTokens = ocrSearchTokens,
                         ocrBoxesJson = ocrResult.boxesJson,
@@ -147,7 +153,12 @@ class PhotoIndexWorker(
                         }
                     }
                 } catch (_: Throwable) {
-                    container.photoDao.incrementIndexErrorGuarded(photo.mediaId, photo.dateModifiedSeconds, photo.contentVersion)
+                    container.photoDao.incrementIndexErrorGuarded(
+                        mediaId = photo.mediaId,
+                        expectedDateModifiedSeconds = photo.dateModifiedSeconds,
+                        expectedContentVersion = photo.contentVersion,
+                        expectedMediaInstanceId = photo.mediaInstanceId
+                    )
                 }
             }
         }
@@ -168,7 +179,12 @@ class PhotoIndexWorker(
                             maxDimension = container.embedder.config.imageSize * 2
                         )
                         if (bitmap == null) {
-                            container.photoDao.incrementIndexErrorGuarded(photo.mediaId, photo.dateModifiedSeconds, photo.contentVersion)
+                            container.photoDao.incrementIndexErrorGuarded(
+                                mediaId = photo.mediaId,
+                                expectedDateModifiedSeconds = photo.dateModifiedSeconds,
+                                expectedContentVersion = photo.contentVersion,
+                                expectedMediaInstanceId = photo.mediaInstanceId
+                            )
                             continue
                         }
                         val rawEmbedding = container.embedder.encodeImage(bitmap)
@@ -184,6 +200,7 @@ class PhotoIndexWorker(
                                 mediaId = photo.mediaId,
                                 expectedDateModifiedSeconds = photo.dateModifiedSeconds,
                                 expectedContentVersion = photo.contentVersion,
+                                expectedMediaInstanceId = photo.mediaInstanceId,
                                 embedding = encoded,
                                 embeddingVersion = modelVersion,
                                 categoryKey = categoryPair?.first,
@@ -191,11 +208,21 @@ class PhotoIndexWorker(
                             )
                             if (updated > 0) wroteEmbeddings = true
                         } else {
-                            container.photoDao.incrementIndexErrorGuarded(photo.mediaId, photo.dateModifiedSeconds, photo.contentVersion)
+                            container.photoDao.incrementIndexErrorGuarded(
+                                mediaId = photo.mediaId,
+                                expectedDateModifiedSeconds = photo.dateModifiedSeconds,
+                                expectedContentVersion = photo.contentVersion,
+                                expectedMediaInstanceId = photo.mediaInstanceId
+                            )
                         }
                         processed++
                     } catch (_: Throwable) {
-                        container.photoDao.incrementIndexErrorGuarded(photo.mediaId, photo.dateModifiedSeconds, photo.contentVersion)
+                        container.photoDao.incrementIndexErrorGuarded(
+                            mediaId = photo.mediaId,
+                            expectedDateModifiedSeconds = photo.dateModifiedSeconds,
+                            expectedContentVersion = photo.contentVersion,
+                            expectedMediaInstanceId = photo.mediaInstanceId
+                        )
                     }
                 }
             }
@@ -218,7 +245,12 @@ class PhotoIndexWorker(
                         maxDimension = 512
                     )
                     if (bitmap == null) {
-                        container.photoDao.incrementIndexErrorGuarded(photo.mediaId, photo.dateModifiedSeconds, photo.contentVersion)
+                        container.photoDao.incrementIndexErrorGuarded(
+                            mediaId = photo.mediaId,
+                            expectedDateModifiedSeconds = photo.dateModifiedSeconds,
+                            expectedContentVersion = photo.contentVersion,
+                            expectedMediaInstanceId = photo.mediaInstanceId
+                        )
                         continue
                     }
                     val fqResult = runCatching {
@@ -230,6 +262,7 @@ class PhotoIndexWorker(
                         mediaId = photo.mediaId,
                         expectedDateModifiedSeconds = photo.dateModifiedSeconds,
                         expectedContentVersion = photo.contentVersion,
+                        expectedMediaInstanceId = photo.mediaInstanceId,
                         faceCount = fqResult.faceCount,
                         blurScore = fqResult.blurScore,
                         qualityScore = fqResult.qualityScore
@@ -242,7 +275,12 @@ class PhotoIndexWorker(
                         }
                     }
                 } catch (_: Throwable) {
-                    container.photoDao.incrementIndexErrorGuarded(photo.mediaId, photo.dateModifiedSeconds, photo.contentVersion)
+                    container.photoDao.incrementIndexErrorGuarded(
+                        mediaId = photo.mediaId,
+                        expectedDateModifiedSeconds = photo.dateModifiedSeconds,
+                        expectedContentVersion = photo.contentVersion,
+                        expectedMediaInstanceId = photo.mediaInstanceId
+                    )
                 }
             }
         }

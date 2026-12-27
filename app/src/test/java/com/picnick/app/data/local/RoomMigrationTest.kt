@@ -150,26 +150,32 @@ class RoomMigrationTest {
         helper.close()
 
         val roomDb = Room.databaseBuilder(context, PicnickDatabase::class.java, dbName)
-            .addMigrations(PicnickDatabase.MIGRATION_7_8, PicnickDatabase.MIGRATION_8_9, PicnickDatabase.MIGRATION_9_10)
+            .addMigrations(
+                PicnickDatabase.MIGRATION_7_8,
+                PicnickDatabase.MIGRATION_8_9,
+                PicnickDatabase.MIGRATION_9_10,
+                PicnickDatabase.MIGRATION_10_11
+            )
             .allowMainThreadQueries()
             .build()
 
         try {
             val writableDb = roomDb.openHelper.writableDatabase
-            assertEquals(10, writableDb.version)
+            assertEquals(11, writableDb.version)
 
-            val expectedHash = loadSchema(10).getJSONObject("database").getString("identityHash")
+            val expectedHash = loadSchema(11).getJSONObject("database").getString("identityHash")
             writableDb.query("SELECT identity_hash FROM room_master_table WHERE id = 42").use { cursor ->
                 assertTrue(cursor.moveToFirst())
                 assertEquals(expectedHash, cursor.getString(0))
             }
 
-            assertEquals(extractPhotoIndexNames(loadSchema(10)), queryPhotoIndexNames(writableDb))
+            assertEquals(extractPhotoIndexNames(loadSchema(11)), queryPhotoIndexNames(writableDb))
 
             val photo = roomDb.photoDao().getPhoto(1L)
             assertNotNull(photo)
             assertTrue(photo!!.isVisible)
             assertEquals(1L, photo.contentVersion)
+            assertEquals(1L, photo.mediaInstanceId)
             assertEquals(0L, photo.fileSizeBytes)
             assertNull(photo.manualCategoryKey)
             assertEquals(-1, photo.faceCount)
@@ -177,6 +183,9 @@ class RoomMigrationTest {
             assertEquals(-1f, photo.blurScore, 0.0001f)
             assertTrue(photo.isFavorite)
             assertEquals("travel", photo.effectiveCategoryKey)
+            val syncMeta = roomDb.photoDao().getSyncMetadata()
+            assertNotNull(syncMeta)
+            assertTrue(syncMeta!!.nextInstanceId > (roomDb.photoDao().getMaxMediaInstanceId() ?: 0L))
 
             val album = roomDb.smartAlbumDao().getById(10L)
             assertNotNull(album)
@@ -212,22 +221,23 @@ class RoomMigrationTest {
                 PicnickDatabase.MIGRATION_6_7,
                 PicnickDatabase.MIGRATION_7_8,
                 PicnickDatabase.MIGRATION_8_9,
-                PicnickDatabase.MIGRATION_9_10
+                PicnickDatabase.MIGRATION_9_10,
+                PicnickDatabase.MIGRATION_10_11
             )
             .allowMainThreadQueries()
             .build()
 
         try {
             val writableDb = roomDb.openHelper.writableDatabase
-            assertEquals(10, writableDb.version)
+            assertEquals(11, writableDb.version)
 
-            val expectedHash = loadSchema(10).getJSONObject("database").getString("identityHash")
+            val expectedHash = loadSchema(11).getJSONObject("database").getString("identityHash")
             writableDb.query("SELECT identity_hash FROM room_master_table WHERE id = 42").use { cursor ->
                 assertTrue(cursor.moveToFirst())
                 assertEquals(expectedHash, cursor.getString(0))
             }
 
-            assertEquals(extractPhotoIndexNames(loadSchema(10)), queryPhotoIndexNames(writableDb))
+            assertEquals(extractPhotoIndexNames(loadSchema(11)), queryPhotoIndexNames(writableDb))
 
             val camera = roomDb.photoDao().getPhoto(1L)
             val line = roomDb.photoDao().getPhoto(2L)
@@ -243,6 +253,10 @@ class RoomMigrationTest {
             assertTrue(line!!.isVisible)
             assertTrue(download!!.isVisible)
             assertTrue(screenshot!!.isVisible)
+            assertEquals(setOf(1L, 2L, 3L, 4L), setOf(camera.mediaInstanceId, line.mediaInstanceId, download.mediaInstanceId, screenshot.mediaInstanceId))
+            val syncMeta = roomDb.photoDao().getSyncMetadata()
+            assertNotNull(syncMeta)
+            assertEquals(5L, syncMeta!!.nextInstanceId)
             assertEquals(PhotoSourceType.CAMERA.key, camera.sourceType)
             assertEquals(PhotoSourceType.DOWNLOADED.key, line.sourceType)
             assertEquals(PhotoSourceType.DOWNLOADED.key, download.sourceType)
@@ -329,6 +343,227 @@ class RoomMigrationTest {
             }
         } finally {
             helper.close()
+        }
+    }
+
+    @Test
+    fun migration10To11_directMigratePreservesDataAndAssignsUniqueIdentities() = runTest {
+        val directDbName = "picnick_direct_10to11_test.db"
+        val roomDbName = "picnick_room_10to11_test.db"
+        createdDbNames += directDbName
+        createdDbNames += roomDbName
+        context.deleteDatabase(directDbName)
+        context.deleteDatabase(roomDbName)
+
+        val directHelper = createV10Helper(directDbName)
+        try {
+            val db = directHelper.writableDatabase
+            seedV10Rows(db)
+
+            PicnickDatabase.MIGRATION_10_11.migrate(db)
+
+            val expectedIndexNames = extractPhotoIndexNames(loadSchema(11))
+            assertEquals(expectedIndexNames, queryPhotoIndexNames(db))
+
+            val assignedIds = mutableListOf<Long>()
+            db.query("SELECT mediaId, mediaInstanceId FROM photos ORDER BY mediaId ASC").use { cursor ->
+                while (cursor.moveToNext()) {
+                    assignedIds += cursor.getLong(1)
+                }
+            }
+            assertEquals(3, assignedIds.size)
+            assertEquals(3, assignedIds.toSet().size)
+            assertTrue(assignedIds.all { it >= 1L })
+
+            db.query("SELECT lastConfirmedAccessLevel, nextInstanceId FROM sync_metadata WHERE id = 1").use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals("FULL", cursor.getString(0))
+                val nextId = cursor.getLong(1)
+                assertTrue(nextId > assignedIds.max())
+            }
+        } finally {
+            directHelper.close()
+        }
+
+        // Seed a fresh v10 DB and let Room execute MIGRATION_10_11 + schema 11 validation + lossless DAO verification
+        val roomSeedHelper = createV10Helper(roomDbName)
+        seedV10Rows(roomSeedHelper.writableDatabase)
+        roomSeedHelper.close()
+
+        val roomDb = Room.databaseBuilder(context, PicnickDatabase::class.java, roomDbName)
+            .addMigrations(PicnickDatabase.MIGRATION_10_11)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val writableDb = roomDb.openHelper.writableDatabase
+            assertEquals(11, writableDb.version)
+            val expectedHash = loadSchema(11).getJSONObject("database").getString("identityHash")
+            writableDb.query("SELECT identity_hash FROM room_master_table WHERE id = 42").use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals(expectedHash, cursor.getString(0))
+            }
+
+            val p1 = roomDb.photoDao().getPhoto(1L)!!
+            val p5 = roomDb.photoDao().getPhoto(5L)!!
+            val p12 = roomDb.photoDao().getPhotoAnyVisibility(12L)!!
+            assertEquals(setOf(p1.mediaInstanceId, p5.mediaInstanceId, p12.mediaInstanceId).size, 3)
+
+            assertTrue(p1.isFavorite)
+            assertEquals("food", p1.manualCategoryKey)
+            assertEquals("發票明細", p1.ocrText)
+            assertEquals(2, p1.embeddingVersion)
+            assertNotNull(p1.embedding)
+            val decodedVec = EmbeddingCodec.decode(p1.embedding!!)
+            assertEquals(4, decodedVec.size)
+            assertTrue(decodedVec[0] > 0.9f)
+
+            assertEquals("travel", p5.manualCategoryKey)
+            assertEquals(3L, p5.contentVersion)
+            assertFalse(p12.isVisible)
+            assertTrue(p12.isFavorite)
+
+            val album = roomDb.smartAlbumDao().getById(20L)!!
+            assertEquals("美食相簿", album.title)
+            assertTrue(album.onlyFavorites)
+            assertEquals("food", album.categoryFilter)
+
+            val event = roomDb.eventLabelDao().getByKey("ev_keep")!!
+            assertEquals("宜蘭行", event.customTitle)
+            assertEquals("content://media/5", event.coverUri)
+
+            val syncMeta = roomDb.photoDao().getSyncMetadata()!!
+            assertEquals("FULL", syncMeta.lastConfirmedAccessLevel)
+            assertTrue(syncMeta.nextInstanceId > maxOf(p1.mediaInstanceId, p5.mediaInstanceId, p12.mediaInstanceId))
+        } finally {
+            roomDb.close()
+        }
+    }
+
+    @Test
+    fun migration3To11_chainedMigrationPreservesDataAndMatchesSchema11() = runTest {
+        val dbName = "picnick_room_3to11_test.db"
+        createdDbNames += dbName
+        context.deleteDatabase(dbName)
+
+        val config = SupportSQLiteOpenHelper.Configuration.builder(context)
+            .name(dbName)
+            .callback(object : SupportSQLiteOpenHelper.Callback(3) {
+                override fun onCreate(db: SupportSQLiteDatabase) {
+                    db.execSQL(
+                        """
+                        CREATE TABLE IF NOT EXISTS `photos` (
+                            `mediaId` INTEGER NOT NULL,
+                            `contentUri` TEXT NOT NULL,
+                            `displayName` TEXT NOT NULL,
+                            `bucketName` TEXT NOT NULL,
+                            `dateTakenMillis` INTEGER NOT NULL,
+                            `dateModifiedSeconds` INTEGER NOT NULL,
+                            `width` INTEGER NOT NULL,
+                            `height` INTEGER NOT NULL,
+                            `isScreenshot` INTEGER NOT NULL,
+                            `isFavorite` INTEGER NOT NULL,
+                            `latitude` REAL,
+                            `longitude` REAL,
+                            `cityName` TEXT,
+                            `countryName` TEXT,
+                            `ocrText` TEXT NOT NULL,
+                            `ocrSearchTokens` TEXT NOT NULL,
+                            `ocrBoxesJson` TEXT NOT NULL,
+                            `categoryKey` TEXT,
+                            `categoryScore` REAL NOT NULL,
+                            `embedding` BLOB,
+                            `embeddingVersion` INTEGER NOT NULL,
+                            `indexedAtMillis` INTEGER NOT NULL,
+                            `indexErrorCount` INTEGER NOT NULL,
+                            PRIMARY KEY(`mediaId`)
+                        )
+                        """.trimIndent()
+                    )
+                    db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS `photos_fts` USING FTS4(ocrText)")
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_photos_dateTakenMillis` ON `photos` (`dateTakenMillis`)")
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_photos_bucketName` ON `photos` (`bucketName`)")
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_photos_categoryKey` ON `photos` (`categoryKey`)")
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_photos_indexedAtMillis` ON `photos` (`indexedAtMillis`)")
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_photos_embeddingVersion` ON `photos` (`embeddingVersion`)")
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_photos_cityName` ON `photos` (`cityName`)")
+                    db.execSQL(
+                        """
+                        CREATE TABLE IF NOT EXISTS `smart_albums` (
+                            `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                            `title` TEXT NOT NULL,
+                            `queryText` TEXT NOT NULL,
+                            `onlyScreenshots` INTEGER NOT NULL,
+                            `onlyWithText` INTEGER NOT NULL,
+                            `cityFilter` TEXT,
+                            `minSimilarity` REAL NOT NULL,
+                            `createdAtMillis` INTEGER NOT NULL
+                        )
+                        """.trimIndent()
+                    )
+                    db.execSQL(
+                        """
+                        CREATE TABLE IF NOT EXISTS `recent_searches` (
+                            `query` TEXT NOT NULL,
+                            `updatedAtMillis` INTEGER NOT NULL,
+                            PRIMARY KEY(`query`)
+                        )
+                        """.trimIndent()
+                    )
+                    db.execSQL(
+                        """
+                        INSERT INTO photos (
+                            mediaId, contentUri, displayName, bucketName, dateTakenMillis, dateModifiedSeconds,
+                            width, height, isScreenshot, isFavorite, latitude, longitude, cityName, countryName,
+                            ocrText, ocrSearchTokens, ocrBoxesJson, categoryKey, categoryScore, embedding,
+                            embeddingVersion, indexedAtMillis, indexErrorCount
+                        ) VALUES
+                        (10, 'content://media/10', 'IMG_10.jpg', 'Camera', 1700000001000, 200, 4000, 3000, 0, 1, NULL, NULL, '台北', '台灣', '發票', '發票', '', 'food', 0.9, NULL, 1, 1000, 0)
+                        """.trimIndent()
+                    )
+                    db.execSQL("INSERT INTO smart_albums (id, title, queryText, onlyScreenshots, onlyWithText, cityFilter, minSimilarity, createdAtMillis) VALUES (1, 'V3Album', '發票', 1, 1, NULL, 0.28, 1000)")
+                    db.execSQL("INSERT INTO recent_searches (query, updatedAtMillis) VALUES ('台北', 1000)")
+                }
+
+                override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+            })
+            .build()
+        val helper = FrameworkSQLiteOpenHelperFactory().create(config)
+        helper.writableDatabase
+        helper.close()
+
+        val roomDb = Room.databaseBuilder(context, PicnickDatabase::class.java, dbName)
+            .addMigrations(
+                PicnickDatabase.MIGRATION_3_4,
+                PicnickDatabase.MIGRATION_4_5,
+                PicnickDatabase.MIGRATION_5_6,
+                PicnickDatabase.MIGRATION_6_7,
+                PicnickDatabase.MIGRATION_7_8,
+                PicnickDatabase.MIGRATION_8_9,
+                PicnickDatabase.MIGRATION_9_10,
+                PicnickDatabase.MIGRATION_10_11
+            )
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val writableDb = roomDb.openHelper.writableDatabase
+            assertEquals(11, writableDb.version)
+            val expectedHash = loadSchema(11).getJSONObject("database").getString("identityHash")
+            writableDb.query("SELECT identity_hash FROM room_master_table WHERE id = 42").use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals(expectedHash, cursor.getString(0))
+            }
+            assertEquals(extractPhotoIndexNames(loadSchema(11)), queryPhotoIndexNames(writableDb))
+
+            val p10 = roomDb.photoDao().getPhoto(10L)!!
+            assertTrue(p10.isFavorite)
+            assertTrue(p10.isVisible)
+            assertEquals(1L, p10.mediaInstanceId)
+            assertEquals(1L, p10.contentVersion)
+            assertEquals("V3Album", roomDb.smartAlbumDao().getById(1L)?.title)
+            val syncMeta = roomDb.photoDao().getSyncMetadata()!!
+            assertEquals(2L, syncMeta.nextInstanceId)
+        } finally {
+            roomDb.close()
         }
     }
 
@@ -601,8 +836,162 @@ class RoomMigrationTest {
         }
     }
 
+    private fun createV10Helper(dbName: String): SupportSQLiteOpenHelper {
+        val config = SupportSQLiteOpenHelper.Configuration.builder(context)
+            .name(dbName)
+            .callback(object : SupportSQLiteOpenHelper.Callback(10) {
+                override fun onCreate(db: SupportSQLiteDatabase) {
+                    db.execSQL(
+                        """
+                        CREATE TABLE IF NOT EXISTS `photos` (
+                            `mediaId` INTEGER NOT NULL,
+                            `contentUri` TEXT NOT NULL,
+                            `displayName` TEXT NOT NULL,
+                            `bucketName` TEXT NOT NULL,
+                            `dateTakenMillis` INTEGER NOT NULL,
+                            `dateModifiedSeconds` INTEGER NOT NULL,
+                            `width` INTEGER NOT NULL,
+                            `height` INTEGER NOT NULL,
+                            `isScreenshot` INTEGER NOT NULL,
+                            `isFavorite` INTEGER NOT NULL,
+                            `latitude` REAL,
+                            `longitude` REAL,
+                            `cityName` TEXT,
+                            `countryName` TEXT,
+                            `ocrText` TEXT NOT NULL,
+                            `ocrSearchTokens` TEXT NOT NULL,
+                            `ocrBoxesJson` TEXT NOT NULL,
+                            `categoryKey` TEXT,
+                            `categoryScore` REAL NOT NULL,
+                            `embedding` BLOB,
+                            `embeddingVersion` INTEGER NOT NULL,
+                            `indexedAtMillis` INTEGER NOT NULL,
+                            `indexErrorCount` INTEGER NOT NULL,
+                            `sourceType` TEXT NOT NULL,
+                            `fileSizeBytes` INTEGER NOT NULL,
+                            `manualCategoryKey` TEXT,
+                            `faceCount` INTEGER NOT NULL,
+                            `qualityScore` REAL NOT NULL,
+                            `blurScore` REAL NOT NULL,
+                            `isVisible` INTEGER NOT NULL,
+                            `contentVersion` INTEGER NOT NULL,
+                            PRIMARY KEY(`mediaId`)
+                        )
+                        """.trimIndent()
+                    )
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_photos_dateTakenMillis` ON `photos` (`dateTakenMillis`)")
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_photos_bucketName` ON `photos` (`bucketName`)")
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_photos_categoryKey` ON `photos` (`categoryKey`)")
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_photos_indexedAtMillis` ON `photos` (`indexedAtMillis`)")
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_photos_embeddingVersion` ON `photos` (`embeddingVersion`)")
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_photos_cityName` ON `photos` (`cityName`)")
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_photos_sourceType` ON `photos` (`sourceType`)")
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_photos_isFavorite` ON `photos` (`isFavorite`)")
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_photos_manualCategoryKey` ON `photos` (`manualCategoryKey`)")
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_photos_isVisible` ON `photos` (`isVisible`)")
+
+                    db.execSQL(
+                        """
+                        CREATE TABLE IF NOT EXISTS `smart_albums` (
+                            `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                            `title` TEXT NOT NULL,
+                            `queryText` TEXT NOT NULL,
+                            `onlyScreenshots` INTEGER NOT NULL,
+                            `onlyWithText` INTEGER NOT NULL,
+                            `cityFilter` TEXT,
+                            `scopeName` TEXT NOT NULL,
+                            `bucketFilter` TEXT,
+                            `minSimilarity` REAL NOT NULL,
+                            `createdAtMillis` INTEGER NOT NULL,
+                            `sourceFilter` TEXT,
+                            `onlyFavorites` INTEGER NOT NULL,
+                            `categoryFilter` TEXT
+                        )
+                        """.trimIndent()
+                    )
+                    db.execSQL(
+                        """
+                        CREATE TABLE IF NOT EXISTS `recent_searches` (
+                            `query` TEXT NOT NULL,
+                            `updatedAtMillis` INTEGER NOT NULL,
+                            PRIMARY KEY(`query`)
+                        )
+                        """.trimIndent()
+                    )
+                    db.execSQL(
+                        """
+                        CREATE TABLE IF NOT EXISTS `event_labels` (
+                            `eventKey` TEXT NOT NULL,
+                            `customTitle` TEXT NOT NULL,
+                            `startMillis` INTEGER NOT NULL,
+                            `endMillis` INTEGER NOT NULL,
+                            `updatedAtMillis` INTEGER NOT NULL,
+                            `coverUri` TEXT,
+                            PRIMARY KEY(`eventKey`)
+                        )
+                        """.trimIndent()
+                    )
+                    db.execSQL(
+                        """
+                        CREATE TABLE IF NOT EXISTS `clutter_dismissals` (
+                            `mediaId` INTEGER NOT NULL,
+                            `reasonKey` TEXT NOT NULL,
+                            `dismissedAtMillis` INTEGER NOT NULL,
+                            PRIMARY KEY(`mediaId`)
+                        )
+                        """.trimIndent()
+                    )
+                    db.execSQL(
+                        """
+                        CREATE TABLE IF NOT EXISTS `sync_metadata` (
+                            `id` INTEGER NOT NULL,
+                            `lastConfirmedAccessLevel` TEXT NOT NULL,
+                            PRIMARY KEY(`id`)
+                        )
+                        """.trimIndent()
+                    )
+                }
+
+                override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+            })
+            .build()
+        return FrameworkSQLiteOpenHelperFactory().create(config)
+    }
+
+    private fun seedV10Rows(db: SupportSQLiteDatabase) {
+        val vecBlob = EmbeddingCodec.encode(floatArrayOf(1f, 0f, 0f, 0f))
+        db.execSQL(
+            """
+            INSERT INTO photos (
+                mediaId, contentUri, displayName, bucketName, dateTakenMillis, dateModifiedSeconds,
+                width, height, isScreenshot, isFavorite, latitude, longitude, cityName, countryName,
+                ocrText, ocrSearchTokens, ocrBoxesJson, categoryKey, categoryScore, embedding,
+                embeddingVersion, indexedAtMillis, indexErrorCount, sourceType, fileSizeBytes,
+                manualCategoryKey, faceCount, qualityScore, blurScore, isVisible, contentVersion
+            ) VALUES
+            (1, 'content://media/1', 'IMG_1.jpg', 'Camera', 1700000001000, 200, 4000, 3000, 0, 1, 25.03, 121.56, '台北市', '台灣', '發票明細', '發票明細', '[]', 'food', 0.9, ?, 2, 1700000100000, 0, 'camera', 120000, 'food', 1, 0.85, 0.8, 1, 1),
+            (5, 'content://media/5', 'IMG_5.jpg', 'Camera', 1700000005000, 205, 3000, 4000, 0, 0, NULL, NULL, '宜蘭縣', '台灣', '', '', '', 'travel', 0.8, NULL, 0, 1700000105000, 0, 'camera', 98000, 'travel', 0, 0.7, 0.7, 1, 3),
+            (12, 'content://media/12', 'IMG_12.jpg', 'Screenshots', 1700000012000, 210, 1080, 1920, 1, 1, NULL, NULL, NULL, NULL, '隱藏截圖', '隱藏截圖', '', 'screenshot', 1.0, NULL, 0, 1700000112000, 0, 'screenshot', 54000, NULL, -1, 0.0, -1.0, 0, 2)
+            """.trimIndent(),
+            arrayOf(vecBlob)
+        )
+        db.execSQL(
+            """
+            INSERT INTO smart_albums (
+                id, title, queryText, onlyScreenshots, onlyWithText, cityFilter,
+                scopeName, bucketFilter, minSimilarity, createdAtMillis, sourceFilter, onlyFavorites, categoryFilter
+            ) VALUES
+            (20, '美食相簿', '拉麵', 0, 0, '台北市', 'ALL', 'Camera', 0.28, 1700000000000, 'camera', 1, 'food')
+            """.trimIndent()
+        )
+        db.execSQL(
+            "INSERT INTO event_labels (eventKey, customTitle, startMillis, endMillis, updatedAtMillis, coverUri) VALUES ('ev_keep', '宜蘭行', 1700000000000, 1700086400000, 1700000000000, 'content://media/5')"
+        )
+        db.execSQL("INSERT INTO sync_metadata (id, lastConfirmedAccessLevel) VALUES (1, 'FULL')")
+    }
+
     private fun loadSchema(version: Int): JSONObject {
-        val relativePath = "com.picnick.app.data.local.PicnickDatabase/$version.json"
+        val relativePath = "${PicnickDatabase::class.java.canonicalName}/$version.json"
         val schemaFile = listOf(
             File("schemas/$relativePath"),
             File("app/schemas/$relativePath")

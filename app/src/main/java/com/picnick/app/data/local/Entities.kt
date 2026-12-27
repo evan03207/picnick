@@ -71,7 +71,9 @@ data class PhotoEntity(
     /** 是否在目前系統相片授權範圍內可見（縮小授權時改為 0，不刪除使用者標記） */
     val isVisible: Boolean = true,
     /** 單調遞增的內容版本號（偵測到同秒覆寫／大小或尺寸變化／時間異動時原子 +1） */
-    val contentVersion: Long = 1L
+    val contentVersion: Long = 1L,
+    /** 跨刪除重建絕不重用的單調遞增實例身分（防止同 mediaId + 同秒刪除再插入時舊工作寫回） */
+    val mediaInstanceId: Long = 1L
 ) {
     val effectiveCategoryKey: String?
         get() = manualCategoryKey ?: categoryKey
@@ -96,6 +98,7 @@ data class PhotoEntity(
             blurScore == other.blurScore &&
             isVisible == other.isVisible &&
             contentVersion == other.contentVersion &&
+            mediaInstanceId == other.mediaInstanceId &&
             ocrText == other.ocrText &&
             ocrSearchTokens == other.ocrSearchTokens &&
             ocrBoxesJson == other.ocrBoxesJson
@@ -147,5 +150,6 @@ data class ClutterDismissalEntity(
 @Entity(tableName = "sync_metadata")
 data class SyncMetadataEntity(
     @PrimaryKey val id: Int = 1,
-    val lastConfirmedAccessLevel: String = ""
+    val lastConfirmedAccessLevel: String = "",
+    val nextInstanceId: Long = 1L
 )

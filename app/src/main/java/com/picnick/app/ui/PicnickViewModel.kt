@@ -104,8 +104,8 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     val recentSearches: StateFlow<List<RecentSearchEntity>> = container.recentSearchDao.observeRecent()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
-    val indexingPrefs: StateFlow<IndexingPreferences> = container.preferences.preferences
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), IndexingPreferences())
+    private val _indexingPrefs = MutableStateFlow(IndexingPreferences())
+    val indexingPrefs: StateFlow<IndexingPreferences> = _indexingPrefs.asStateFlow()
 
     private val _prefsReady = MutableStateFlow(false)
     val prefsReady: StateFlow<Boolean> = _prefsReady.asStateFlow()
@@ -163,6 +163,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
                 if (prevLexicon != null && prevLexicon != prefs.enableVisualConceptLexicon) {
                     container.embedder.clearTextCache()
                 }
+                _indexingPrefs.value = prefs
                 _prefsReady.value = true
             }
         }
@@ -194,7 +195,8 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
      */
     fun onAccessLevelObserved(
         level: MediaAccessLevel,
-        quickStartLimit: Int = 30
+        quickStartLimit: Int = 30,
+        forceResync: Boolean = false
     ) {
         val now = System.currentTimeMillis()
         val prevLevel = lastObservedAccessLevel
@@ -221,19 +223,38 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
 
         val levelChanged = prevLevel != level
         val needsWiderEnqueue = quickStartLimit > lastQuickStartLimitEnqueued
-        val recentlySynced = !levelChanged && !needsWiderEnqueue &&
+        val recentlySynced = !forceResync && !levelChanged && !needsWiderEnqueue &&
             (now - lastSyncStartedAtMillis) < 2_500L
-        if (recentlySynced || (accessSyncJob?.isActive == true && !levelChanged)) {
+        if (recentlySynced || (!forceResync && accessSyncJob?.isActive == true && !levelChanged)) {
             return
         }
 
         lastObservedAccessLevel = level
         lastSyncStartedAtMillis = now
         accessSyncJob?.cancel()
+        if ((forceResync || levelChanged) && _searchState.value.filter.hasActiveConstraints) {
+            _searchState.update {
+                it.copy(
+                    results = emptyList(),
+                    inferredChips = emptyList(),
+                    highlightTerms = emptyList(),
+                    isSearching = true
+                )
+            }
+        }
         accessSyncJob = viewModelScope.launch {
             val syncResult = container.mediaStoreScanner.syncMediaStoreWithResult()
             if (syncResult is MediaSyncResult.Success && _searchState.value.filter.hasActiveConstraints) {
                 triggerSearch(debounceMs = 0L)
+            } else if (syncResult !is MediaSyncResult.Success && _searchState.value.filter.hasActiveConstraints) {
+                _searchState.update {
+                    it.copy(
+                        results = emptyList(),
+                        inferredChips = emptyList(),
+                        highlightTerms = emptyList(),
+                        isSearching = false
+                    )
+                }
             }
             val prefs = container.preferences.preferences.first()
             if (prefs.autoUpdateKnowledgePacks && (levelChanged || prevLevel == null)) {
@@ -241,7 +262,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
             }
             if (!prefs.isIndexingPaused && syncResult is MediaSyncResult.Success) {
                 val effectiveLimit = if (levelChanged || needsWiderEnqueue) quickStartLimit else 30
-                if (effectiveLimit > lastQuickStartLimitEnqueued || levelChanged) {
+                if (effectiveLimit > lastQuickStartLimitEnqueued || (levelChanged && lastQuickStartLimitEnqueued == 0)) {
                     lastQuickStartLimitEnqueued = maxOf(lastQuickStartLimitEnqueued, effectiveLimit)
                     IndexCoordinator.enqueueQuickStart(appContext, limit = effectiveLimit)
                 }
@@ -249,10 +270,24 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun markExistingUserUpgradedIfNeeded(accessLevel: MediaAccessLevel) {
+    fun markOnboardingSessionStarted() {
+        viewModelScope.launch {
+            container.preferences.setOnboardingInProgress(true)
+        }
+    }
+
+    fun markExistingUserUpgradedIfNeeded(
+        accessLevel: MediaAccessLevel,
+        inActiveSession: Boolean = false
+    ) {
         if (!_prefsReady.value) return
         val prefs = indexingPrefs.value
-        if (com.picnick.app.ui.screens.OnboardingPolicy.shouldSilentlyUpgradeExistingUser(prefs, accessLevel)) {
+        if (com.picnick.app.ui.screens.OnboardingPolicy.shouldSilentlyUpgradeExistingUser(
+                prefs = prefs,
+                accessLevel = accessLevel,
+                inActiveSession = inActiveSession
+            )
+        ) {
             viewModelScope.launch {
                 container.preferences.setOnboardingCompletedVersion(AppPreferences.CURRENT_ONBOARDING_VERSION)
             }
@@ -264,6 +299,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
         _replayingOnboarding.value = false
         if (!wasReplay) {
             viewModelScope.launch {
+                container.preferences.setOnboardingInProgress(false)
                 container.preferences.setOnboardingCompletedVersion(version)
             }
         }
@@ -545,7 +581,8 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
                             expectedLatitude = p.latitude,
                             expectedLongitude = p.longitude,
                             cityName = place.cityName,
-                            countryName = place.countryName
+                            countryName = place.countryName,
+                            expectedMediaInstanceId = p.mediaInstanceId
                         )
                         if (rows > 0) updated++
                     }
@@ -646,9 +683,11 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun onAppResumed() {
+        val nowLevel = com.picnick.app.data.media.MediaStoreScanner.resolveMediaAccessLevel(appContext)
         onAccessLevelObserved(
-            level = com.picnick.app.data.media.MediaStoreScanner.resolveMediaAccessLevel(appContext),
-            quickStartLimit = 30
+            level = nowLevel,
+            quickStartLimit = 30,
+            forceResync = (nowLevel == MediaAccessLevel.PARTIAL)
         )
     }
 

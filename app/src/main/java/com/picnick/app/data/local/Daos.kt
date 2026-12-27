@@ -50,7 +50,9 @@ data class TimelinePhotoRow(
     val width: Int,
     val height: Int,
     val sourceType: String = PhotoSourceType.CAMERA.key,
-    val isScreenshot: Boolean = false
+    val isScreenshot: Boolean = false,
+    val mediaInstanceId: Long = 1L,
+    val contentVersion: Long = 1L
 )
 
 data class MediaModifiedRow(
@@ -70,13 +72,23 @@ data class MediaSyncRow(
     val height: Int,
     val fileSizeBytes: Long = 0L,
     val isVisible: Boolean = true,
-    val contentVersion: Long = 1L
+    val contentVersion: Long = 1L,
+    val mediaInstanceId: Long = 1L
+)
+
+data class PhotoVisibilityStamp(
+    val mediaId: Long,
+    val isVisible: Boolean,
+    val mediaInstanceId: Long,
+    val contentVersion: Long
 )
 
 data class EmbeddingFingerprint(
     val count: Int,
     val idSum: Long,
-    val maxIndexedAt: Long
+    val maxIndexedAt: Long,
+    val instanceIdSum: Long = 0L,
+    val versionSum: Long = 0L
 )
 
 data class EventCandidateRow(
@@ -101,7 +113,8 @@ data class PhotoGpsRow(
     val cityName: String?,
     val countryName: String?,
     val dateModifiedSeconds: Long = 0L,
-    val contentVersion: Long = 1L
+    val contentVersion: Long = 1L,
+    val mediaInstanceId: Long = 1L
 )
 
 data class PhotoSearchRow(
@@ -132,7 +145,8 @@ data class PhotoSearchRow(
     val qualityScore: Float,
     val blurScore: Float,
     val isVisible: Boolean = true,
-    val contentVersion: Long = 1L
+    val contentVersion: Long = 1L,
+    val mediaInstanceId: Long = 1L
 ) {
     fun toLightPhotoEntity(): PhotoEntity = PhotoEntity(
         mediaId = mediaId,
@@ -165,7 +179,8 @@ data class PhotoSearchRow(
         qualityScore = qualityScore,
         blurScore = blurScore,
         isVisible = isVisible,
-        contentVersion = contentVersion
+        contentVersion = contentVersion,
+        mediaInstanceId = mediaInstanceId
     )
 }
 
@@ -173,7 +188,7 @@ data class PhotoSearchRow(
 interface PhotoDao {
     @Query(
         """
-        SELECT mediaId, contentUri, displayName, dateTakenMillis, isFavorite, width, height, sourceType, isScreenshot
+        SELECT mediaId, contentUri, displayName, dateTakenMillis, isFavorite, width, height, sourceType, isScreenshot, mediaInstanceId, contentVersion
         FROM photos
         WHERE isVisible = 1
         ORDER BY dateTakenMillis DESC
@@ -196,11 +211,23 @@ interface PhotoDao {
     @Query("SELECT COUNT(*) > 0 FROM photos WHERE mediaId = :mediaId AND isVisible = 1")
     suspend fun isPhotoVisible(mediaId: Long): Boolean
 
+    @Query("SELECT mediaId, isVisible, mediaInstanceId, contentVersion FROM photos WHERE mediaId = :mediaId LIMIT 1")
+    suspend fun getPhotoVisibilityStamp(mediaId: Long): PhotoVisibilityStamp?
+
     @Query("SELECT mediaId FROM photos WHERE isVisible = 1 AND mediaId IN (:ids)")
     suspend fun getVisibleIds(ids: List<Long>): List<Long>
 
+    @Query("SELECT mediaId, isVisible, mediaInstanceId, contentVersion FROM photos WHERE isVisible = 1 AND mediaId IN (:ids)")
+    suspend fun getVisibleStamps(ids: List<Long>): List<PhotoVisibilityStamp>
+
     @Query("SELECT lastConfirmedAccessLevel FROM sync_metadata WHERE id = 1 LIMIT 1")
     suspend fun getLastConfirmedAccessLevel(): String?
+
+    @Query("SELECT * FROM sync_metadata WHERE id = 1 LIMIT 1")
+    suspend fun getSyncMetadata(): SyncMetadataEntity?
+
+    @Query("SELECT MAX(mediaInstanceId) FROM photos")
+    suspend fun getMaxMediaInstanceId(): Long?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun saveSyncMetadata(meta: SyncMetadataEntity)
@@ -214,7 +241,7 @@ interface PhotoDao {
     @Query("SELECT mediaId, dateModifiedSeconds FROM photos WHERE isVisible = 1")
     suspend fun getMediaModifiedRows(): List<MediaModifiedRow>
 
-    @Query("SELECT mediaId, displayName, bucketName, dateTakenMillis, dateModifiedSeconds, sourceType, isScreenshot, width, height, fileSizeBytes, isVisible, contentVersion FROM photos")
+    @Query("SELECT mediaId, displayName, bucketName, dateTakenMillis, dateModifiedSeconds, sourceType, isScreenshot, width, height, fileSizeBytes, isVisible, contentVersion, mediaInstanceId FROM photos")
     suspend fun getMediaSyncRows(): List<MediaSyncRow>
 
     @Query("UPDATE photos SET isVisible = 0 WHERE isVisible = 1")
@@ -225,6 +252,9 @@ interface PhotoDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertReplace(photos: List<PhotoEntity>)
+
+    @Query("UPDATE photos SET displayName = :displayName, bucketName = :bucketName WHERE mediaId = :mediaId")
+    suspend fun updateNames(mediaId: Long, displayName: String, bucketName: String)
 
     @Query("UPDATE photos SET sourceType = :sourceType, isScreenshot = :isScreenshot WHERE mediaId = :mediaId")
     suspend fun updateSourceType(mediaId: Long, sourceType: String, isScreenshot: Boolean)
@@ -271,7 +301,7 @@ interface PhotoDao {
 
     @Query(
         """
-        SELECT mediaId, latitude, longitude, cityName, countryName, dateModifiedSeconds, contentVersion
+        SELECT mediaId, latitude, longitude, cityName, countryName, dateModifiedSeconds, contentVersion, mediaInstanceId
         FROM photos
         WHERE isVisible = 1 AND latitude IS NOT NULL AND longitude IS NOT NULL
         """
@@ -286,6 +316,7 @@ interface PhotoDao {
           AND isVisible = 1
           AND dateModifiedSeconds = :expectedDateModifiedSeconds
           AND contentVersion = :expectedContentVersion
+          AND mediaInstanceId = :expectedMediaInstanceId
           AND latitude = :expectedLatitude
           AND longitude = :expectedLongitude
         """
@@ -297,7 +328,8 @@ interface PhotoDao {
         expectedLatitude: Double,
         expectedLongitude: Double,
         cityName: String?,
-        countryName: String?
+        countryName: String?,
+        expectedMediaInstanceId: Long = 1L
     ): Int
 
     @Query("UPDATE photos SET cityName = :cityName, countryName = :countryName WHERE mediaId = :mediaId AND isVisible = 1")
@@ -398,7 +430,9 @@ interface PhotoDao {
         """
         SELECT COUNT(*) AS count,
                COALESCE(SUM(mediaId), 0) AS idSum,
-               COALESCE(MAX(indexedAtMillis), 0) AS maxIndexedAt
+               COALESCE(MAX(indexedAtMillis), 0) AS maxIndexedAt,
+               COALESCE(SUM(mediaInstanceId), 0) AS instanceIdSum,
+               COALESCE(SUM(contentVersion), 0) AS versionSum
         FROM photos
         WHERE isVisible = 1 AND embedding IS NOT NULL AND embeddingVersion = :version
         """
@@ -410,7 +444,7 @@ interface PhotoDao {
         SELECT mediaId, contentUri, displayName, bucketName, dateTakenMillis, dateModifiedSeconds,
                width, height, isScreenshot, isFavorite, latitude, longitude, cityName, countryName,
                ocrText, categoryKey, categoryScore, embeddingVersion, indexedAtMillis, indexErrorCount,
-               sourceType, fileSizeBytes, manualCategoryKey, faceCount, qualityScore, blurScore, isVisible, contentVersion
+               sourceType, fileSizeBytes, manualCategoryKey, faceCount, qualityScore, blurScore, isVisible, contentVersion, mediaInstanceId
         FROM photos
         WHERE isVisible = 1
           AND (:onlyScreenshots = 0 OR isScreenshot = 1)
@@ -558,6 +592,7 @@ interface PhotoDao {
           AND isVisible = 1
           AND dateModifiedSeconds = :expectedDateModifiedSeconds
           AND contentVersion = :expectedContentVersion
+          AND mediaInstanceId = :expectedMediaInstanceId
         """
     )
     suspend fun updateIndexResultGuarded(
@@ -578,7 +613,8 @@ interface PhotoDao {
         faceCount: Int = -1,
         blurScore: Float = -1f,
         qualityScore: Float = 0f,
-        expectedContentVersion: Long = 1L
+        expectedContentVersion: Long = 1L,
+        expectedMediaInstanceId: Long = 1L
     ): Int
 
     @Query(
@@ -634,6 +670,7 @@ interface PhotoDao {
           AND isVisible = 1
           AND dateModifiedSeconds = :expectedDateModifiedSeconds
           AND contentVersion = :expectedContentVersion
+          AND mediaInstanceId = :expectedMediaInstanceId
         """
     )
     suspend fun updateEmbeddingBackfillGuarded(
@@ -643,7 +680,8 @@ interface PhotoDao {
         embeddingVersion: Int,
         categoryKey: String?,
         categoryScore: Float,
-        expectedContentVersion: Long = 1L
+        expectedContentVersion: Long = 1L,
+        expectedMediaInstanceId: Long = 1L
     ): Int
 
     @Query(
@@ -689,6 +727,7 @@ interface PhotoDao {
           AND isVisible = 1
           AND dateModifiedSeconds = :expectedDateModifiedSeconds
           AND contentVersion = :expectedContentVersion
+          AND mediaInstanceId = :expectedMediaInstanceId
         """
     )
     suspend fun updateQualityAndFaceGuarded(
@@ -697,7 +736,8 @@ interface PhotoDao {
         faceCount: Int,
         blurScore: Float,
         qualityScore: Float,
-        expectedContentVersion: Long = 1L
+        expectedContentVersion: Long = 1L,
+        expectedMediaInstanceId: Long = 1L
     ): Int
 
     @Query("UPDATE photos SET faceCount = :faceCount, blurScore = :blurScore, qualityScore = :qualityScore WHERE mediaId = :mediaId")
@@ -711,12 +751,14 @@ interface PhotoDao {
           AND isVisible = 1
           AND dateModifiedSeconds = :expectedDateModifiedSeconds
           AND contentVersion = :expectedContentVersion
+          AND mediaInstanceId = :expectedMediaInstanceId
         """
     )
     suspend fun incrementIndexErrorGuarded(
         mediaId: Long,
         expectedDateModifiedSeconds: Long,
-        expectedContentVersion: Long = 1L
+        expectedContentVersion: Long = 1L,
+        expectedMediaInstanceId: Long = 1L
     ): Int
 
     @Query("UPDATE photos SET indexErrorCount = indexErrorCount + 1 WHERE mediaId = :mediaId")

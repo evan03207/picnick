@@ -16,7 +16,8 @@ data class IndexingPreferences(
     val quickStartCompleted: Boolean = false,
     val autoUpdateKnowledgePacks: Boolean = true,
     val onboardingCompletedVersion: Int = 0,
-    val enableVisualConceptLexicon: Boolean = true
+    val enableVisualConceptLexicon: Boolean = true,
+    val onboardingInProgress: Boolean = false
 )
 
 class AppPreferences(private val context: Context) {
@@ -27,6 +28,7 @@ class AppPreferences(private val context: Context) {
         val AUTO_UPDATE_KNOWLEDGE = booleanPreferencesKey("auto_update_knowledge")
         val ONBOARDING_COMPLETED_VERSION = intPreferencesKey("onboarding_completed_version")
         val ENABLE_VISUAL_CONCEPT_LEXICON = booleanPreferencesKey("enable_visual_concept_lexicon")
+        val ONBOARDING_IN_PROGRESS = booleanPreferencesKey("onboarding_in_progress")
     }
 
     val preferences: Flow<IndexingPreferences> = context.dataStore.data.map { prefs ->
@@ -36,7 +38,8 @@ class AppPreferences(private val context: Context) {
             quickStartCompleted = prefs[Keys.QUICK_START_DONE] ?: false,
             autoUpdateKnowledgePacks = prefs[Keys.AUTO_UPDATE_KNOWLEDGE] ?: true,
             onboardingCompletedVersion = prefs[Keys.ONBOARDING_COMPLETED_VERSION] ?: 0,
-            enableVisualConceptLexicon = prefs[Keys.ENABLE_VISUAL_CONCEPT_LEXICON] ?: true
+            enableVisualConceptLexicon = prefs[Keys.ENABLE_VISUAL_CONCEPT_LEXICON] ?: true,
+            onboardingInProgress = prefs[Keys.ONBOARDING_IN_PROGRESS] ?: false
         )
     }
 
@@ -62,6 +65,10 @@ class AppPreferences(private val context: Context) {
 
     suspend fun setEnableVisualConceptLexicon(enabled: Boolean) {
         context.dataStore.edit { it[Keys.ENABLE_VISUAL_CONCEPT_LEXICON] = enabled }
+    }
+
+    suspend fun setOnboardingInProgress(inProgress: Boolean) {
+        context.dataStore.edit { it[Keys.ONBOARDING_IN_PROGRESS] = inProgress }
     }
 
     companion object {

@@ -98,7 +98,10 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import coil.request.Parameters
 import com.picnick.app.ai.DefaultCategories
+import com.picnick.app.ui.MediaStoreThumbFetcher
 import com.picnick.app.ai.OcrEngine
 import com.picnick.app.data.geo.PlaceNameLocalizer
 import com.picnick.app.data.local.PhotoEntity
@@ -738,6 +741,30 @@ private fun ZoomablePhotoPage(
             },
         contentAlignment = Alignment.Center
     ) {
+        val context = LocalContext.current
+        val detailRequest = remember(
+            photo.mediaId,
+            photo.mediaInstanceId,
+            photo.contentVersion,
+            photo.contentUri
+        ) {
+            ImageRequest.Builder(context)
+                .data(photo.contentUri)
+                .memoryCacheKey(
+                    MediaStoreThumbFetcher.detailMemoryKey(
+                        photo.mediaId,
+                        photo.mediaInstanceId,
+                        photo.contentVersion
+                    )
+                )
+                .parameters(
+                    Parameters.Builder()
+                        .set(MediaStoreThumbFetcher.PARAM_INSTANCE_ID, photo.mediaInstanceId)
+                        .set(MediaStoreThumbFetcher.PARAM_CONTENT_VERSION, photo.contentVersion)
+                        .build()
+                )
+                .build()
+        }
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -749,7 +776,7 @@ private fun ZoomablePhotoPage(
                 )
         ) {
             AsyncImage(
-                model = photo.contentUri,
+                model = detailRequest,
                 contentDescription = photo.displayName,
                 contentScale = ContentScale.Fit,
                 modifier = Modifier.fillMaxSize()

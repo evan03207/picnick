@@ -41,6 +41,8 @@ class AppContainer(context: Context) {
     var visualConceptLexiconEnabled: Boolean = true
     val ocrEngine = OcrEngine()
     val faceQualityAnalyzer = FaceQualityAnalyzer()
+    @Volatile
+    private var scannerReady = false
     lateinit var searchEngine: HybridSearchEngine
         private set
     val mediaStoreScanner = MediaStoreScanner(
@@ -54,22 +56,34 @@ class AppContainer(context: Context) {
             TimelineGroupCache.clear()
             if (hiddenOrModifiedIds.isNotEmpty()) {
                 MediaStoreThumbFetcher.evictIds(appContext, hiddenOrModifiedIds)
-                runCatching {
-                    val memCache = coil.Coil.imageLoader(appContext).memoryCache
-                    if (memCache != null) {
-                        val keysToRemove = memCache.keys.filter { key ->
-                            hiddenOrModifiedIds.any { id -> key.key.endsWith("_$id") }
+                if (scannerReady) {
+                    runCatching {
+                        val memCache = coil.Coil.imageLoader(appContext).memoryCache
+                        if (memCache != null) {
+                            val keysToRemove = memCache.keys.filter { key ->
+                                val k = key.key
+                                hiddenOrModifiedIds.any { id ->
+                                    k.contains("_${id}_") || k.endsWith("_$id")
+                                }
+                            }
+                            keysToRemove.forEach { memCache.remove(it) }
                         }
-                        keysToRemove.forEach { memCache.remove(it) }
                     }
                 }
-            } else {
+            } else if (scannerReady) {
                 runCatching { coil.Coil.imageLoader(appContext).memoryCache?.clear() }
             }
+        },
+        onInMemoryInvalidate = {
+            if (::searchEngine.isInitialized) {
+                searchEngine.invalidateEmbeddingCache()
+            }
+            TimelineGroupCache.clear()
         }
     )
 
     init {
+        scannerReady = true
         searchEngine = HybridSearchEngine(
             photoDao = photoDao,
             embedder = embedder,
@@ -93,14 +107,18 @@ class PicnickApp : Application(), ImageLoaderFactory {
         return ImageLoader.Builder(this)
             .components {
                 add(
-                    VisibilityGuardInterceptor(this@PicnickApp) { mediaId ->
-                        container.photoDao.isPhotoVisible(mediaId)
-                    }
+                    VisibilityGuardInterceptor(
+                        context = this@PicnickApp,
+                        isMediaVisible = { mediaId -> container.photoDao.isPhotoVisible(mediaId) },
+                        getMediaStamp = { mediaId -> container.photoDao.getPhotoVisibilityStamp(mediaId) }
+                    )
                 )
                 add(
-                    MediaStoreThumbFetcher.Factory(this@PicnickApp) { mediaId ->
-                        container.photoDao.isPhotoVisible(mediaId)
-                    }
+                    MediaStoreThumbFetcher.Factory(
+                        context = this@PicnickApp,
+                        isMediaVisible = { mediaId -> container.photoDao.isPhotoVisible(mediaId) },
+                        getMediaStamp = { mediaId -> container.photoDao.getPhotoVisibilityStamp(mediaId) }
+                    )
                 )
             }
             .allowRgb565(true)

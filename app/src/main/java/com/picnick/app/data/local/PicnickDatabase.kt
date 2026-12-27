@@ -16,7 +16,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ClutterDismissalEntity::class,
         SyncMetadataEntity::class
     ],
-    version = 10,
+    version = 11,
     exportSchema = true
 )
 abstract class PicnickDatabase : RoomDatabase() {
@@ -135,6 +135,17 @@ abstract class PicnickDatabase : RoomDatabase() {
             }
         }
 
+        /** QA-38：新增跨刪除重建不重用的媒體實例身分 mediaInstanceId 與 sync_metadata.nextInstanceId */
+        val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE photos ADD COLUMN mediaInstanceId INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("UPDATE photos SET mediaInstanceId = (SELECT COUNT(*) FROM photos p2 WHERE p2.mediaId <= photos.mediaId)")
+                db.execSQL("ALTER TABLE sync_metadata ADD COLUMN nextInstanceId INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("INSERT OR IGNORE INTO sync_metadata (id, lastConfirmedAccessLevel, nextInstanceId) VALUES (1, '', 1)")
+                db.execSQL("UPDATE sync_metadata SET nextInstanceId = MAX(nextInstanceId, COALESCE((SELECT MAX(mediaInstanceId) FROM photos), 0) + 1) WHERE id = 1")
+            }
+        }
+
         fun getInstance(context: Context): PicnickDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -149,7 +160,8 @@ abstract class PicnickDatabase : RoomDatabase() {
                         MIGRATION_6_7,
                         MIGRATION_7_8,
                         MIGRATION_8_9,
-                        MIGRATION_9_10
+                        MIGRATION_9_10,
+                        MIGRATION_10_11
                     )
                     .build()
                     .also { instance = it }
