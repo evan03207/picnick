@@ -121,7 +121,8 @@ class HybridSearchEngine(
     private val photoDao: PhotoDao,
     private val embedder: MultimodalEmbedder,
     private val knowledgePackManager: KnowledgePackManager,
-    private val eventLabelDao: EventLabelDao
+    private val eventLabelDao: EventLabelDao,
+    private val isVisualConceptLexiconEnabled: () -> Boolean = { true }
 ) {
     private class EmbeddingMatrix(
         val version: Int,
@@ -619,32 +620,13 @@ class HybridSearchEngine(
     }
 
     private suspend fun encodeSemanticQuery(target: String): FloatArray? {
-        val trimmed = target.trim()
-        if (trimmed.isEmpty()) return null
-        val lower = trimmed.lowercase()
-        val hasCjk = trimmed.any { it.code in 0x3400..0x9FFF }
-        // 合併為單一高效率雙語提示詞，將 CPU Transformer 推論延遲降低 2～3 倍
-        val prompt = when {
-            lower in setOf("人", "人物", "合照", "人像", "自拍", "朋友", "people", "person", "portrait") ->
-                "一張${trimmed}的照片, people, person, portrait"
-            lower in setOf("美食", "食物", "聚餐", "吃飯", "餐點", "料理", "飲料", "food", "meal") ->
-                "一張${trimmed}的照片, delicious food, meal, dining"
-            lower in setOf("cosplay", "cos", "coser", "動漫", "角色") ->
-                "一張${trimmed}的照片, cosplay costume anime character portrait"
-            lower in setOf("風景", "山", "海", "海邊", "日落", "天空", "landscape", "nature") ->
-                "一張${trimmed}的照片, scenic landscape nature view"
-            lower in setOf("貓", "貓咪", "cat") ->
-                "一張${trimmed}的照片, cute cat"
-            lower in setOf("狗", "狗狗", "dog") ->
-                "一張${trimmed}的照片, cute dog"
-            lower in setOf("夜景", "夜晚", "night") ->
-                "一張${trimmed}的照片, night city lights view"
-            lower in setOf("旅遊", "街景", "建築", "travel") ->
-                "一張${trimmed}的照片, travel landmark street"
-            hasCjk -> "一張${trimmed}的照片"
-            else -> "a photo of $trimmed"
-        }
-        return embedder.encodeText(prompt)
+        val resolved = VisualConceptResolver.resolve(
+            target = target,
+            snapshot = knowledgePackManager.snapshot.value,
+            lexiconEnabled = isVisualConceptLexiconEnabled()
+        )
+        if (resolved.prompt.isEmpty()) return null
+        return embedder.encodeText(resolved.prompt, resolved.cacheNamespace)
     }
 
     suspend fun evaluateSmartAlbum(album: SmartAlbumEntity): SearchResponse {

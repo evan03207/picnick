@@ -3,7 +3,8 @@ package com.picnick.app.data.knowledge
 enum class KnowledgePackType(val wireName: String) {
     EVENTS("events"),
     VENUES("venues"),
-    HOLIDAYS("holidays");
+    HOLIDAYS("holidays"),
+    VISUAL_CONCEPTS("visual_concepts");
 
     companion object {
         fun fromWire(value: String): KnowledgePackType? =
@@ -57,14 +58,24 @@ data class HolidayEntry(
     val occurrences: List<HolidayOccurrence> = emptyList()
 )
 
+data class VisualConceptEntry(
+    val id: String,
+    val zhAliases: List<String>,
+    val enCanonical: String,
+    val promptMode: String = "en",
+    val ambiguous: Boolean = false
+)
+
 data class KnowledgeSnapshot(
     val venuesById: Map<String, VenueEntry> = emptyMap(),
     val venues: List<VenueEntry> = emptyList(),
     val events: List<PublicEventEntry> = emptyList(),
     val holidays: List<HolidayEntry> = emptyList(),
+    val visualConcepts: List<VisualConceptEntry> = emptyList(),
+    val visualConceptsVersion: Int = 1,
     val installedPackVersions: Map<String, Int> = emptyMap()
 ) {
-    val totalEntries: Int get() = venues.size + events.size + holidays.size
+    val totalEntries: Int get() = venues.size + events.size + holidays.size + visualConcepts.size
 }
 
 sealed interface KnowledgeSyncState {

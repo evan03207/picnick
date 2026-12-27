@@ -21,7 +21,8 @@ import java.util.concurrent.TimeUnit
  */
 class KnowledgePackManager(
     private val context: Context,
-    private val manifestUrl: String = DEFAULT_MANIFEST_URL
+    private val manifestUrl: String = DEFAULT_MANIFEST_URL,
+    private val onSnapshotUpdated: (() -> Unit)? = null
 ) {
     private val packDir = File(context.filesDir, "knowledge_packs").apply { mkdirs() }
     private val versionFile = File(packDir, "installed_versions.json")
@@ -67,6 +68,7 @@ class KnowledgePackManager(
 
                 writeInstalledVersions(installed)
                 _snapshot.value = loadSnapshotFromDisk()
+                onSnapshotUpdated?.invoke()
                 _syncState.value = KnowledgeSyncState.Updated(updated)
                 Result.success(updated)
             } catch (e: HttpStatusException) {
@@ -86,6 +88,7 @@ class KnowledgePackManager(
 
     fun reloadFromDisk() {
         _snapshot.value = loadSnapshotFromDisk()
+        onSnapshotUpdated?.invoke()
     }
 
     private fun loadSnapshotFromDisk(): KnowledgeSnapshot {
@@ -93,40 +96,58 @@ class KnowledgePackManager(
         val venuesById = LinkedHashMap<String, VenueEntry>()
         val eventsById = LinkedHashMap<String, PublicEventEntry>()
         val holidaysById = LinkedHashMap<String, HolidayEntry>()
+        val visualConceptsById = LinkedHashMap<String, VisualConceptEntry>()
+        var visualConceptsVersion = 1
 
-        fun ingestJson(rawText: String) {
+        fun ingestJson(rawText: String, fromRemotePack: Boolean) {
             runCatching {
                 val root = JSONObject(rawText)
                 when (KnowledgePackType.fromWire(root.optString("type"))) {
                     KnowledgePackType.VENUES -> parseVenues(root.optJSONArray("items")).forEach { venuesById[it.id] = it }
                     KnowledgePackType.EVENTS -> parseEvents(root.optJSONArray("items")).forEach { eventsById[it.id] = it }
                     KnowledgePackType.HOLIDAYS -> parseHolidays(root.optJSONArray("items")).forEach { holidaysById[it.id] = it }
+                    KnowledgePackType.VISUAL_CONCEPTS -> {
+                        val parsed = parseVisualConcepts(root.optJSONArray("items"))
+                        if (parsed.isNotEmpty()) {
+                            parsed.forEach { visualConceptsById[it.id] = it }
+                            val ver = root.optInt("version", 1)
+                            if (ver > 0) {
+                                visualConceptsVersion = if (fromRemotePack) maxOf(visualConceptsVersion, ver) else ver
+                            }
+                        }
+                    }
                     null -> Unit
                 }
             }
         }
 
-        // 1. 先載入 APK 內建的出廠種子包（離線冷啟動即有基本節日／地標推斷能力）
+        // 1. 先載入 APK 內建的出廠種子包（離線冷啟動即有基本節日／地標／視覺概念推斷能力）
         runCatching {
             context.assets.list("knowledge_seed")?.forEach { name ->
                 if (name.endsWith(".json")) {
-                    context.assets.open("knowledge_seed/$name").bufferedReader().use { reader ->
-                        ingestJson(reader.readText())
+                    runCatching {
+                        context.assets.open("knowledge_seed/$name").bufferedReader().use { reader ->
+                            ingestJson(reader.readText(), fromRemotePack = false)
+                        }
                     }
                 }
             }
         }
 
-        // 2. 再載入已下載的遠端新版知識包，同 ID 自動覆蓋升級
+        // 2. 再載入已下載的遠端新版知識包，同 ID 自動覆蓋升級；損壞檔案自動略過以保留內建種子包
         packDir.listFiles()
             ?.filter { it.isFile && it.extension == "json" && it.name != versionFile.name }
-            ?.forEach { file -> ingestJson(file.readText()) }
+            ?.forEach { file ->
+                runCatching { ingestJson(file.readText(), fromRemotePack = true) }
+            }
 
         return KnowledgeSnapshot(
             venuesById = venuesById,
             venues = venuesById.values.toList(),
             events = eventsById.values.toList(),
             holidays = holidaysById.values.toList(),
+            visualConcepts = visualConceptsById.values.toList(),
+            visualConceptsVersion = visualConceptsVersion,
             installedPackVersions = versions
         )
     }
@@ -220,6 +241,28 @@ class KnowledgePackManager(
                         name = obj.getString("name"),
                         aliases = obj.optJSONArray("aliases").toStringList(),
                         occurrences = occurrences
+                    )
+                )
+            }
+        }
+    }
+
+    private fun parseVisualConcepts(arr: JSONArray?): List<VisualConceptEntry> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optString("id").trim()
+                val enCanonical = obj.optString("enCanonical").trim()
+                val zhAliases = obj.optJSONArray("zhAliases").toStringList()
+                if (id.isEmpty() || enCanonical.isEmpty() || zhAliases.isEmpty()) continue
+                add(
+                    VisualConceptEntry(
+                        id = id,
+                        zhAliases = zhAliases,
+                        enCanonical = enCanonical,
+                        promptMode = obj.optString("promptMode", "en").ifBlank { "en" },
+                        ambiguous = obj.optBoolean("ambiguous", false)
                     )
                 )
             }

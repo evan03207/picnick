@@ -1,9 +1,12 @@
 package com.picnick.app
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -29,9 +32,11 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -41,6 +46,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,6 +64,9 @@ import com.picnick.app.data.media.MediaStoreScanner
 import com.picnick.app.ui.PicnickViewModel
 import com.picnick.app.ui.screens.AlbumsScreen
 import com.picnick.app.ui.screens.IndexSettingsSheet
+import com.picnick.app.ui.screens.OnboardingPolicy
+import com.picnick.app.ui.screens.OnboardingScreen
+import com.picnick.app.ui.screens.OnboardingStep
 import com.picnick.app.ui.screens.PhotoDetailScreen
 import com.picnick.app.ui.screens.SearchScreen
 import com.picnick.app.ui.screens.TimelineScreen
@@ -86,76 +95,234 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
     val context = LocalContext.current
-    val requiredPermissions = remember {
-        buildList {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                add(Manifest.permission.READ_MEDIA_IMAGES)
-                add(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
-                add(Manifest.permission.POST_NOTIFICATIONS)
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                add(Manifest.permission.READ_MEDIA_IMAGES)
-                add(Manifest.permission.POST_NOTIFICATIONS)
-            } else {
-                add(Manifest.permission.READ_EXTERNAL_STORAGE)
-            }
-            add(Manifest.permission.ACCESS_MEDIA_LOCATION)
-        }.toTypedArray()
+    val photoPermissions = remember { OnboardingPolicy.photoPermissionsForSdk() }
+    val notificationPermission = remember { OnboardingPolicy.optionalNotificationPermission() }
+    val locationPermission = remember { OnboardingPolicy.optionalLocationPermission() }
+
+    fun currentAccessLevel(): MediaAccessLevel =
+        MediaStoreScanner.resolveMediaAccessLevel(context)
+
+    fun isPermissionGranted(perm: String?): Boolean =
+        perm != null && ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+
+    fun openAppSystemSettings() {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.fromParts("package", context.packageName, null)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(intent) }
     }
 
-    fun hasMediaAccess(): Boolean =
-        MediaStoreScanner.resolveMediaAccessLevel(context) != MediaAccessLevel.NONE
+    var accessLevel by remember { mutableStateOf(currentAccessLevel()) }
+    var notificationGranted by remember { mutableStateOf(isPermissionGranted(notificationPermission)) }
+    var locationGranted by remember { mutableStateOf(isPermissionGranted(locationPermission)) }
+    var permissionDeniedOnce by rememberSaveable { mutableStateOf(false) }
+    var onboardingStep by rememberSaveable { mutableStateOf(OnboardingStep.PRIVACY) }
+    var pendingExampleQuery by rememberSaveable { mutableStateOf<String?>(null) }
 
-    var granted by remember { mutableStateOf(hasMediaAccess()) }
-    val launcher = rememberLauncherForActivityResult(
+    val prefsReady by vm.prefsReady.collectAsStateWithLifecycle()
+    val prefs by vm.indexingPrefs.collectAsStateWithLifecycle()
+    val replayingOnboarding by vm.replayingOnboarding.collectAsStateWithLifecycle()
+    val indexStats by vm.indexStats.collectAsStateWithLifecycle()
+    val modelState by vm.modelDownloadState.collectAsStateWithLifecycle()
+    val knowledgeSnapshot by vm.knowledgeSnapshot.collectAsStateWithLifecycle()
+    val knowledgeSyncState by vm.knowledgeSyncState.collectAsStateWithLifecycle()
+    val placeResolveState by vm.placeResolveState.collectAsStateWithLifecycle()
+    val failedIndexCount by vm.failedIndexCount.collectAsStateWithLifecycle()
+    val embedderError by vm.embedderError.collectAsStateWithLifecycle()
+
+    val photoPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
-        granted = hasMediaAccess()
+        val updated = currentAccessLevel()
+        accessLevel = updated
+        if (updated == MediaAccessLevel.NONE) {
+            permissionDeniedOnce = true
+        } else {
+            permissionDeniedOnce = false
+            vm.onAccessLevelObserved(updated, quickStartLimit = Int.MAX_VALUE)
+        }
     }
 
-    LaunchedEffect(granted) {
-        if (granted) vm.onPermissionGranted()
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        notificationGranted = granted || isPermissionGranted(notificationPermission)
+    }
+
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        locationGranted = granted || isPermissionGranted(locationPermission)
+    }
+
+    LaunchedEffect(prefsReady, accessLevel) {
+        if (prefsReady) {
+            vm.markExistingUserUpgradedIfNeeded(accessLevel)
+            if (accessLevel != MediaAccessLevel.NONE) {
+                vm.onAccessLevelObserved(accessLevel, quickStartLimit = Int.MAX_VALUE)
+            }
+        }
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                val nowGranted = hasMediaAccess()
-                granted = nowGranted
-                if (nowGranted) {
-                    vm.onAppResumed()
-                } else {
-                    vm.onPermissionRevoked()
+                val nowLevel = currentAccessLevel()
+                accessLevel = nowLevel
+                notificationGranted = isPermissionGranted(notificationPermission)
+                locationGranted = isPermissionGranted(locationPermission)
+                if (nowLevel != MediaAccessLevel.NONE) {
+                    permissionDeniedOnce = false
                 }
+                vm.onAccessLevelObserved(nowLevel, quickStartLimit = 30)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    if (!granted) {
-        Column(
-            modifier = Modifier.fillMaxSize().padding(28.dp),
-            verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            Text("歡迎使用 Picnick", style = MaterialTheme.typography.headlineMedium)
-            Text(
-                text = "請授權存取裝置照片，我們會在你的手機端完全離線建立語意與文字索引，絕不上傳雲端。",
-                style = MaterialTheme.typography.bodyMedium,
-                modifier = Modifier.padding(vertical = 16.dp)
+    var showSettings by remember { mutableStateOf(false) }
+
+    LaunchedEffect(showSettings, indexStats) {
+        if (showSettings) {
+            vm.refreshSettingsDiagnostics()
+        }
+    }
+
+    val settingsSheet: @Composable () -> Unit = {
+        if (showSettings) {
+            IndexSettingsSheet(
+                stats = indexStats,
+                prefs = prefs,
+                modelState = modelState,
+                modelSizeMb = vm.modelApproxSizeMb,
+                knowledgeSnapshot = knowledgeSnapshot,
+                knowledgeSyncState = knowledgeSyncState,
+                placeResolveState = placeResolveState,
+                failedIndexCount = failedIndexCount,
+                embedderError = embedderError,
+                onDismiss = { showSettings = false },
+                onTogglePause = vm::togglePauseIndexing,
+                onQuickIndexNow = vm::triggerQuickIndexNow,
+                onRetryFailedIndex = vm::retryFailedIndex,
+                onToggleChargingIdleOnly = vm::setBackgroundChargingIdleOnly,
+                onDownloadModels = vm::downloadModels,
+                onDeleteModels = vm::deleteModels,
+                onToggleAutoUpdateKnowledge = vm::setAutoUpdateKnowledgePacks,
+                onCheckKnowledgeUpdateNow = vm::checkKnowledgePackUpdateNow,
+                onReResolvePlaces = vm::reResolveAllPlaces,
+                onCancelReResolvePlaces = vm::cancelReResolvePlaces,
+                onToggleVisualConceptLexicon = vm::setEnableVisualConceptLexicon,
+                onReplayOnboarding = {
+                    showSettings = false
+                    onboardingStep = OnboardingStep.PRIVACY
+                    vm.startOnboardingReplay()
+                },
+                hasMediaAccess = accessLevel != MediaAccessLevel.NONE,
+                onRequestMediaPermission = { photoPermissionLauncher.launch(photoPermissions) },
+                onOpenAppSettings = ::openAppSystemSettings
             )
-            Button(onClick = { launcher.launch(requiredPermissions) }) {
-                Text("授權並開始索引")
+        }
+    }
+
+    if (!prefsReady) {
+        Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {}
+        return
+    }
+
+    val showOnboarding = replayingOnboarding ||
+        OnboardingPolicy.shouldAutoShowOnboarding(prefs, accessLevel)
+
+    if (showOnboarding) {
+        OnboardingScreen(
+            step = onboardingStep,
+            accessLevel = accessLevel,
+            permissionDeniedOnce = permissionDeniedOnce,
+            notificationGranted = notificationGranted,
+            showNotificationOption = notificationPermission != null,
+            locationGranted = locationGranted,
+            modelState = modelState,
+            modelSizeMb = vm.modelApproxSizeMb,
+            indexStats = indexStats,
+            isReplay = replayingOnboarding,
+            onStepChange = { onboardingStep = it },
+            onRequestPhotoPermission = { photoPermissionLauncher.launch(photoPermissions) },
+            onRequestNotificationPermission = {
+                notificationPermission?.let { notificationPermissionLauncher.launch(it) }
+            },
+            onRequestLocationPermission = {
+                locationPermissionLauncher.launch(locationPermission)
+            },
+            onOpenAppSettings = ::openAppSystemSettings,
+            onDownloadModels = vm::downloadModels,
+            onTryExampleQuery = { query ->
+                pendingExampleQuery = query
+                if (replayingOnboarding) vm.finishOnboardingReplay() else vm.completeOnboarding()
+            },
+            onSkip = {
+                if (replayingOnboarding) vm.finishOnboardingReplay() else vm.completeOnboarding()
+            },
+            onComplete = {
+                if (replayingOnboarding) vm.finishOnboardingReplay() else vm.completeOnboarding()
+            }
+        )
+        return
+    }
+
+    if (accessLevel == MediaAccessLevel.NONE) {
+        Scaffold(
+            topBar = {
+                TopAppBar(
+                    title = { Text("Picnick") },
+                    actions = {
+                        IconButton(onClick = { showSettings = true }) {
+                            Icon(Icons.Default.Tune, contentDescription = "離線索引與設定")
+                        }
+                    }
+                )
+            }
+        ) { innerPadding ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .padding(28.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text("尚未授權相片存取", style = MaterialTheme.typography.headlineSmall)
+                Text(
+                    text = "Picnick 不會主動掃描裝置或上傳照片。授權後才會完全離線建立索引與搜尋。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Button(onClick = { photoPermissionLauncher.launch(photoPermissions) }) {
+                    Text("授權相片存取")
+                }
+                OutlinedButton(onClick = ::openAppSystemSettings) {
+                    Text("前往系統設定")
+                }
+                OutlinedButton(onClick = { showSettings = true }) {
+                    Text("開啟離線設定")
+                }
             }
         }
+        settingsSheet()
         return
     }
 
     var selectedTab by remember { mutableStateOf(MainTab.SEARCH) }
     var selectedPhotoId by remember { mutableStateOf<Long?>(null) }
     var selectedPhotoIds by remember { mutableStateOf<List<Long>>(emptyList()) }
-    var showSettings by remember { mutableStateOf(false) }
+
+    LaunchedEffect(pendingExampleQuery) {
+        val example = pendingExampleQuery ?: return@LaunchedEffect
+        selectedTab = MainTab.SEARCH
+        vm.submitSearch(example)
+        pendingExampleQuery = null
+    }
 
     fun openPhotoViewer(mediaId: Long, orderedIds: List<Long>) {
         selectedPhotoIds = if (orderedIds.isNotEmpty()) orderedIds else listOf(mediaId)
@@ -169,7 +336,6 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
 
     val searchState by vm.searchState.collectAsStateWithLifecycle()
     val timelinePhotos by vm.timelinePhotos.collectAsStateWithLifecycle()
-    val indexStats by vm.indexStats.collectAsStateWithLifecycle()
     val categories by vm.categories.collectAsStateWithLifecycle()
     val buckets by vm.buckets.collectAsStateWithLifecycle()
     val cities by vm.cities.collectAsStateWithLifecycle()
@@ -177,22 +343,9 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
     val cityCounts by vm.cityCounts.collectAsStateWithLifecycle()
     val smartAlbums by vm.smartAlbums.collectAsStateWithLifecycle()
     val recentSearches by vm.recentSearches.collectAsStateWithLifecycle()
-    val prefs by vm.indexingPrefs.collectAsStateWithLifecycle()
-    val modelState by vm.modelDownloadState.collectAsStateWithLifecycle()
-    val knowledgeSnapshot by vm.knowledgeSnapshot.collectAsStateWithLifecycle()
-    val knowledgeSyncState by vm.knowledgeSyncState.collectAsStateWithLifecycle()
     val eventCapsules by vm.eventCapsules.collectAsStateWithLifecycle()
     val pendingTimelineJumpId by vm.pendingTimelineJumpId.collectAsStateWithLifecycle()
-    val placeResolveState by vm.placeResolveState.collectAsStateWithLifecycle()
-    val failedIndexCount by vm.failedIndexCount.collectAsStateWithLifecycle()
-    val embedderError by vm.embedderError.collectAsStateWithLifecycle()
     val venues = remember(knowledgeSnapshot) { knowledgeSnapshot.venues.map { it.name } }
-
-    LaunchedEffect(showSettings, indexStats) {
-        if (showSettings) {
-            vm.refreshSettingsDiagnostics()
-        }
-    }
 
     val snackbarHostState = remember { SnackbarHostState() }
     val snackbarScope = rememberCoroutineScope()
@@ -272,6 +425,7 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                         venues = venues,
                         buckets = buckets,
                         modelState = modelState,
+                        indexStats = indexStats,
                         onQueryChange = vm::updateQuery,
                         onSubmitSearch = vm::submitSearch,
                         onClearSearch = vm::clearSearch,
@@ -405,28 +559,5 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
         }
     }
 
-    if (showSettings) {
-        IndexSettingsSheet(
-            stats = indexStats,
-            prefs = prefs,
-            modelState = modelState,
-            modelSizeMb = vm.modelApproxSizeMb,
-            knowledgeSnapshot = knowledgeSnapshot,
-            knowledgeSyncState = knowledgeSyncState,
-            placeResolveState = placeResolveState,
-            failedIndexCount = failedIndexCount,
-            embedderError = embedderError,
-            onDismiss = { showSettings = false },
-            onTogglePause = vm::togglePauseIndexing,
-            onQuickIndexNow = vm::triggerQuickIndexNow,
-            onRetryFailedIndex = vm::retryFailedIndex,
-            onToggleChargingIdleOnly = vm::setBackgroundChargingIdleOnly,
-            onDownloadModels = vm::downloadModels,
-            onDeleteModels = vm::deleteModels,
-            onToggleAutoUpdateKnowledge = vm::setAutoUpdateKnowledgePacks,
-            onCheckKnowledgeUpdateNow = vm::checkKnowledgePackUpdateNow,
-            onReResolvePlaces = vm::reResolveAllPlaces,
-            onCancelReResolvePlaces = vm::cancelReResolvePlaces
-        )
-    }
+    settingsSheet()
 }

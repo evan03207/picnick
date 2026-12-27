@@ -22,6 +22,9 @@ import com.picnick.app.data.local.RecentSearchEntity
 import com.picnick.app.data.local.SmartAlbumEntity
 import com.picnick.app.data.local.SourceCount
 import com.picnick.app.data.local.TimelinePhotoRow
+import com.picnick.app.data.media.MediaAccessLevel
+import com.picnick.app.data.media.MediaSyncResult
+import com.picnick.app.data.settings.AppPreferences
 import com.picnick.app.data.settings.IndexingPreferences
 import com.picnick.app.domain.EventCapsule
 import com.picnick.app.domain.EventClusterEngine
@@ -104,6 +107,12 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     val indexingPrefs: StateFlow<IndexingPreferences> = container.preferences.preferences
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), IndexingPreferences())
 
+    private val _prefsReady = MutableStateFlow(false)
+    val prefsReady: StateFlow<Boolean> = _prefsReady.asStateFlow()
+
+    private val _replayingOnboarding = MutableStateFlow(false)
+    val replayingOnboarding: StateFlow<Boolean> = _replayingOnboarding.asStateFlow()
+
     val modelDownloadState: StateFlow<ModelDownloadState> = container.modelManager.state
 
     val knowledgeSyncState: StateFlow<KnowledgeSyncState> = container.knowledgePackManager.syncState
@@ -139,8 +148,24 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
 
     private var searchJob: Job? = null
     private var placeResolveJob: Job? = null
+    private var accessSyncJob: Job? = null
+    private var lastObservedAccessLevel: MediaAccessLevel? = null
+    private var lastSyncStartedAtMillis: Long = 0L
+    private var lastQuickStartLimitEnqueued: Int = 0
+    private var lastLexiconEnabled: Boolean? = null
 
     init {
+        viewModelScope.launch {
+            container.preferences.preferences.collect { prefs ->
+                val prevLexicon = lastLexiconEnabled
+                container.visualConceptLexiconEnabled = prefs.enableVisualConceptLexicon
+                lastLexiconEnabled = prefs.enableVisualConceptLexicon
+                if (prevLexicon != null && prevLexicon != prefs.enableVisualConceptLexicon) {
+                    container.embedder.clearTextCache()
+                }
+                _prefsReady.value = true
+            }
+        }
         prewarmSearchEngine()
     }
 
@@ -154,28 +179,113 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun onPermissionGranted() {
-        viewModelScope.launch {
+        onAccessLevelObserved(
+            level = com.picnick.app.data.media.MediaStoreScanner.resolveMediaAccessLevel(appContext),
+            quickStartLimit = Int.MAX_VALUE
+        )
+    }
+
+    fun onPermissionRevoked() {
+        onAccessLevelObserved(MediaAccessLevel.NONE)
+    }
+
+    /**
+     * 統一處理權限變化與回前景事件，避免旋轉、重組或 LaunchedEffect + ON_RESUME 連續觸發重複掃描與排程。
+     */
+    fun onAccessLevelObserved(
+        level: MediaAccessLevel,
+        quickStartLimit: Int = 30
+    ) {
+        val now = System.currentTimeMillis()
+        val prevLevel = lastObservedAccessLevel
+        if (level == MediaAccessLevel.NONE) {
+            lastObservedAccessLevel = MediaAccessLevel.NONE
+            lastQuickStartLimitEnqueued = 0
+            // 全新安裝尚未授權且索引為空時，不觸發背景掃描或取消工作
+            val shouldCleanup = prevLevel != null && prevLevel != MediaAccessLevel.NONE ||
+                indexStats.value.totalCount > 0 ||
+                prevLevel == null
+            if (!shouldCleanup) return
+            if (accessSyncJob?.isActive == true && prevLevel == MediaAccessLevel.NONE) return
+            accessSyncJob?.cancel()
+            accessSyncJob = viewModelScope.launch {
+                val hasRows = container.photoDao.observeIndexStats().first().totalCount > 0
+                if (prevLevel != null && prevLevel != MediaAccessLevel.NONE || hasRows) {
+                    IndexCoordinator.cancelAll(appContext)
+                    container.mediaStoreScanner.syncMediaStoreWithResult()
+                    clearSearch()
+                }
+            }
+            return
+        }
+
+        val levelChanged = prevLevel != level
+        val needsWiderEnqueue = quickStartLimit > lastQuickStartLimitEnqueued
+        val recentlySynced = !levelChanged && !needsWiderEnqueue &&
+            (now - lastSyncStartedAtMillis) < 2_500L
+        if (recentlySynced || (accessSyncJob?.isActive == true && !levelChanged)) {
+            return
+        }
+
+        lastObservedAccessLevel = level
+        lastSyncStartedAtMillis = now
+        accessSyncJob?.cancel()
+        accessSyncJob = viewModelScope.launch {
             val syncResult = container.mediaStoreScanner.syncMediaStoreWithResult()
-            if (syncResult is com.picnick.app.data.media.MediaSyncResult.Success &&
-                _searchState.value.filter.hasActiveConstraints
-            ) {
+            if (syncResult is MediaSyncResult.Success && _searchState.value.filter.hasActiveConstraints) {
                 triggerSearch(debounceMs = 0L)
             }
             val prefs = container.preferences.preferences.first()
-            if (prefs.autoUpdateKnowledgePacks) {
+            if (prefs.autoUpdateKnowledgePacks && (levelChanged || prevLevel == null)) {
                 KnowledgeSyncWorker.scheduleWeekly(appContext, wifiOnly = true)
             }
-            if (!prefs.isIndexingPaused && syncResult is com.picnick.app.data.media.MediaSyncResult.Success) {
-                IndexCoordinator.enqueueQuickStart(appContext, limit = Int.MAX_VALUE)
+            if (!prefs.isIndexingPaused && syncResult is MediaSyncResult.Success) {
+                val effectiveLimit = if (levelChanged || needsWiderEnqueue) quickStartLimit else 30
+                if (effectiveLimit > lastQuickStartLimitEnqueued || levelChanged) {
+                    lastQuickStartLimitEnqueued = maxOf(lastQuickStartLimitEnqueued, effectiveLimit)
+                    IndexCoordinator.enqueueQuickStart(appContext, limit = effectiveLimit)
+                }
             }
         }
     }
 
-    fun onPermissionRevoked() {
+    fun markExistingUserUpgradedIfNeeded(accessLevel: MediaAccessLevel) {
+        if (!_prefsReady.value) return
+        val prefs = indexingPrefs.value
+        if (com.picnick.app.ui.screens.OnboardingPolicy.shouldSilentlyUpgradeExistingUser(prefs, accessLevel)) {
+            viewModelScope.launch {
+                container.preferences.setOnboardingCompletedVersion(AppPreferences.CURRENT_ONBOARDING_VERSION)
+            }
+        }
+    }
+
+    fun completeOnboarding(version: Int = AppPreferences.CURRENT_ONBOARDING_VERSION) {
+        val wasReplay = _replayingOnboarding.value
+        _replayingOnboarding.value = false
+        if (!wasReplay) {
+            viewModelScope.launch {
+                container.preferences.setOnboardingCompletedVersion(version)
+            }
+        }
+    }
+
+    fun startOnboardingReplay() {
+        _replayingOnboarding.value = true
+    }
+
+    fun finishOnboardingReplay() {
+        _replayingOnboarding.value = false
+    }
+
+    fun setEnableVisualConceptLexicon(enabled: Boolean) {
+        container.visualConceptLexiconEnabled = enabled
+        lastLexiconEnabled = enabled
+        container.embedder.clearTextCache()
         viewModelScope.launch {
-            IndexCoordinator.cancelAll(appContext)
-            container.mediaStoreScanner.syncMediaStoreWithResult()
-            clearSearch()
+            container.preferences.setEnableVisualConceptLexicon(enabled)
+        }
+        if (_searchState.value.filter.hasActiveConstraints) {
+            triggerSearch(debounceMs = 0L)
         }
     }
 
@@ -536,20 +646,10 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun onAppResumed() {
-        viewModelScope.launch {
-            val syncResult = container.mediaStoreScanner.syncMediaStoreWithResult()
-            if (_searchState.value.filter.hasActiveConstraints) {
-                when (syncResult) {
-                    is com.picnick.app.data.media.MediaSyncResult.Success -> triggerSearch(debounceMs = 0L)
-                    com.picnick.app.data.media.MediaSyncResult.PermissionDenied -> clearSearch()
-                    else -> Unit
-                }
-            }
-            val prefs = container.preferences.preferences.first()
-            if (!prefs.isIndexingPaused && syncResult is com.picnick.app.data.media.MediaSyncResult.Success) {
-                IndexCoordinator.enqueueQuickStart(appContext, limit = 30)
-            }
-        }
+        onAccessLevelObserved(
+            level = com.picnick.app.data.media.MediaStoreScanner.resolveMediaAccessLevel(appContext),
+            quickStartLimit = 30
+        )
     }
 
     fun removeDeletedPhotoFromIndex(mediaId: Long, onDone: () -> Unit) {

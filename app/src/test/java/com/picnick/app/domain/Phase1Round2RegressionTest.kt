@@ -614,6 +614,8 @@ class Phase1Round2RegressionTest {
                 resume.await()
                 return floatArrayOf(1f, 0f, 0f, 0f)
             }
+            override suspend fun encodeText(query: String, cacheNamespace: String): FloatArray =
+                encodeText(query)
         }
         searchEngine = HybridSearchEngine(dao, blockingEmbedder, KnowledgePackManager(baseContext), db.eventLabelDao())
         val job = async { searchEngine.search(SearchFilter(query = "probeB", scope = SearchScope.ALL)) }

@@ -685,3 +685,156 @@ ui/screens/IndexSettingsSheet.kt 標示每週 Wi-Fi 更新。實際 WorkInfo 為
   - 若外部 App 在「**同一秒**」內覆寫照片，且 **檔案大小（bytes）與長寬像素完全相同**，僅靠 MediaStore 欄位仍無法區分（需額外讀取檔案內容雜湊，對萬張相簿效能成本過高，現階段記錄為已知邊界）。
   - `b2CoilHot` 測試於 Robolectric 同 JVM 重跑時，透過重置 `PicnickDatabase.instance` 模擬乾淨啟動；實機不存在此測試框架指標問題。
   - Gradle 使用者快取既有的 `journal-1/file-access.bin` 損壞警告仍維持原狀不介入。
+
+---
+
+## Picnick 600 搜尋基準與開發建議（2026-12-27）
+
+**建議先擴充離線查詢詞庫，暫緩微調 SigLIP 2。** 同批影像換成英文查詢後，部分類別已能找回多數照片。這支持優先測試查詢端，尚無法把落差歸因於單一環節。
+
+### 測試範圍與版本
+
+- 以下實測來自 4f58204。最新交付 e9dd403 僅核對交付紀錄和相關程式，尚未重跑 600 張，也尚未獨立驗收 QA-27～QA-32。開發端回報的 58 項測試與本基準分開計算。
+- COCO 2017 val 固定種子 420600，20 類各抽 30 張，共 600 張不重複照片。保留多標籤，另計食物聯集，故各詞正例數可超過 30。中英各 21 詞配對，依資料集標註評分。
+- 桌面 CPU ONNX Runtime 1.32 執行專案 SigLIP 2 模型，Pillow 裁切，搭配 Kotlin 分詞、向量編解碼、分類、Room 和 Robolectric API 34 的 HybridSearchEngine，範圍為 SearchScope.CONTENT。未涵蓋 OCR、手機端完整解碼及實機效能。
+- 獨立資料夾 Picnick600 內的 index.html、summary.csv、metrics.csv、decisions.csv 可查總表、逐詞與逐圖結果。photos.csv、manifest.json、hashes.csv 及 work 內的測試與查詢檔供重現。依清單有 421 張含非商用限制，照片留在獨立評估環境，不隨產品散布，不作訓練。
+
+| 語言（逐詞平均） | 精確率 | 召回率 | F1 | 前十筆精確率 | 準確率 |
+|---|---:|---:|---:|---:|---:|
+| 中文 | 56.98% | 63.10% | 55.74% | 72.38% | 91.02% |
+| 英文 | 86.72% | 75.37% | 78.80% | 99.05% | 95.19% |
+
+每詞有大量無關照片，準確率容易偏高。以找回的正例來看，大象 3/31、elephant 29/31，火車 13/34、train 30/34，甜甜圈 5/31、donut 23/31。美食回傳 82 張中有 81 張正確，但共 163 張正例。貓的精確率已達 100%、召回率 90.2%，需防止擴詞造成退步。移除分類加分後，本批只有人物、美食、food 的排序改變，命中集合不變。
+
+### 給開發 AI 的建議與驗收方式
+
+1. 在隔離副本重跑最新交付，固定圖片雜湊、查詢、模型與搜尋設定。先比對配套參考分詞器的中英文 token ID、截斷及補齊，核對裁切、正規化與向量相似度。若不一致，先排除推論流程問題。
+2. 沿用 knowledge_packs 的離線載入與版本管理。現有 KnowledgeModels 主要處理場館、活動與節日，另建視覺概念詞表，含概念 ID、繁中別名、英文標準詞及歧義規則。從 SearchEngine.kt 的 encodeSemanticQuery 接入。單一明確物件可試英文提示，複合詞優先完整或最長匹配。保留原始查詢、修飾與否定，歧義或缺詞時回退原流程。不得改寫日期、地點、活動、來源或 OCR 條件。詞庫及提示版本納入查詢快取鍵，離線內建基本詞表。
+3. 固定門檻，分開比較原流程、英文別名、雙語單句、原文與英文分別編碼後融合。再單獨測門檻調整。記錄逐詞誤收、漏搜、精確率、召回率、F1、前十筆精確率及同機冷熱查詢延遲。優先採用效果相近且只需一次編碼的方案。
+4. 建議驗收門檻待團隊確認。相對同版基線，中文宏平均 F1 提高至少 5 個百分點，中文精確率、召回率及前十筆精確率均不下降，英文宏平均 F1 降幅不超過 1 個百分點。列出逐詞退步與失敗圖例，另測「火車站」「不是貓」「台北跨年」等語意保留案例。600 張已用來發現問題，僅作回歸，另以未參與調整的授權生活照及新查詢盲測後再決定上線。
+
+### 何時值得微調
+
+若獨立盲測仍有穩定缺口，先區分中文對齊失敗、雙語都漏搜、排序正確但遭門檻排除。只有最後一種時先校準門檻。若中文仍弱，先凍結影像端，以另行取得授權的圖文對、容易混淆的負例試做文字端 LoRA，與詞庫方案同條件比較。若雙語均看不出目標，再評估影像端調整。訓練、調參、盲測依相簿或事件隔離，排除近似連拍，不自動上傳或使用私人照片。交付前驗證 ONNX 匯出與 INT8 量化後的搜尋品質、容量、記憶體及延遲。文字端更新須清查詢快取，影像向量若有變動，須版本隔離、重建索引並驗證回滾。
+
+---
+
+## 2026-12-28｜Picnick 600 最新版回歸驗收與新使用者引導交接
+
+**搜尋回歸通過，中文搜尋品質持平。** 以 4f58204 對照 e9dd403（Room v10）。在專案外匯出 HEAD，使用固定的 COCO 600 張原圖與標註、相同模型和查詢。重新分詞、重新推論 600 張影像和 58 組文字提示，未沿用舊向量。以正式搜尋流程執行中英各 21 詞，再移除分類加分重測，共 84 次查詢。原專案僅追加本日誌。
+
+| 主測宏平均 | 中文舊版 | 中文新版 | 英文舊版 | 英文新版 |
+|---|---:|---:|---:|---:|
+| 精確率 | 56.98% | 56.98% | 86.72% | 86.72% |
+| 召回率 | 63.10% | 63.10% | 75.37% | 75.37% |
+| F1 | 55.74% | 55.74% | 78.80% | 78.80% |
+| 前十筆精確率 | 72.38% | 72.38% | 99.05% | 99.05% |
+| 準確率 | 91.02% | 91.02% | 95.19% | 95.19% |
+
+- 兩版 50,400 筆配對逐筆核對，回傳狀態、排名、分數與判定差異均為 0。模型、分詞、向量、分類、排序及計分檔的 SHA-256 一致。中文命中／誤搜／漏搜為 625／543／589，英文為 727／119／487。
+- 兩次離線 Gradle 執行成功，正式評分 PhotoBenchmarkTest 1 項通過，報表核對 420 個檢視與 600 張檔案。使用桌面 ORT CPU、Pillow、Robolectric API 34 與記憶體 Room。Gradle 仍報使用者快取 journal-1 損壞警告，未清理。未驗收真機效能、OCR、權限切換或完整 QA-27～32。
+- **探索性試算，未實裝。** 從新版主測中僅以 elephant、train、donut 的結果替代大象、火車、甜甜圈，其他 18 詞不動。中文宏平均精確率 68.00%、召回率 72.24%、F1 66.05%（增加 10.31 個百分點），多命中 61 筆、少誤搜 153 筆。事後選詞有偏差，不能當作未見資料成效。人物、腳踏車、貓的英文 F1 低於中文，避免全域強制翻譯。
+- 獨立資料夾 Picnick600-e9dd403 保存 index.html、comparison.csv、comparison.log、hashes.csv、work/benchmark.xml 與原始結果。compare.py 可在舊版 Picnick600 同層重算比較。onboarding.html 為獨立互動原型，test-onboarding.cjs 已通過模擬路徑測試。
+
+### 可立即開工的交接項目（開發 AI）
+
+**P0　保留授權安全邊界。** 先補 QA-27～32 尚缺的隔離裝置驗收。用測試媒體覆蓋全選改部分、背景撤權、程序重建及詳情頁分享。撤權後搜尋、縮圖、詳情與分享均不得暴露失權項目，重授權不應破壞仍可用的索引。不得操作使用者正式相簿。搜尋基準的 600 張全數可見，無法代替這些案例。
+
+**P1　改善中文物件查詢。** 在 encodeSemanticQuery 加入有開關、可回退的離線詞表實驗，先處理大象、火車、甜甜圈等明確單詞。以原文維持結構化條件及 OCR，只對語意向量使用別名。保留現有貓狗及美食提示。補測火車站、不是貓、台北跨年、同名場館、詞庫損壞與更新快取。先固定門檻及模型，提交逐詞差異、獨立盲測與同機延遲，再依上節建議門檻評估。禁止直接以本批答案表當產品詞表。
+
+**P1　新增可略過、可重看的新使用者引導。** 目前 MainActivity.kt 的 PicnickRoot 在無權限時只顯示歡迎頁，點一次即合併請求照片、通知與媒體位置。建議拆為下列流程，原型位於獨立報告旁的 onboarding.html。
+
+| 步驟 | 實作與驗收 |
+|---|---|
+| U1 初次開啟 | 說明本機索引、照片不上傳、首次下載模型需要網路。可略過至未授權首頁，未點授權不得觸發系統對話框或掃描。 |
+| U2 相片授權 | 由明確點擊請求系統相片權限。Android 14+ 支援部分授權與重選，舊版依實際能力顯示。拒絕時提供稍後、重試或前往設定，禁止循環彈窗。通知與媒體位置在相應功能另行說明，拒絕不得阻斷一般瀏覽。 |
+| U3 模型與索引 | 沿用 IndexSettingsSheet 的模型狀態、大小與下載流程。可稍後下載，離線或失敗可重試，文字與日期功能照常可用。依實際狀態呈現索引進度，區分尚未完成、無權限、無照片和查無結果。模型就緒才提供內容搜尋範例。 |
+| U4 持久化 | 完成或略過後保存引導版本，既有使用者升級不強制重播。設定提供重看，重看不得清除索引或重新啟動下載。引導狀態與實際權限分離，回前景重新檢查權限。 |
+| U5 驗收證據 | 補 Compose UI 測試及隔離裝置錄證，含全新安裝、升級、旋轉、程序回收、拒絕、部分授權、撤權、離線重試、大字體與 TalkBack。確認重進不重複排程。原型只驗證流程，Android 功能待實作與驗收。 |
+
+
+---
+
+## 2026-12-28｜第六輪獨立驗收 QA-27～32（e9dd403，Room v10）
+
+**結論為退回補修。** QA-28 的交易回滾與資料保留通過本輪測試。QA-27、29、30、31、32 各有新增反例。優先封住 QA-33、34 的可見性缺口。撤權後的資料可讀性與交易是否保住收藏分開評分。
+
+### 方法與證據
+
+- 開始時以 git archive 匯出 e9dd403 至 %TEMP%\picnick-qa6-e9dd403。原專案僅追加本日誌。驗收中工作樹另有開發變更，未混入本輪。只用合成資料、Robolectric API 34、Room、替身 MediaStore 與定位輸入，不接觸實機相簿。
+- 先在隔離副本用 JDK 17、Gradle 8.11.1 執行 --offline --no-daemon --no-watch-fs :app:testDebugUnitTest --rerun。9 組 XML 共 **58 通過、0 失敗、0 錯誤、0 跳過**，包含 Phase1Round2RegressionTest 15/15、Phase1DataSafetyRegressionTest 10/10 及 RoomMigrationTest 6/6。
+- 再於副本的 app/src/test/java/com/picnick/app/domain/ 增加 SixthAuditTest.kt，沿用正式測試的假資料提供者與鎖閂，增加交錯順序、身分重用和負例。用相同 Gradle 選項執行 :app:testDebugUnitTest --tests '*SixthAuditTest' --rerun。首次 12 項中 8 項失敗，擴充至 **18 項中 6 通過、12 斷言失敗**，原 8 個失敗全部重現。兩次有重疊，不累加。測試任務因斷言失敗而退出，並非編譯失敗。
+- 副本 original/ 保存原套件 XML，first.xml 是首次新增測試，app/build/test-results/testDebugUnitTest/TEST-com.picnick.app.domain.SixthAuditTest.xml 是最終結果。另存獨立 QA6-e9dd403 證據目錄，含測試原始碼及上述 XML。舊套件可先不放入 SixthAuditTest.kt 重跑。
+
+### 分項判定
+
+| 目標 | 本輪實測 | 判定 |
+|---|---|---|
+| QA-27 | 原啟動縮權、null 游標、中斷、提交前變更通過。新增 q27Security 拒絕與重授通過。同級改選、取消和交易內撤權仍讀得到舊列。 | 未通過，QA-33、34 |
+| QA-28 | q28AfterActualDelete 在交易已執行刪除、保存同步狀態後才放入新請求，舊交易回滾，B 全欄與向量一致。q28Reverse 反向縮權保留資料並隱藏 B。q28Bulk 將 3,688 筆縮為 10 再恢復，逐筆人工標記、OCR、城市、索引及向量等差異 0。可信完整空集合清空索引，未呼叫媒體刪除。 | 所測交易案例通過 |
+| QA-29 | 開發端的 Coil 熱快取撤權、詳情退出、隱藏 ID 後延遲縮圖與搜尋皆重跑通過。但 ID 仍可見而照片已變時，舊搜尋與縮圖可重新出現。 | 未通過，QA-35 |
+| QA-30 | 同名重用且修改秒數不同的原反例通過。同秒重用仍繼承人工標記。純改名搬移保住收藏及 OCR，但清單欄位未更新。 | 未通過，QA-36、37 |
+| QA-31 | 同秒大小／尺寸改變、時間回退及同列舊寫入防護通過。q31RollbackAndRetry 確認回退後連續失敗三次，重試只計一次，舊錯誤無效。刪除後重建仍可接受舊 OCR。 | 未通過，QA-35、38 |
+| QA-32 | 原地名延遲及錯座標測試通過。q32RemovedAndHidden 確認合法更新 1 列，移除 GPS、隱藏、同秒改版後舊更新均 0 列。重建後若版本、修改秒數和座標碰巧相同，舊地名仍能覆蓋。 | 未通過，QA-38 |
+
+### 新反例與開發 AI 複驗標準
+
+1. **QA-33（P0）部分授權改選與取消仍沿用舊範圍。** q27PartialReselection 將部分授權 [1,2] 改為 [1,3]，重開磁碟 Room 與掃描器，同步前時間軸仍為 [1,2]、搜尋 probeB 回 [2]、詳情 DAO 可讀 2，同步後才是 [1,3]。q27DuringPartialQuery 在同級改選提交前亦命中 2。q27Cancelled 在完整改部分時取消提交，仍命中 2，重試才只剩 1。MediaStoreScanner 啟動僅看上次授權等級。部分授權每次重新確認前須隔離不確定列及既有畫面結果，取消不得放行，舊取消不得覆蓋新成功。重授後標記須恢復。
+2. **QA-34（P0）交易回滾恢復已撤權列。** q27RevokedInsideTransaction 在 deleteByIds 執行後將 FULL 改為 NONE，不啟動後續同步。結果 Superseded，收藏仍在，但時間軸 [1,2]、搜尋 [2]。應區分新請求取代與真實失權，回滾後按最新授權及世代安全隔離。驗收須在沒有第二次同步時也立即零可讀，另確認不會清掉新成功結果。
+3. **QA-35（P1）舊搜尋與縮圖只核對 ID 可見性。** q29EditedSearch、q29ReusedSearch 在編碼暫停時同秒改大小或換成同 ID 新照片，舊查詢都回 [2]，修改後的新文字查詢已無命中。q29EditedThumb、q29ReusedThumb 在 loadThumbnail 等待時更新並驅逐快取，恢復後兩案都回傳 DrawableResult 並重建 t_2_256.jpg。需把媒體身分及內容版本納入查詢結果驗證與縮圖鍵，寫檔、回填及發布前重驗。新圖可用、舊結果不得回傳或重建。縮圖使用模擬位圖，未比對真機畫素。
+4. **QA-36（P1）同秒同名 ID 重用繼承標記。** q30SameSecondIdentity 先隱藏 2，再用相同名稱、ID、修改秒數但不同拍攝時間、目錄、寬度和大小重新出現。版本已升至 2，仍為收藏、手動分類 food。isMediaIdReused 因秒數相同提前排除。需合併其他身分證據，身分不明先隔離標記，保留原圖可恢復性。普通修圖仍應保留標記。
+5. **QA-37（P2）改名搬移後名稱與相簿過期。** q30RenameMove 將 IMG_2.jpg／Camera 改為 new.jpg／Moved，成功同步後資料列仍是舊值。確認為同一照片時同步名稱與相簿，並保留收藏、分類與有效分析。
+6. **QA-38（P1）刪除再插入後舊工作可寫入新照片。** q31DeleteReinsert 先確認 2 已完整刪除，再插入同 ID 同修改秒數的新圖。contentVersion 從 1 重新開始，舊 OCR 寫入 1 列，搜尋 stale 命中 [2]。q32ReinsertSameGps 另令新圖座標相同，舊地名更新 1 列並覆蓋 Fresh。需增加跨刪除重建不重用的列身分，所有背景成功、失敗及地名寫回都須核對。舊回呼應影響 0 列，新工作仍可成功。這是刻意構造的碰撞條件，未量測裝置發生率。
+
+### 驗收邊界
+
+本機未找到隔離 AVD 或已裝 SDK 系統映像。Android 14+ 真實設定改選、背景撤權、程序死亡重啟、各尺寸與預載、已開啟詳情及分享、ViewModel 是否短暫發布舊結果，以及 Android 13 以下完整授權／拒絕仍待隔離裝置驗證。上述 Room、引擎與縮圖層證據不代表已在實機畫面看到資料外洩。未對正式手機撤權、清資料或安裝 APK。
+
+另在相同隔離副本執行 :app:assembleDebug 成功，產物 app/build/outputs/apk/debug/app-debug.apk。Gradle 仍出現本機 journal-1/file-access.bin 快取損壞警告，未修改使用者快取設定。
+
+
+---
+
+## 2026-12-28｜P1 開發交付紀錄（離線視覺概念詞表 ＋ 新使用者引導與權限流程 U1～U5）
+
+**狀態：待獨立 QA 複驗**（P0 `QA-27～QA-32` 隔離裝置驗收與 P1 600 張基準／模擬器 U5 錄證，依使用者指示交由獨立 QA 執行）
+
+### 1. 變更摘要（Room 維持 `version = 10`，未動用 schema migration，無 `.fallbackToDestructiveMigration()`）
+
+#### P1-A：可開關、可回退的離線視覺概念詞表
+- 新增 [visual_concepts_seed.json](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/main/assets/knowledge_seed/visual_concepts_seed.json)：收錄 74 筆日常繁中／英文視覺概念（動物、交通、餐飲、日用品、場景、運動；涵蓋 `大象`→`an elephant`、`火車`→`a train`、`甜甜圈`→`a donut` 等），**未納入** `貓`／`狗`／`人物`／`腳踏車`／`美食`／`風景`／`夜景`／`旅遊`／`cosplay` 等既有表現已佳的查詢，亦非從基準答案表照搬。
+- 更新 [KnowledgeModels.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/main/java/com/picnick/app/data/knowledge/KnowledgeModels.kt) 與 [KnowledgePackManager.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/main/java/com/picnick/app/data/knowledge/KnowledgePackManager.kt)：新增 `VISUAL_CONCEPTS("visual_concepts")` 類型、`VisualConceptEntry`、`visualConceptsVersion` 與 `onSnapshotUpdated` 回呼；遠端下載包逐檔 `runCatching` 隔離，損壞 JSON 不會破壞 APK 內建種子包。
+- 新增 [VisualConceptResolver.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/main/java/com/picnick/app/domain/VisualConceptResolver.kt)：
+  - 僅對非歧義、完整精準別名對齊英文提示詞；複合詞（如 `火車站`、`台北跨年`）不改寫。
+  - 內建否定詞防護（`不是`／`不要`／`沒有`／`無`／`非`／`不含`／`別`／`not`／`no`／`without`）與場館／活動／節日精準同名碰撞防護。
+  - 保留既有高準確提示詞（`貓`、`狗`、`人物`、`美食`、`腳踏車`、`風景`、`夜景`、`旅遊`、`cosplay`）。
+  - 快取命名空間為 `v2_lex<ver>`（關閉時為 `v2_lex0`）。
+- 更新 [MultimodalEmbedder.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/main/java/com/picnick/app/ai/MultimodalEmbedder.kt) 與 [SearchEngine.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/main/java/com/picnick/app/domain/SearchEngine.kt)：`encodeText(query, cacheNamespace)` 納入版本化命名空間並新增 `clearTextCache()`；`HybridSearchEngine` 僅對語意向量接入 `VisualConceptResolver`，OCR、日期、地點、活動、來源篩選與門檻均未變更。
+- **回退開關**：`AppPreferences.enableVisualConceptLexicon`（預設 `true`），可於 [IndexSettingsSheet.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/main/java/com/picnick/app/ui/screens/IndexSettingsSheet.kt) 的「**中文語意概念詞表強化**」開關即時切換，切換或知識包更新皆會清除文字向量快取。
+
+#### P1-B：可略過、可重看的新使用者引導與權限拆分（U1～U4）
+- 更新 [AppPreferences.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/main/java/com/picnick/app/data/settings/AppPreferences.kt)：新增 `onboardingCompletedVersion`（`CURRENT_ONBOARDING_VERSION = 1`）與 `enableVisualConceptLexicon`。
+- 新增 [OnboardingScreen.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/main/java/com/picnick/app/ui/screens/OnboardingScreen.kt)：
+  - **U1 (`PRIVACY`)**：說明本機索引、絕不上傳照片、僅首次下載模型需要網路；支援「先略過」直達未授權首頁，不觸發權限視窗或掃描。
+  - **U2 (`PERMISSION`)**：拆分相片權限（API 34+：`READ_MEDIA_IMAGES` + `READ_MEDIA_VISUAL_USER_SELECTED`；API 33：`READ_MEDIA_IMAGES`；API 29–32：`READ_EXTERNAL_STORAGE`）與選填通知／EXIF 位置權限。支援 Android 14+ 部分授權「重新選擇相片」與拒絕後「重試授權／前往系統設定／稍後再說」，不循環彈窗。
+  - **U3 (`MODEL_AND_INDEX`)**：沿用 `ModelDownloadState` 呈現大小、下載進度、重試與「稍後再下載」；僅在 `ModelDownloadState.Ready` 時顯示內容搜尋範例；依權限與索引數量區分尚未授權／無照片／索引中／已完成。
+  - 全頁面支援 `verticalScroll`、`systemBarsPadding`／`imePadding` 與 TalkBack 標題／說明語意，兼容大字體。
+- 更新 [PicnickApp.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/main/java/com/picnick/app/PicnickApp.kt)、[PicnickViewModel.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/main/java/com/picnick/app/ui/PicnickViewModel.kt)、[MainActivity.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/main/java/com/picnick/app/MainActivity.kt)、[SearchScreen.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/main/java/com/picnick/app/ui/screens/SearchScreen.kt) 與 [IndexSettingsSheet.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/main/java/com/picnick/app/ui/screens/IndexSettingsSheet.kt)：
+  - 新增 `prefsReady` 防止既有使用者升級時閃現新手導覽；`quickStartCompleted` 或已授部分／完整權限之既有使用者靜默升級 `onboardingCompletedVersion = 1`。
+  - 「重看新手使用導覽」僅切換 `replayingOnboarding`，不清除索引、不自動下載模型。
+  - 統一 `onAccessLevelObserved` 進行去抖動與層級判斷，避免旋轉／重組或 `LaunchedEffect` + `ON_RESUME` 重複掃描與重複排程 WorkManager；未授權且完成導覽時呈現乾淨未授權首頁。
+  - `SearchScreen` 僅於模型 `Ready` 顯示語意內容範例，並於查無結果時區分無已授權照片／索引進行中／條件無匹配。
+
+### 2. 測試與建置驗證
+- 既有測試調整：[Phase1Round2RegressionTest.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/test/java/com/picnick/app/domain/Phase1Round2RegressionTest.kt) 的 `b3SearchInFlight` 因 Kotlin 介面委派轉發新增預設方法 `encodeText(query, cacheNamespace)` 而超時，已補上覆寫委派轉接回 `encodeText(query)`（非放寬斷言）。
+- 新增測試：
+  - [VisualConceptLexiconTest.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/test/java/com/picnick/app/domain/VisualConceptLexiconTest.kt)（5 項）：種子載入與 `大象`／`火車`／`甜甜圈` 開關回退、既有提示詞保留、複合詞／否定詞／場館活動節日碰撞防護、損壞 JSON 隔離與 v2 版本快取命名空間切換、`HybridSearchEngine` 僅對語意路徑使用詞表且不影響截圖與 OCR。
+  - [OnboardingFlowTest.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/test/java/com/picnick/app/ui/OnboardingFlowTest.kt)（4 項）：各 API 權限拆分、升級保護與自動顯示條件、索引狀態文案區分、各步驟與 `fontScale = 1.6f` 大字體／重播模式於 Robolectric 渲染零崩潰且無自動彈窗。
+- 單元測試總結果（`.\gradlew.bat :app:testDebugUnitTest --console=plain`）：**67 / 67 通過（0 failures, 0 errors, 0 skipped）**。
+- Debug APK 驗證：`app/build/outputs/apk/debug/app-debug.apk`（`591` 個條目，`jar -tf` EXIT=0，大小 `222838028` bytes，SHA-256 `E5BAB7FFCD84BDA22FE54591DBE8F085C6822C0D0D4C4D7D471D9392872A9E29`）。
+- 實機安裝：`a4b22b2e` 目前未連線至 ADB，**本次未執行 `adb install -r`**（待接回測試機後可安全覆蓋安裝，嚴禁解除安裝或清除資料）。
+
+### 3. 待獨立 QA 複驗項目
+1. **P0**：於隔離裝置／模擬器補齊 `QA-27～QA-32` 端對端驗證（全選改部分、背景撤權、程序回收重建、詳情頁撤權與分享、Android 13 以下裝置）。
+2. **P1-A**：於固定 Picnick 600 基準對比 `enableVisualConceptLexicon = false` vs `true` 的逐詞 Precision／Recall／F1／P@10 與同機冷熱延遲，並另以授權生活照盲測。
+3. **P1-B（U5）**：於隔離裝置補齊全新安裝、升級、旋轉、程序回收、拒絕、部分授權、撤權、離線重試、大字體與 TalkBack 錄證，並確認未重複排程 WorkManager。

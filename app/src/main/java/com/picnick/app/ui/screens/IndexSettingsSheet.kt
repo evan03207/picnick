@@ -53,7 +53,12 @@ fun IndexSettingsSheet(
     onToggleAutoUpdateKnowledge: (Boolean) -> Unit,
     onCheckKnowledgeUpdateNow: () -> Unit,
     onReResolvePlaces: () -> Unit,
-    onCancelReResolvePlaces: () -> Unit = {}
+    onCancelReResolvePlaces: () -> Unit = {},
+    onToggleVisualConceptLexicon: (Boolean) -> Unit = {},
+    onReplayOnboarding: () -> Unit = {},
+    hasMediaAccess: Boolean = true,
+    onRequestMediaPermission: (() -> Unit)? = null,
+    onOpenAppSettings: (() -> Unit)? = null
 ) {
     val progress = if (stats.totalCount > 0) {
         stats.indexedCount.toFloat() / stats.totalCount.toFloat()
@@ -82,11 +87,30 @@ fun IndexSettingsSheet(
                 )
                 LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Button(onClick = onTogglePause) {
+                    Button(onClick = onTogglePause, enabled = hasMediaAccess) {
                         Text(if (prefs.isIndexingPaused) "恢復索引" else "暫停索引")
                     }
-                    OutlinedButton(onClick = onQuickIndexNow) {
+                    OutlinedButton(onClick = onQuickIndexNow, enabled = hasMediaAccess) {
                         Text("立即索引全部剩餘照片")
+                    }
+                }
+                if (!hasMediaAccess) {
+                    Text(
+                        text = "尚未授權相片存取，授權後才會啟動本機索引。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (onRequestMediaPermission != null) {
+                            OutlinedButton(onClick = onRequestMediaPermission) {
+                                Text("授權相片存取")
+                            }
+                        }
+                        if (onOpenAppSettings != null) {
+                            OutlinedButton(onClick = onOpenAppSettings) {
+                                Text("前往系統設定")
+                            }
+                        }
                     }
                 }
                 if (failedIndexCount > 0) {
@@ -169,10 +193,28 @@ fun IndexSettingsSheet(
             // 單向離線知識包管理（公開活動 / 場館 / 節日）
             Text("公開活動與地標知識包（單向只讀）", style = MaterialTheme.typography.titleSmall)
             Text(
-                text = "已載入：${knowledgeSnapshot.venues.size} 個場館地標 · ${knowledgeSnapshot.events.size} 筆公開活動 · ${knowledgeSnapshot.holidays.size} 個節日（絕不上傳任何照片或搜尋紀錄）",
+                text = "已載入：${knowledgeSnapshot.venues.size} 個場館地標 · ${knowledgeSnapshot.events.size} 筆公開活動 · ${knowledgeSnapshot.holidays.size} 個節日 · ${knowledgeSnapshot.visualConcepts.size} 個視覺概念（絕不上傳任何照片或搜尋紀錄）",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("中文語意概念詞表強化", style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        "離線將單一明確中文名詞對齊語意向量，可隨時關閉回退（詞表 v${knowledgeSnapshot.visualConceptsVersion}）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = prefs.enableVisualConceptLexicon,
+                    onCheckedChange = onToggleVisualConceptLexicon
+                )
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -255,10 +297,19 @@ fun IndexSettingsSheet(
                         Text("取消解析")
                     }
                 } else {
-                    OutlinedButton(onClick = onReResolvePlaces) {
+                    OutlinedButton(onClick = onReResolvePlaces, enabled = hasMediaAccess) {
                         Text("精準重解析地點")
                     }
                 }
+            }
+
+            HorizontalDivider()
+
+            OutlinedButton(
+                onClick = onReplayOnboarding,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("重看新手使用導覽")
             }
 
             Spacer(Modifier.height(20.dp))

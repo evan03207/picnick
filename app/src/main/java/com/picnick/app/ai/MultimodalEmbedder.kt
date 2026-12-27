@@ -61,6 +61,8 @@ interface MultimodalEmbedder {
     suspend fun unloadTextModel() {}
     suspend fun encodeImage(bitmap: Bitmap): FloatArray?
     suspend fun encodeText(query: String): FloatArray?
+    suspend fun encodeText(query: String, cacheNamespace: String): FloatArray? = encodeText(query)
+    fun clearTextCache() {}
     suspend fun classifyImageEmbedding(imageEmbedding: FloatArray): Pair<String, Float>?
 }
 
@@ -249,10 +251,19 @@ class OnnxMultimodalEmbedder(
         }
     }
 
-    override suspend fun encodeText(query: String): FloatArray? = withContext(Dispatchers.Default) {
+    override suspend fun encodeText(query: String): FloatArray? =
+        encodeText(query, cacheNamespace = "default")
+
+    override fun clearTextCache() {
+        synchronized(textCacheLock) {
+            textEmbeddingCache.clear()
+        }
+    }
+
+    override suspend fun encodeText(query: String, cacheNamespace: String): FloatArray? = withContext(Dispatchers.Default) {
         val normalizedKey = query.trim().lowercase()
         if (normalizedKey.isEmpty()) return@withContext null
-        val cacheKey = "${config.version}:$normalizedKey"
+        val cacheKey = "${config.version}:$cacheNamespace:$normalizedKey"
         synchronized(textCacheLock) {
             textEmbeddingCache[cacheKey]?.let { return@withContext it }
         }
@@ -309,7 +320,7 @@ class OnnxMultimodalEmbedder(
                 if (!missingModel) {
                     if (encoded != null) {
                         synchronized(textCacheLock) {
-                            textEmbeddingCache["${config.version}:$normalizedKey"] = encoded
+                            textEmbeddingCache["${config.version}:$cacheNamespace:$normalizedKey"] = encoded
                         }
                     }
                     return@withContext encoded

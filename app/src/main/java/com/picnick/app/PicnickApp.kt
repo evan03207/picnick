@@ -32,8 +32,13 @@ class AppContainer(context: Context) {
 
     val preferences = AppPreferences(appContext)
     val modelManager = ModelManager(appContext)
-    val knowledgePackManager = KnowledgePackManager(appContext)
     val embedder: MultimodalEmbedder = OnnxMultimodalEmbedder(modelManager)
+    val knowledgePackManager = KnowledgePackManager(
+        context = appContext,
+        onSnapshotUpdated = { embedder.clearTextCache() }
+    )
+    @Volatile
+    var visualConceptLexiconEnabled: Boolean = true
     val ocrEngine = OcrEngine()
     val faceQualityAnalyzer = FaceQualityAnalyzer()
     lateinit var searchEngine: HybridSearchEngine
@@ -65,7 +70,13 @@ class AppContainer(context: Context) {
     )
 
     init {
-        searchEngine = HybridSearchEngine(photoDao, embedder, knowledgePackManager, eventLabelDao)
+        searchEngine = HybridSearchEngine(
+            photoDao = photoDao,
+            embedder = embedder,
+            knowledgePackManager = knowledgePackManager,
+            eventLabelDao = eventLabelDao,
+            isVisualConceptLexiconEnabled = { visualConceptLexiconEnabled }
+        )
     }
 }
 

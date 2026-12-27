@@ -112,6 +112,7 @@ import com.picnick.app.ai.ModelDownloadState
 import com.picnick.app.data.geo.PlaceNameLocalizer
 import com.picnick.app.data.local.BucketCount
 import com.picnick.app.data.local.CityCount
+import com.picnick.app.data.local.IndexProgressStats
 import com.picnick.app.data.local.PhotoSourceType
 import com.picnick.app.data.local.RecentSearchEntity
 import com.picnick.app.data.local.SmartAlbumEntity
@@ -167,6 +168,7 @@ fun SearchScreen(
     venues: List<String>,
     buckets: List<BucketCount>,
     modelState: ModelDownloadState,
+    indexStats: IndexProgressStats = IndexProgressStats(0, 0),
     onQueryChange: (String) -> Unit,
     onSubmitSearch: (String) -> Unit,
     onClearSearch: () -> Unit,
@@ -880,6 +882,21 @@ fun SearchScreen(
                             )
                         }
                     }
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("語意內容搜尋範例", style = MaterialTheme.typography.titleSmall)
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OnboardingPolicy.readyContentExamples.forEach { example ->
+                                AssistChip(
+                                    onClick = { onSubmitSearch(example) },
+                                    label = { Text(example) }
+                                )
+                            }
+                        }
+                    }
                 }
 
                 Surface(
@@ -983,9 +1000,15 @@ fun SearchScreen(
             }
 
             if (state.results.isEmpty() && !state.isSearching) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                val emptyMessage = when {
+                    indexStats.totalCount == 0 -> "目前沒有可顯示的已授權照片"
+                    indexStats.indexedCount < indexStats.totalCount ->
+                        "索引仍在進行中（${indexStats.indexedCount} / ${indexStats.totalCount} 張），尚有照片未完成辨識；也可調整條件再試"
+                    else -> "沒有符合條件的照片，試試換個關鍵字或移除部分膠囊條件"
+                }
+                Box(modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
                     Text(
-                        "沒有符合條件的照片，試試換個關鍵字或移除部分膠囊條件",
+                        emptyMessage,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
