@@ -549,32 +549,38 @@ class Phase1Round2RegressionTest {
 
     @Test
     fun b2DetailClose() {
-        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
-        val photo = runBlocking {
-            seedB()
-            dao.getPhoto(2L)
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val activity = controller.get()
+        try {
+            val photo = runBlocking {
+                seedB()
+                dao.getPhoto(2L)
+            }
+            val flow = MutableStateFlow(photo)
+            var closed = 0
+            activity.setContent {
+                PhotoDetailScreen(
+                    photoIds = listOf(2L),
+                    initialPhotoId = 2L,
+                    loadPhoto = { flow },
+                    onBack = { closed++ },
+                    onToggleFavorite = {},
+                    onDeletedConfirmed = {}
+                )
+            }
+            val loop = Shadows.shadowOf(Looper.getMainLooper())
+            loop.idleFor(700, TimeUnit.MILLISECONDS)
+            assertEquals(0, closed)
+            runBlocking {
+                syncRows(MediaAccessLevel.PARTIAL, row(1L))
+                flow.value = dao.getPhoto(2L)
+            }
+            loop.idleFor(700, TimeUnit.MILLISECONDS)
+            assertEquals(1, closed)
+        } finally {
+            runCatching { controller.pause().stop().destroy() }
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
         }
-        val flow = MutableStateFlow(photo)
-        var closed = 0
-        activity.setContent {
-            PhotoDetailScreen(
-                photoIds = listOf(2L),
-                initialPhotoId = 2L,
-                loadPhoto = { flow },
-                onBack = { closed++ },
-                onToggleFavorite = {},
-                onDeletedConfirmed = {}
-            )
-        }
-        val loop = Shadows.shadowOf(Looper.getMainLooper())
-        loop.idleFor(700, TimeUnit.MILLISECONDS)
-        assertEquals(0, closed)
-        runBlocking {
-            syncRows(MediaAccessLevel.PARTIAL, row(1L))
-            flow.value = dao.getPhoto(2L)
-        }
-        loop.idleFor(700, TimeUnit.MILLISECONDS)
-        assertEquals(1, closed)
     }
 
     @Test

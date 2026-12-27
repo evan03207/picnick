@@ -148,6 +148,7 @@ class OnboardingFlowTest {
             }
             Shadows.shadowOf(Looper.getMainLooper()).idle()
             controller.pause().stop().destroy()
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(100, java.util.concurrent.TimeUnit.MILLISECONDS)
         }
 
         // 未明確點擊授權按鈕前，進入任何步驟均不得自動觸發權限請求

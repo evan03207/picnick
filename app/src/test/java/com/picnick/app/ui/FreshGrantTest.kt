@@ -133,6 +133,7 @@ class FreshGrantTest {
 
     @Before
     fun setUp() {
+        resetComposeUiDispatcher()
         ShadowIndexCoordinator.reset()
         EmptyMediaProvider.rows = emptyList()
         app = ApplicationProvider.getApplicationContext()
@@ -172,6 +173,37 @@ class FreshGrantTest {
         ReflectionHelpers.setStaticField(PicnickDatabase::class.java, "instance", null)
         resetAndroidViewModelFactory()
         resetDataStoreSingleton()
+        resetComposeUiDispatcher()
+    }
+
+    private fun resetComposeUiDispatcher() {
+        runCatching {
+            val clazz = androidx.compose.ui.platform.AndroidUiDispatcher::class.java
+            val mainField = clazz.getDeclaredField("Main\$delegate").apply { isAccessible = true }
+            val lazy = mainField.get(null) as? Lazy<*>
+            if (lazy != null && lazy.isInitialized()) {
+                val mainCtx = lazy.value as? kotlin.coroutines.CoroutineContext
+                val dispatcher = mainCtx?.get(kotlin.coroutines.ContinuationInterceptor)
+                if (dispatcher != null && clazz.isInstance(dispatcher)) {
+                    val lock = clazz.getDeclaredField("lock").apply { isAccessible = true }.get(dispatcher)!!
+                    synchronized(lock) {
+                        clazz.getDeclaredField("choreographer").apply { isAccessible = true }
+                            .set(dispatcher, android.view.Choreographer.getInstance())
+                        clazz.getDeclaredField("handler").apply { isAccessible = true }
+                            .set(dispatcher, android.os.Handler(Looper.getMainLooper()))
+                        clazz.getDeclaredField("scheduledTrampolineDispatch").apply { isAccessible = true }
+                            .setBoolean(dispatcher, false)
+                        clazz.getDeclaredField("scheduledFrameDispatch").apply { isAccessible = true }
+                            .setBoolean(dispatcher, false)
+                        (clazz.getDeclaredField("toRunTrampolined").apply { isAccessible = true }.get(dispatcher) as? MutableCollection<*>)?.clear()
+                        (clazz.getDeclaredField("toRunOnFrame").apply { isAccessible = true }.get(dispatcher) as? MutableList<*>)?.clear()
+                        (clazz.getDeclaredField("spareToRunOnFrame").apply { isAccessible = true }.get(dispatcher) as? MutableList<*>)?.clear()
+                    }
+                }
+            }
+            val currentThreadField = clazz.getDeclaredField("currentThread").apply { isAccessible = true }
+            (currentThreadField.get(null) as? ThreadLocal<*>)?.remove()
+        }
     }
 
     private fun resetAndroidViewModelFactory() {

@@ -2,6 +2,7 @@ package com.picnick.app.ui
 
 import android.app.Application
 import android.net.Uri
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.picnick.app.PicnickApp
@@ -57,13 +58,31 @@ sealed interface PlaceResolveState {
     data class Done(val updated: Int, val total: Int) : PlaceResolveState
 }
 
+enum class SearchPhase {
+    IDLE,
+    DEBOUNCING,
+    SEARCHING_LIGHT,
+    SEARCHING_HINT,
+    PRELIMINARY_MATCHED,
+    SEARCHING_SLOW,
+    COMPLETED,
+    CANCELLED,
+    FAILED
+}
+
 data class SearchUiState(
     val filter: SearchFilter = SearchFilter(),
     val results: List<SearchResultItem> = emptyList(),
     val inferredChips: List<InferredChip> = emptyList(),
     val highlightTerms: List<String> = emptyList(),
     val isSearching: Boolean = false,
-    val activeHeaderTitle: String? = null
+    val activeHeaderTitle: String? = null,
+    val querySeq: Long = 0L,
+    val phase: SearchPhase = SearchPhase.IDLE,
+    val preliminaryCount: Int? = null,
+    val isAiInferencePath: Boolean = false,
+    val elapsedMs: Long = 0L,
+    val errorMessage: String? = null
 )
 
 class PicnickViewModel(application: Application) : AndroidViewModel(application) {
@@ -146,9 +165,14 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     private val _embedderError = MutableStateFlow<String?>(null)
     val embedderError: StateFlow<String?> = _embedderError.asStateFlow()
 
+    internal var elapsedMsProvider: () -> Long = { SystemClock.elapsedRealtime() }
+
     private var searchJob: Job? = null
+    private var stageTimerJob: Job? = null
     private var placeResolveJob: Job? = null
     private var accessSyncJob: Job? = null
+    private var currentQuerySeq: Long = 0L
+    private var lastRetryAction: (() -> Unit)? = null
     private var lastObservedAccessLevel: MediaAccessLevel? = null
     private var lastSyncStartedAtMillis: Long = 0L
     private var lastQuickStartLimitEnqueued: Int = 0
@@ -203,6 +227,15 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
         if (level == MediaAccessLevel.NONE) {
             lastObservedAccessLevel = MediaAccessLevel.NONE
             lastQuickStartLimitEnqueued = 0
+            val hasActiveSearch = _searchState.value.filter.hasActiveConstraints ||
+                _searchState.value.activeHeaderTitle != null ||
+                _searchState.value.results.isNotEmpty() ||
+                _searchState.value.isSearching ||
+                _searchState.value.phase != SearchPhase.IDLE ||
+                lastRetryAction != null
+            if (hasActiveSearch) {
+                clearSearch()
+            }
             // 全新安裝尚未授權且索引為空時，不觸發背景掃描或取消工作
             val shouldCleanup = prevLevel != null && prevLevel != MediaAccessLevel.NONE ||
                 indexStats.value.totalCount > 0 ||
@@ -232,27 +265,64 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
         lastObservedAccessLevel = level
         lastSyncStartedAtMillis = now
         accessSyncJob?.cancel()
-        if ((forceResync || levelChanged) && _searchState.value.filter.hasActiveConstraints) {
+        val initialPhase = _searchState.value.phase
+        val isSearchResyncable = initialPhase != SearchPhase.CANCELLED &&
+            initialPhase != SearchPhase.IDLE
+        val savedRetryAction = if (isSearchResyncable) lastRetryAction else null
+        val hadActiveSearch = isSearchResyncable && (
+            _searchState.value.filter.hasActiveConstraints ||
+                _searchState.value.activeHeaderTitle != null ||
+                savedRetryAction != null
+            )
+        val syncObservedSeq = currentQuerySeq
+        var pendingSyncSeq: Long? = null
+        if ((forceResync || levelChanged) && hadActiveSearch) {
+            val seq = ++currentQuerySeq
+            pendingSyncSeq = seq
+            searchJob?.cancel()
+            searchJob = null
+            stageTimerJob?.cancel()
+            stageTimerJob = null
             _searchState.update {
                 it.copy(
+                    querySeq = seq,
+                    phase = SearchPhase.SEARCHING_LIGHT,
                     results = emptyList(),
                     inferredChips = emptyList(),
                     highlightTerms = emptyList(),
+                    preliminaryCount = null,
+                    elapsedMs = 0L,
+                    errorMessage = null,
                     isSearching = true
                 )
             }
         }
+        val expectedSeq = pendingSyncSeq ?: syncObservedSeq
         accessSyncJob = viewModelScope.launch {
             val syncResult = container.mediaStoreScanner.syncMediaStoreWithResult()
-            if (syncResult is MediaSyncResult.Success && _searchState.value.filter.hasActiveConstraints) {
-                triggerSearch(debounceMs = 0L)
-            } else if (syncResult !is MediaSyncResult.Success && _searchState.value.filter.hasActiveConstraints) {
+            val curState = _searchState.value
+            val stillHasActiveSearch = curState.filter.hasActiveConstraints ||
+                curState.activeHeaderTitle != null ||
+                lastRetryAction != null
+            val notSupersededByUser = currentQuerySeq == expectedSeq &&
+                curState.phase != SearchPhase.CANCELLED &&
+                curState.phase != SearchPhase.IDLE
+            if (syncResult is MediaSyncResult.Success && hadActiveSearch && notSupersededByUser && stillHasActiveSearch) {
+                if (curState.filter.hasActiveConstraints) {
+                    triggerSearch(debounceMs = 0L)
+                } else if (savedRetryAction != null) {
+                    savedRetryAction.invoke()
+                }
+            } else if (syncResult !is MediaSyncResult.Success && hadActiveSearch && notSupersededByUser && stillHasActiveSearch) {
                 _searchState.update {
                     it.copy(
                         results = emptyList(),
                         inferredChips = emptyList(),
                         highlightTerms = emptyList(),
-                        isSearching = false
+                        preliminaryCount = null,
+                        phase = SearchPhase.FAILED,
+                        isSearching = false,
+                        errorMessage = "權限或相片同步未完成，請重試"
                     )
                 }
             }
@@ -437,6 +507,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
         _searchState.update {
             it.copy(filter = it.filter.copy(query = "$current$sep$prefix"))
         }
+        triggerSearch(debounceMs = 380L)
     }
 
     fun setCityFilter(city: String?) {
@@ -492,44 +563,114 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun openSameSession(photo: PhotoEntity) {
-        searchJob?.cancel()
-        searchJob = viewModelScope.launch {
-            _searchState.value = SearchUiState(
-                filter = SearchFilter(query = ""),
-                isSearching = true,
-                activeHeaderTitle = "同場拍攝（±4 小時）"
-            )
-            val items = container.searchEngine.findSameSessionPhotos(photo, windowHours = 4L)
-            _searchState.update { it.copy(results = items, isSearching = false) }
+        val retry = { openSameSession(photo) }
+        runDirectActionSearch(
+            headerTitle = "同場拍攝（±4 小時）",
+            retryAction = retry
+        ) {
+            container.searchEngine.findSameSessionPhotos(photo, windowHours = 4L)
         }
     }
 
     fun openSimilarPhotos(photo: PhotoEntity) {
-        searchJob?.cancel()
-        searchJob = viewModelScope.launch {
-            _searchState.value = SearchUiState(
-                filter = SearchFilter(query = ""),
-                isSearching = true,
-                activeHeaderTitle = "與這張相似的畫面"
-            )
-            val items = container.searchEngine.findSimilarByEmbedding(photo)
-            _searchState.update { it.copy(results = items, isSearching = false) }
+        val retry = { openSimilarPhotos(photo) }
+        runDirectActionSearch(
+            headerTitle = "與這張相似的畫面",
+            retryAction = retry
+        ) {
+            container.searchEngine.findSimilarByEmbedding(photo)
         }
     }
 
     fun openEventCapsule(capsule: EventCapsule) {
-        searchJob?.cancel()
-        searchJob = viewModelScope.launch {
-            _searchState.value = SearchUiState(
-                filter = SearchFilter(query = ""),
-                isSearching = true,
-                activeHeaderTitle = "活動：${capsule.title}"
-            )
+        val retry = { openEventCapsule(capsule) }
+        runDirectActionSearch(
+            headerTitle = "活動：${capsule.title}",
+            retryAction = retry
+        ) {
             val photos = container.photoDao.getPhotosInTimeWindowNoScreenshots(capsule.startMillis, capsule.endMillis)
-            val items = photos.map {
+            photos.map {
                 SearchResultItem(photo = it, score = 1f, matchReason = capsule.locationLabel ?: "")
             }
-            _searchState.update { it.copy(results = items, isSearching = false) }
+        }
+    }
+
+    private fun runDirectActionSearch(
+        headerTitle: String,
+        retryAction: () -> Unit,
+        block: suspend () -> List<SearchResultItem>
+    ) {
+        val seq = ++currentQuerySeq
+        searchJob?.cancel()
+        searchJob = null
+        stageTimerJob?.cancel()
+        stageTimerJob = null
+        lastRetryAction = retryAction
+
+        _searchState.value = SearchUiState(
+            filter = SearchFilter(query = ""),
+            activeHeaderTitle = headerTitle,
+            querySeq = seq,
+            phase = SearchPhase.SEARCHING_LIGHT,
+            isAiInferencePath = false,
+            isSearching = true
+        )
+
+        searchJob = viewModelScope.launch {
+            val formalStartMs = elapsedMsProvider()
+            val localTimer = launch {
+                delay(150L)
+                if (currentQuerySeq != seq) return@launch
+                val elapsed150 = (elapsedMsProvider() - formalStartMs).coerceAtLeast(150L)
+                _searchState.update { state ->
+                    if (state.querySeq != seq || state.phase != SearchPhase.SEARCHING_LIGHT) return@update state
+                    state.copy(phase = SearchPhase.SEARCHING_HINT, elapsedMs = elapsed150)
+                }
+                delay(2850L)
+                if (currentQuerySeq != seq) return@launch
+                val elapsed3000 = (elapsedMsProvider() - formalStartMs).coerceAtLeast(3000L)
+                _searchState.update { state ->
+                    if (state.querySeq != seq || state.phase != SearchPhase.SEARCHING_HINT) return@update state
+                    state.copy(phase = SearchPhase.SEARCHING_SLOW, elapsedMs = elapsed3000)
+                }
+            }
+            stageTimerJob = localTimer
+            try {
+                val items = block()
+                localTimer.cancel()
+                if (stageTimerJob === localTimer) stageTimerJob = null
+                if (currentQuerySeq != seq) return@launch
+                val totalElapsed = (elapsedMsProvider() - formalStartMs).coerceAtLeast(0L)
+                _searchState.update { state ->
+                    if (state.querySeq != seq) return@update state
+                    state.copy(
+                        results = items,
+                        phase = SearchPhase.COMPLETED,
+                        isSearching = false,
+                        elapsedMs = totalElapsed,
+                        errorMessage = null
+                    )
+                }
+            } catch (ce: CancellationException) {
+                localTimer.cancel()
+                if (stageTimerJob === localTimer) stageTimerJob = null
+                throw ce
+            } catch (_: Throwable) {
+                localTimer.cancel()
+                if (stageTimerJob === localTimer) stageTimerJob = null
+                if (currentQuerySeq != seq) return@launch
+                val totalElapsed = (elapsedMsProvider() - formalStartMs).coerceAtLeast(0L)
+                _searchState.update { state ->
+                    if (state.querySeq != seq) return@update state
+                    state.copy(
+                        results = emptyList(),
+                        phase = SearchPhase.FAILED,
+                        isSearching = false,
+                        elapsedMs = totalElapsed,
+                        errorMessage = "搜尋時發生錯誤，請稍後重試"
+                    )
+                }
+            }
         }
     }
 
@@ -630,8 +771,49 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun clearSearch() {
+        val seq = ++currentQuerySeq
         searchJob?.cancel()
-        _searchState.value = SearchUiState()
+        searchJob = null
+        stageTimerJob?.cancel()
+        stageTimerJob = null
+        lastRetryAction = null
+        _searchState.value = SearchUiState(querySeq = seq, phase = SearchPhase.IDLE)
+    }
+
+    fun cancelActiveSearch() {
+        val cur = _searchState.value
+        val active = cur.isSearching || cur.phase == SearchPhase.DEBOUNCING ||
+            cur.phase == SearchPhase.SEARCHING_LIGHT ||
+            cur.phase == SearchPhase.SEARCHING_HINT ||
+            cur.phase == SearchPhase.PRELIMINARY_MATCHED ||
+            cur.phase == SearchPhase.SEARCHING_SLOW
+        if (!active) return
+        val seq = ++currentQuerySeq
+        searchJob?.cancel()
+        searchJob = null
+        stageTimerJob?.cancel()
+        stageTimerJob = null
+        _searchState.update {
+            it.copy(
+                querySeq = seq,
+                phase = SearchPhase.CANCELLED,
+                isSearching = false,
+                results = emptyList(),
+                inferredChips = emptyList(),
+                highlightTerms = emptyList(),
+                preliminaryCount = null,
+                errorMessage = null
+            )
+        }
+    }
+
+    fun retrySearch() {
+        val cur = _searchState.value
+        if (cur.filter.hasActiveConstraints) {
+            triggerSearch(debounceMs = 0L)
+        } else {
+            lastRetryAction?.invoke()
+        }
     }
 
     fun saveSmartAlbum(
@@ -772,30 +954,171 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun triggerSearch(debounceMs: Long) {
+        val seq = ++currentQuerySeq
         searchJob?.cancel()
+        searchJob = null
+        stageTimerJob?.cancel()
+        stageTimerJob = null
+        lastRetryAction = null
+
         val filter = _searchState.value.filter
         if (!filter.hasActiveConstraints) {
+            lastRetryAction = null
             _searchState.update {
                 it.copy(
+                    querySeq = seq,
+                    phase = SearchPhase.IDLE,
+                    activeHeaderTitle = null,
                     results = emptyList(),
                     inferredChips = emptyList(),
                     highlightTerms = emptyList(),
+                    preliminaryCount = null,
+                    isAiInferencePath = false,
+                    elapsedMs = 0L,
+                    errorMessage = null,
                     isSearching = false
                 )
             }
             return
         }
+
+        val aiPath = container.searchEngine.willAttemptSemanticInference(filter)
+        _searchState.update {
+            it.copy(
+                querySeq = seq,
+                phase = if (debounceMs > 0L) SearchPhase.DEBOUNCING else SearchPhase.SEARCHING_LIGHT,
+                results = emptyList(),
+                inferredChips = emptyList(),
+                highlightTerms = emptyList(),
+                preliminaryCount = null,
+                isAiInferencePath = aiPath,
+                elapsedMs = 0L,
+                errorMessage = null,
+                isSearching = (debounceMs == 0L)
+            )
+        }
+
         searchJob = viewModelScope.launch {
-            if (debounceMs > 0L) delay(debounceMs)
-            _searchState.update { it.copy(isSearching = true) }
-            val response = container.searchEngine.search(filter)
-            _searchState.update {
-                it.copy(
-                    results = response.items,
-                    inferredChips = response.parsedQuery.chips,
-                    highlightTerms = response.highlightTerms,
-                    isSearching = false
+            if (debounceMs > 0L) {
+                delay(debounceMs)
+                if (currentQuerySeq != seq) return@launch
+                _searchState.update { state ->
+                    if (state.querySeq != seq) return@update state
+                    state.copy(
+                        phase = SearchPhase.SEARCHING_LIGHT,
+                        isSearching = true,
+                        elapsedMs = 0L
+                    )
+                }
+            }
+
+            val formalStartMs = elapsedMsProvider()
+            var reached400Ms = false
+            val localTimer = launch {
+                delay(150L)
+                if (currentQuerySeq != seq) return@launch
+                val elapsed150 = (elapsedMsProvider() - formalStartMs).coerceAtLeast(150L)
+                _searchState.update { state ->
+                    if (state.querySeq != seq || state.phase != SearchPhase.SEARCHING_LIGHT) return@update state
+                    state.copy(phase = SearchPhase.SEARCHING_HINT, elapsedMs = elapsed150)
+                }
+
+                delay(250L)
+                if (currentQuerySeq != seq) return@launch
+                reached400Ms = true
+                val elapsed400 = (elapsedMsProvider() - formalStartMs).coerceAtLeast(400L)
+                _searchState.update { state ->
+                    if (state.querySeq != seq || state.phase != SearchPhase.SEARCHING_HINT) return@update state
+                    val nextPhase = if ((state.preliminaryCount ?: 0) > 0) {
+                        SearchPhase.PRELIMINARY_MATCHED
+                    } else {
+                        SearchPhase.SEARCHING_HINT
+                    }
+                    state.copy(phase = nextPhase, elapsedMs = elapsed400)
+                }
+
+                delay(2600L)
+                if (currentQuerySeq != seq) return@launch
+                val elapsed3000 = (elapsedMsProvider() - formalStartMs).coerceAtLeast(3000L)
+                _searchState.update { state ->
+                    if (state.querySeq != seq ||
+                        (state.phase != SearchPhase.SEARCHING_HINT && state.phase != SearchPhase.PRELIMINARY_MATCHED)
+                    ) {
+                        return@update state
+                    }
+                    state.copy(phase = SearchPhase.SEARCHING_SLOW, elapsedMs = elapsed3000)
+                }
+            }
+            stageTimerJob = localTimer
+
+            try {
+                val response = container.searchEngine.search(
+                    filter = filter,
+                    onPreliminaryCount = { count ->
+                        if (currentQuerySeq != seq || count <= 0) return@search
+                        val nowElapsed = (elapsedMsProvider() - formalStartMs).coerceAtLeast(0L)
+                        _searchState.update { state ->
+                            if (state.querySeq != seq) return@update state
+                            val nextPhase = if ((reached400Ms || nowElapsed >= 400L) &&
+                                state.phase == SearchPhase.SEARCHING_HINT
+                            ) {
+                                SearchPhase.PRELIMINARY_MATCHED
+                            } else {
+                                state.phase
+                            }
+                            state.copy(
+                                preliminaryCount = count,
+                                phase = nextPhase,
+                                elapsedMs = maxOf(state.elapsedMs, nowElapsed)
+                            )
+                        }
+                    },
+                    onSearchPathResolved = { isAiPath ->
+                        if (currentQuerySeq != seq) return@search
+                        _searchState.update { state ->
+                            if (state.querySeq != seq) return@update state
+                            state.copy(isAiInferencePath = isAiPath)
+                        }
+                    }
                 )
+                localTimer.cancel()
+                if (stageTimerJob === localTimer) stageTimerJob = null
+                if (currentQuerySeq != seq) return@launch
+                val totalElapsed = (elapsedMsProvider() - formalStartMs).coerceAtLeast(0L)
+                _searchState.update { state ->
+                    if (state.querySeq != seq) return@update state
+                    state.copy(
+                        results = response.items,
+                        inferredChips = response.parsedQuery.chips,
+                        highlightTerms = response.highlightTerms,
+                        phase = SearchPhase.COMPLETED,
+                        isSearching = false,
+                        elapsedMs = totalElapsed,
+                        errorMessage = null
+                    )
+                }
+            } catch (ce: CancellationException) {
+                localTimer.cancel()
+                if (stageTimerJob === localTimer) stageTimerJob = null
+                throw ce
+            } catch (_: Throwable) {
+                localTimer.cancel()
+                if (stageTimerJob === localTimer) stageTimerJob = null
+                if (currentQuerySeq != seq) return@launch
+                val totalElapsed = (elapsedMsProvider() - formalStartMs).coerceAtLeast(0L)
+                _searchState.update { state ->
+                    if (state.querySeq != seq) return@update state
+                    state.copy(
+                        results = emptyList(),
+                        inferredChips = emptyList(),
+                        highlightTerms = emptyList(),
+                        preliminaryCount = null,
+                        phase = SearchPhase.FAILED,
+                        isSearching = false,
+                        elapsedMs = totalElapsed,
+                        errorMessage = "搜尋時發生錯誤，請稍後重試"
+                    )
+                }
             }
         }
     }

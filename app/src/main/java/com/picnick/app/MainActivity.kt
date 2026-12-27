@@ -512,7 +512,9 @@ internal fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                         },
                         onClearRecent = vm::clearRecentSearches,
                         onOpenSettings = { showSettings = true },
-                        onPhotoClick = ::openPhotoViewer
+                        onPhotoClick = ::openPhotoViewer,
+                        onCancelSearch = vm::cancelActiveSearch,
+                        onRetrySearch = vm::retrySearch
                     )
 
                     MainTab.ALBUMS -> AlbumsScreen(

@@ -155,6 +155,9 @@ class HybridSearchEngine(
     @Volatile
     private var cachedMatrix: EmbeddingMatrix? = null
 
+    @Volatile
+    private var lastKnownPlaces: Set<String> = emptySet()
+
     fun invalidateEmbeddingCache() {
         cacheInvalidationCounter.incrementAndGet()
         cachedMatrix = null
@@ -245,7 +248,72 @@ class HybridSearchEngine(
         }
     }
 
-    suspend fun search(filter: SearchFilter): SearchResponse = withContext(Dispatchers.Default) {
+    fun willAttemptSemanticInference(filter: SearchFilter): Boolean {
+        if (!embedder.isReady) return false
+        val syntax = parseDiscordPrefixes(filter.query)
+        val effectiveScope = syntax.scope ?: filter.scope
+        if (effectiveScope != SearchScope.ALL && effectiveScope != SearchScope.CONTENT) return false
+        val residualText = syntax.residualQuery.trim()
+        if (residualText.isBlank()) return false
+
+        val effectiveSourceType = syntax.sourceType ?: filter.sourceType ?: if (syntax.onlyScreenshots ?: filter.onlyScreenshots) {
+            PhotoSourceType.SCREENSHOT
+        } else {
+            null
+        }
+        if (effectiveScope == SearchScope.ALL && effectiveSourceType == null) {
+            val fastSource = QueryIntentDetector.resolveExactSourceType(residualText)
+            if (fastSource != null && "auto_source_${fastSource.key}" !in filter.dismissedInferenceKeys) {
+                return false
+            }
+        }
+
+        val parsed = if (effectiveScope == SearchScope.ALL) {
+            OfflineQueryParser.parse(
+                rawQuery = residualText,
+                snapshot = knowledgePackManager.snapshot.value,
+                dismissedKeys = filter.dismissedInferenceKeys
+            )
+        } else {
+            ParsedQuery(rawQuery = residualText, residualQuery = residualText)
+        }
+
+        val rawCityOrVenue = syntax.cityName ?: filter.cityName
+        var skipSemantic = false
+        var placeStrippedTarget: String? = null
+        if (effectiveScope == SearchScope.ALL && rawCityOrVenue == null) {
+            val knownPlaces = lastKnownPlaces
+            val fullPlace = QueryIntentDetector.resolveExactPlace(residualText, knownPlaces)
+            val fullPlaceKey = fullPlace?.let { "auto_loc_$it" }
+            if (fullPlace != null && fullPlaceKey !in filter.dismissedInferenceKeys) {
+                skipSemantic = true
+            } else {
+                val queryTerms = splitExactTerms(
+                    if (parsed.hasInferences && parsed.residualQuery.isNotBlank()) parsed.residualQuery else residualText
+                )
+                if (queryTerms.size >= 2) {
+                    val placeTerms = queryTerms.filter { QueryIntentDetector.resolveExactPlace(it, knownPlaces) != null }
+                    val contentTerms = queryTerms.filterNot { it in placeTerms }
+                    if (placeTerms.isNotEmpty() && contentTerms.isNotEmpty()) {
+                        val activePlaceTerms = placeTerms.filter { "auto_loc_$it" !in filter.dismissedInferenceKeys }
+                        if (activePlaceTerms.isNotEmpty()) {
+                            placeStrippedTarget = contentTerms.joinToString(" ")
+                        }
+                    }
+                }
+            }
+        }
+        if (skipSemantic) return false
+        val semanticTarget = placeStrippedTarget
+            ?: if (parsed.hasInferences) parsed.residualQuery else residualText
+        return semanticTarget.isNotBlank()
+    }
+
+    suspend fun search(
+        filter: SearchFilter,
+        onPreliminaryCount: (suspend (Int) -> Unit)? = null,
+        onSearchPathResolved: (suspend (Boolean) -> Unit)? = null
+    ): SearchResponse = withContext(Dispatchers.Default) {
         val syntax = parseDiscordPrefixes(filter.query)
 
         val effectiveScope = syntax.scope ?: filter.scope
@@ -322,6 +390,7 @@ class HybridSearchEngine(
         }
 
         if (residualText.isBlank()) {
+            onSearchPathResolved?.invoke(false)
             val rawItems = candidates.map {
                 SearchResultItem(photo = it.toLightPhotoEntity(), score = 1f, matchReason = "")
             }
@@ -340,6 +409,7 @@ class HybridSearchEngine(
             if (fastSource != null) {
                 val chipKey = "auto_source_${fastSource.key}"
                 if (chipKey !in filter.dismissedInferenceKeys) {
+                    onSearchPathResolved?.invoke(false)
                     val matched = candidates.filter { row ->
                         row.sourceType == fastSource.key ||
                             (fastSource == PhotoSourceType.SCREENSHOT && row.isScreenshot)
@@ -521,9 +591,16 @@ class HybridSearchEngine(
         }
 
         // 4. 端側多模態語意向量＋預設分類檢索（扁平 ShortArray 記憶體索引 + 多提示詞集成 + 自適應 Z-score 截斷）
-        if (!skipSemanticForPurePlace && (effectiveScope == SearchScope.ALL || effectiveScope == SearchScope.CONTENT)) {
-            val semanticTarget = placeStrippedSemanticTarget
+        val semanticTarget = if (!skipSemanticForPurePlace && (effectiveScope == SearchScope.ALL || effectiveScope == SearchScope.CONTENT)) {
+            placeStrippedSemanticTarget
                 ?: if (parsed.hasInferences) parsed.residualQuery else residualText
+        } else {
+            ""
+        }
+        val willRunSemantic = semanticTarget.isNotBlank() && embedder.isReady
+        onSearchPathResolved?.invoke(willRunSemantic)
+
+        if (!skipSemanticForPurePlace && (effectiveScope == SearchScope.ALL || effectiveScope == SearchScope.CONTENT)) {
             if (semanticTarget.isNotBlank()) {
                 val semanticTerms = splitExactTerms(semanticTarget)
                 // 先比對已歸類主題顯示名稱（獨立欄位 categoryScore）
@@ -533,6 +610,14 @@ class HybridSearchEngine(
                     if (semanticTerms.any { catLabel.contains(it, ignoreCase = true) || catKey.equals(it, ignoreCase = true) }) {
                         val entry = scored.getOrPut(photo.mediaId) { MutableScore() }
                         entry.categoryScore = maxOf(entry.categoryScore, 0.38f)
+                    }
+                }
+
+                // S1：僅在確定即將進入語意編碼與向量點積前，將已去重且驗權的初步命中數發布一次
+                if (willRunSemantic && scored.isNotEmpty() && onPreliminaryCount != null) {
+                    val verifiedCount = countVerifiedScored(scored.keys, candidateMap)
+                    if (verifiedCount > 0) {
+                        onPreliminaryCount.invoke(verifiedCount)
                     }
                 }
 
@@ -615,6 +700,32 @@ class HybridSearchEngine(
         )
     }
 
+    private suspend fun countVerifiedScored(
+        scoredIds: Set<Long>,
+        candidateMap: Map<Long, PhotoSearchRow>
+    ): Int {
+        if (scoredIds.isEmpty()) return 0
+        val uniqueIds = scoredIds.distinct()
+        val stampMap = HashMap<Long, PhotoVisibilityStamp>(uniqueIds.size)
+        uniqueIds.chunked(500).forEach { chunk ->
+            for (stamp in photoDao.getVisibleStamps(chunk)) {
+                stampMap[stamp.mediaId] = stamp
+            }
+        }
+        var verified = 0
+        for (id in uniqueIds) {
+            val candidate = candidateMap[id] ?: continue
+            val stamp = stampMap[id] ?: continue
+            if (stamp.isVisible &&
+                stamp.mediaInstanceId == candidate.mediaInstanceId &&
+                stamp.contentVersion == candidate.contentVersion
+            ) {
+                verified++
+            }
+        }
+        return verified
+    }
+
     private suspend fun verifyVisibleStamps(items: List<SearchResultItem>): List<SearchResultItem> {
         if (items.isEmpty()) return items
         val stampMap = HashMap<Long, PhotoVisibilityStamp>(items.size)
@@ -637,6 +748,7 @@ class HybridSearchEngine(
             c.cityName?.takeIf { it.isNotBlank() }?.let { set.add(it) }
             c.countryName?.takeIf { it.isNotBlank() }?.let { set.add(it) }
         }
+        lastKnownPlaces = set
         return set
     }
 
@@ -683,13 +795,14 @@ class HybridSearchEngine(
             startMillis = anchor.dateTakenMillis - delta,
             endMillis = anchor.dateTakenMillis + delta
         )
-        photos.map { photo ->
+        val raw = photos.map { photo ->
             SearchResultItem(
                 photo = photo,
                 score = if (photo.mediaId == anchor.mediaId) 2f else 1f,
                 matchReason = if (photo.mediaId == anchor.mediaId) "目前照片" else "同場拍攝"
             )
         }
+        verifyVisibleStamps(raw)
     }
 
     /** 順藤摸瓜：複用本機 embedding 找出視覺最相似的照片（排除自己） */
@@ -711,7 +824,7 @@ class HybridSearchEngine(
 
         if (matches.isEmpty()) return@withContext emptyList()
         val photoMap = photoDao.getPhotosByIds(matches.map { it.first }).associateBy { it.mediaId }
-        matches.mapNotNull { (id, sim) ->
+        val raw = matches.mapNotNull { (id, sim) ->
             val photo = photoMap[id] ?: return@mapNotNull null
             val label = when {
                 sim >= 0.85f -> "極為相似"
@@ -720,6 +833,7 @@ class HybridSearchEngine(
             }
             SearchResultItem(photo = photo, score = sim, matchReason = label)
         }
+        verifyVisibleStamps(raw)
     }
 
     private fun splitExactTerms(raw: String): List<String> =

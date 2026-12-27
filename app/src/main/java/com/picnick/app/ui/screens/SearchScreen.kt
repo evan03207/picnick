@@ -67,7 +67,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.InputChip
 import androidx.compose.material3.InputChipDefaults
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -95,6 +94,9 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.buildAnnotatedString
@@ -125,6 +127,7 @@ import com.picnick.app.domain.SearchResultItem
 import com.picnick.app.domain.SearchScope
 import com.picnick.app.domain.SuggestedTag
 import com.picnick.app.domain.TimeRangeFilter
+import com.picnick.app.ui.SearchPhase
 import com.picnick.app.ui.SearchUiState
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -188,7 +191,9 @@ fun SearchScreen(
     onSaveCurrentAsSmartAlbum: (String) -> Unit,
     onClearRecent: () -> Unit,
     onOpenSettings: () -> Unit,
-    onPhotoClick: (mediaId: Long, orderedIds: List<Long>) -> Unit
+    onPhotoClick: (mediaId: Long, orderedIds: List<Long>) -> Unit,
+    onCancelSearch: () -> Unit = {},
+    onRetrySearch: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
@@ -811,10 +816,6 @@ fun SearchScreen(
             }
         }
 
-        if (state.isSearching) {
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(top = 4.dp))
-        }
-
         if (!showingResults) {
             Column(
                 modifier = Modifier
@@ -927,199 +928,316 @@ fun SearchScreen(
                 }
             }
         } else {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = state.activeHeaderTitle?.let { "$it（${state.results.size} 張）" }
-                        ?: "找到 ${state.results.size} 張照片",
-                    style = MaterialTheme.typography.labelLarge,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                if (state.filter.hasActiveConstraints && state.activeHeaderTitle == null) {
-                    TextButton(
-                        onClick = {
-                            albumTitleInput = state.filter.query.ifBlank {
-                                listOfNotNull(
-                                    state.filter.cityName?.let { PlaceNameLocalizer.toChineseLabel(it).ifBlank { it } },
-                                    state.filter.bucketName,
-                                    activeSourceType?.label,
-                                    if (state.filter.onlyWithText) "含文字" else null
-                                ).joinToString(" ")
+            when (state.phase) {
+                SearchPhase.IDLE,
+                SearchPhase.DEBOUNCING,
+                SearchPhase.SEARCHING_LIGHT -> {
+                    // <150ms 與防抖期間保持靜默，不出舊圖、不閃進度條或「找到 0 張照片」
+                }
+
+                SearchPhase.SEARCHING_HINT,
+                SearchPhase.PRELIMINARY_MATCHED,
+                SearchPhase.SEARCHING_SLOW -> {
+                    val stageText = when (state.phase) {
+                        SearchPhase.SEARCHING_HINT ->
+                            if (state.isAiInferencePath) "正在比對相關畫面…" else "正在尋找照片…"
+                        SearchPhase.PRELIMINARY_MATCHED -> {
+                            val count = state.preliminaryCount ?: 0
+                            if (count > 0) {
+                                if (state.isAiInferencePath) {
+                                    "已找到 $count 張照片，正在比對更多相關畫面…"
+                                } else {
+                                    "已找到 $count 張照片，正在整理結果…"
+                                }
+                            } else {
+                                if (state.isAiInferencePath) "正在比對相關畫面…" else "正在尋找照片…"
                             }
-                            showSaveDialog = true
                         }
+                        SearchPhase.SEARCHING_SLOW -> {
+                            val count = state.preliminaryCount ?: 0
+                            when {
+                                count > 0 && state.isAiInferencePath ->
+                                    "已找到 $count 張照片，正在比對更多相關畫面…"
+                                count > 0 ->
+                                    "已找到 $count 張照片，正在整理結果…"
+                                state.isAiInferencePath -> "正在比對相關畫面…"
+                                else -> "正在尋找照片…"
+                            }
+                        }
+                        else -> ""
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 24.dp, vertical = 32.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+                        horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        Icon(Icons.Default.BookmarkAdd, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("存為智慧相簿")
+                        Text(
+                            text = stageText,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                        )
+                        if (state.phase == SearchPhase.SEARCHING_SLOW) {
+                            Text(
+                                text = "等待時間較長，可隨時取消或修改條件",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            OutlinedButton(onClick = onCancelSearch) {
+                                Text("取消")
+                            }
+                        }
                     }
                 }
-            }
 
-            if (state.results.size > 15 && state.activeHeaderTitle == null) {
-                val refineChips = remember(state.results, state.filter) {
-                    buildRefineSuggestions(state.results, state.filter)
+                SearchPhase.CANCELLED -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 24.dp, vertical = 32.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            text = "已取消搜尋",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                        )
+                        Text(
+                            text = "可修改條件或重新搜尋",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        OutlinedButton(onClick = onRetrySearch) {
+                            Text("重新搜尋")
+                        }
+                    }
                 }
-                if (refineChips.isNotEmpty()) {
+
+                SearchPhase.FAILED -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 24.dp, vertical = 32.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            text = state.errorMessage ?: "搜尋時發生錯誤，請稍後重試",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                        )
+                        OutlinedButton(onClick = onRetrySearch) {
+                            Text("重試")
+                        }
+                    }
+                }
+
+                SearchPhase.COMPLETED -> {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 16.dp, vertical = 2.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "縮小：",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        refineChips.forEach { suggestion ->
-                            AssistChip(
-                                onClick = {
-                                    when (suggestion) {
-                                        is RefineSuggestion.WithText -> onToggleWithText()
-                                        is RefineSuggestion.Screenshots -> onSelectSourceType(PhotoSourceType.SCREENSHOT)
-                                        is RefineSuggestion.City -> onSelectCity(suggestion.name)
-                                        is RefineSuggestion.YearMonth -> {
-                                            val (s, e) = monthBounds(suggestion.year, suggestion.month)
-                                            onSelectCustomDateRange(s, e)
-                                        }
-                                    }
-                                },
-                                label = { Text(suggestion.label) }
-                            )
-                        }
-                    }
-                }
-            }
-
-            if (state.results.isEmpty() && !state.isSearching) {
-                val emptyMessage = when {
-                    indexStats.totalCount == 0 -> "目前沒有可顯示的已授權照片"
-                    indexStats.indexedCount < indexStats.totalCount ->
-                        "索引仍在進行中（${indexStats.indexedCount} / ${indexStats.totalCount} 張），尚有照片未完成辨識；也可調整條件再試"
-                    else -> "沒有符合條件的照片，試試換個關鍵字或移除部分膠囊條件"
-                }
-                Box(modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
-                    Text(
-                        emptyMessage,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            } else {
-                val resultGridState = rememberLazyGridState()
-                val orderedIds = remember(state.results) { state.results.map { it.photo.mediaId } }
-                LaunchedEffect(state.filter, state.activeHeaderTitle) {
-                    if (state.results.isNotEmpty()) {
-                        resultGridState.scrollToItem(0)
-                    }
-                }
-                LaunchedEffect(resultGridState.isScrollInProgress) {
-                    if (resultGridState.isScrollInProgress) {
-                        isFilterDrawerExpanded = false
-                        isAutocompleteDismissed = true
-                        focusManager.clearFocus()
-                    }
-                }
-                LazyVerticalGrid(
-                    state = resultGridState,
-                    columns = GridCells.Fixed(3),
-                    contentPadding = PaddingValues(4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                    verticalArrangement = Arrangement.spacedBy(3.dp),
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    items(state.results, key = { it.photo.mediaId }) { item ->
-                        val thumbReq = remember(
-                            item.photo.mediaId,
-                            item.photo.mediaInstanceId,
-                            item.photo.contentVersion,
-                            item.photo.contentUri
-                        ) {
-                            ImageRequest.Builder(context)
-                                .data(item.photo.contentUri)
-                                .size(256)
-                                .memoryCacheKey(
-                                    MediaStoreThumbFetcher.memoryKey(
-                                        256,
-                                        item.photo.mediaId,
-                                        item.photo.mediaInstanceId,
-                                        item.photo.contentVersion
-                                    )
-                                )
-                                .parameters(
-                                    Parameters.Builder()
-                                        .set(MediaStoreThumbFetcher.PARAM_INSTANCE_ID, item.photo.mediaInstanceId)
-                                        .set(MediaStoreThumbFetcher.PARAM_CONTENT_VERSION, item.photo.contentVersion)
-                                        .build()
-                                )
-                                .crossfade(false)
-                                .build()
-                        }
-                        Box(
+                            text = state.activeHeaderTitle?.let { "$it（${state.results.size} 張）" }
+                                ?: "找到 ${state.results.size} 張照片",
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier
-                                .aspectRatio(1f)
-                                .clip(RoundedCornerShape(4.dp))
-                                .clickable { onPhotoClick(item.photo.mediaId, orderedIds) }
-                        ) {
-                            AsyncImage(
-                                model = thumbReq,
-                                contentDescription = item.photo.displayName,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                            // 純淨照片牆：只有 OCR 命中（matchedSnippet 非空）才在底部顯示高亮摘錄
-                            if (item.matchedSnippet.isNotBlank()) {
+                                .weight(1f)
+                                .semantics { liveRegion = LiveRegionMode.Polite }
+                        )
+                        if (state.filter.hasActiveConstraints && state.activeHeaderTitle == null) {
+                            TextButton(
+                                onClick = {
+                                    albumTitleInput = state.filter.query.ifBlank {
+                                        listOfNotNull(
+                                            state.filter.cityName?.let { PlaceNameLocalizer.toChineseLabel(it).ifBlank { it } },
+                                            state.filter.bucketName,
+                                            activeSourceType?.label,
+                                            if (state.filter.onlyWithText) "含文字" else null
+                                        ).joinToString(" ")
+                                    }
+                                    showSaveDialog = true
+                                }
+                            ) {
+                                Icon(Icons.Default.BookmarkAdd, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("存為智慧相簿")
+                            }
+                        }
+                    }
+
+                    if (state.results.size > 15 && state.activeHeaderTitle == null) {
+                        val refineChips = remember(state.results, state.filter) {
+                            buildRefineSuggestions(state.results, state.filter)
+                        }
+                        if (refineChips.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(horizontal = 16.dp, vertical = 2.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
                                 Text(
-                                    text = buildHighlightedText(item.matchedSnippet, state.highlightTerms),
+                                    text = "縮小：",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = Color.White,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier
-                                        .align(Alignment.BottomStart)
-                                        .fillMaxWidth()
-                                        .background(Color(0xB3000000))
-                                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
-                            } else {
-                                val highMatch = item.matchReason.contains("高度") ||
-                                    item.matchReason.contains("極為")
-                                val isCurrentAnchor = item.matchReason == "目前照片"
-                                if (highMatch || isCurrentAnchor) {
-                                    Row(
-                                        modifier = Modifier
-                                            .align(Alignment.TopEnd)
-                                            .padding(5.dp)
-                                            .background(Color(0x99000000), RoundedCornerShape(10.dp))
-                                            .padding(horizontal = 5.dp, vertical = 2.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(3.dp)
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(6.dp)
-                                                .background(
-                                                    if (isCurrentAnchor) Color(0xFFFFD54F) else Color(0xFF80CBC4),
-                                                    CircleShape
-                                                )
-                                                .border(0.5.dp, Color.White.copy(alpha = 0.7f), CircleShape)
+                                refineChips.forEach { suggestion ->
+                                    AssistChip(
+                                        onClick = {
+                                            when (suggestion) {
+                                                is RefineSuggestion.WithText -> onToggleWithText()
+                                                is RefineSuggestion.Screenshots -> onSelectSourceType(PhotoSourceType.SCREENSHOT)
+                                                is RefineSuggestion.City -> onSelectCity(suggestion.name)
+                                                is RefineSuggestion.YearMonth -> {
+                                                    val (s, e) = monthBounds(suggestion.year, suggestion.month)
+                                                    onSelectCustomDateRange(s, e)
+                                                }
+                                            }
+                                        },
+                                        label = { Text(suggestion.label) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (state.results.isEmpty()) {
+                        val emptyMessage = when {
+                            indexStats.totalCount == 0 -> "目前沒有可顯示的已授權照片"
+                            indexStats.indexedCount < indexStats.totalCount ->
+                                "索引仍在進行中（${indexStats.indexedCount} / ${indexStats.totalCount} 張），尚有照片未完成辨識；也可調整條件再試"
+                            else -> "沒有符合條件的照片，試試換個關鍵字或移除部分膠囊條件"
+                        }
+                        Box(modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
+                            Text(
+                                emptyMessage,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    } else {
+                        val resultGridState = rememberLazyGridState()
+                        val orderedIds = remember(state.results) { state.results.map { it.photo.mediaId } }
+                        LaunchedEffect(state.filter, state.activeHeaderTitle) {
+                            if (state.results.isNotEmpty()) {
+                                resultGridState.scrollToItem(0)
+                            }
+                        }
+                        LaunchedEffect(resultGridState.isScrollInProgress) {
+                            if (resultGridState.isScrollInProgress) {
+                                isFilterDrawerExpanded = false
+                                isAutocompleteDismissed = true
+                                focusManager.clearFocus()
+                            }
+                        }
+                        LazyVerticalGrid(
+                            state = resultGridState,
+                            columns = GridCells.Fixed(3),
+                            contentPadding = PaddingValues(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            items(state.results, key = { it.photo.mediaId }) { item ->
+                                val thumbReq = remember(
+                                    item.photo.mediaId,
+                                    item.photo.mediaInstanceId,
+                                    item.photo.contentVersion,
+                                    item.photo.contentUri
+                                ) {
+                                    ImageRequest.Builder(context)
+                                        .data(item.photo.contentUri)
+                                        .size(256)
+                                        .memoryCacheKey(
+                                            MediaStoreThumbFetcher.memoryKey(
+                                                256,
+                                                item.photo.mediaId,
+                                                item.photo.mediaInstanceId,
+                                                item.photo.contentVersion
+                                            )
                                         )
+                                        .parameters(
+                                            Parameters.Builder()
+                                                .set(MediaStoreThumbFetcher.PARAM_INSTANCE_ID, item.photo.mediaInstanceId)
+                                                .set(MediaStoreThumbFetcher.PARAM_CONTENT_VERSION, item.photo.contentVersion)
+                                                .build()
+                                        )
+                                        .crossfade(false)
+                                        .build()
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .aspectRatio(1f)
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .clickable { onPhotoClick(item.photo.mediaId, orderedIds) }
+                                ) {
+                                    AsyncImage(
+                                        model = thumbReq,
+                                        contentDescription = item.photo.displayName,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                    // 純淨照片牆：只有 OCR 命中（matchedSnippet 非空）才在底部顯示高亮摘錄
+                                    if (item.matchedSnippet.isNotBlank()) {
                                         Text(
-                                            text = if (isCurrentAnchor) "目前" else "高度相符",
+                                            text = buildHighlightedText(item.matchedSnippet, state.highlightTerms),
+                                            style = MaterialTheme.typography.labelSmall,
                                             color = Color.White,
-                                            fontSize = 9.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            lineHeight = 10.sp
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier
+                                                .align(Alignment.BottomStart)
+                                                .fillMaxWidth()
+                                                .background(Color(0xB3000000))
+                                                .padding(horizontal = 4.dp, vertical = 2.dp)
                                         )
+                                    } else {
+                                        val highMatch = item.matchReason.contains("高度") ||
+                                            item.matchReason.contains("極為")
+                                        val isCurrentAnchor = item.matchReason == "目前照片"
+                                        if (highMatch || isCurrentAnchor) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .align(Alignment.TopEnd)
+                                                    .padding(5.dp)
+                                                    .background(Color(0x99000000), RoundedCornerShape(10.dp))
+                                                    .padding(horizontal = 5.dp, vertical = 2.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(6.dp)
+                                                        .background(
+                                                            if (isCurrentAnchor) Color(0xFFFFD54F) else Color(0xFF80CBC4),
+                                                            CircleShape
+                                                        )
+                                                        .border(0.5.dp, Color.White.copy(alpha = 0.7f), CircleShape)
+                                                )
+                                                Text(
+                                                    text = if (isCurrentAnchor) "目前" else "高度相符",
+                                                    color = Color.White,
+                                                    fontSize = 9.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    lineHeight = 10.sp
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
