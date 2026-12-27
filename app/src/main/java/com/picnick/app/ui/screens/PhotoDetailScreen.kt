@@ -83,6 +83,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.positionChanged
@@ -99,6 +100,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.picnick.app.ai.DefaultCategories
 import com.picnick.app.ai.OcrEngine
+import com.picnick.app.data.geo.PlaceNameLocalizer
 import com.picnick.app.data.local.PhotoEntity
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -223,16 +225,24 @@ fun PhotoDetailScreen(
     }
 
     val dragY = if (isVerticalDragging) liveVerticalDragY else settleVerticalDragY.value
-    val downFraction = (dragY / (containerHeightPx * 0.6f).coerceAtLeast(1f)).coerceIn(0f, 1f)
-    val backgroundAlpha = (1f - downFraction * 0.55f).coerceIn(0.45f, 1f)
+    val downFraction = (dragY / (containerHeightPx * 0.5f).coerceAtLeast(1f)).coerceIn(0f, 1f)
+    val backgroundAlpha = (1f - downFraction).coerceIn(0f, 1f)
     val pagerDragScale = if (dragY > 0f) (1f - downFraction * 0.16f).coerceIn(0.84f, 1f) else 1f
-    val chromeVisible = showChrome && !isVerticalDragging && downFraction < 0.05f
+    val chromeVisible = showChrome && !isVerticalDragging && !isDismissing && downFraction < 0.05f
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black.copy(alpha = backgroundAlpha))
             .onSizeChanged { containerHeightPx = it.height.toFloat().coerceAtLeast(1f) }
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Final)
+                        event.changes.forEach { it.consume() }
+                    }
+                }
+            }
     ) {
         HorizontalPager(
             state = pagerState,
@@ -472,10 +482,17 @@ fun PhotoDetailScreen(
                 Text("資料夾：${sheetPhoto.bucketName}", style = MaterialTheme.typography.bodyMedium)
                 Text("尺寸：${sheetPhoto.width} × ${sheetPhoto.height}", style = MaterialTheme.typography.bodyMedium)
                 if (sheetPhoto.cityName != null) {
-                    Text(
-                        "離線地點：${sheetPhoto.countryName ?: ""} ${sheetPhoto.cityName}",
-                        style = MaterialTheme.typography.bodyMedium
-                    )
+                    val localizedCity = PlaceNameLocalizer.toChineseLabel(sheetPhoto.cityName)
+                    val localizedCountry = sheetPhoto.countryName?.let { PlaceNameLocalizer.toChineseLabel(it) }.orEmpty()
+                    val placeText = listOf(localizedCountry, localizedCity)
+                        .filter { it.isNotBlank() }
+                        .joinToString(" ")
+                    if (placeText.isNotBlank()) {
+                        Text(
+                            "離線地點：$placeText",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
                 }
                 if (sheetPhoto.categoryKey != null) {
                     Text(

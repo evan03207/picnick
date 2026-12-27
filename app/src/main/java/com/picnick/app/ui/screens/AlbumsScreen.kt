@@ -30,7 +30,10 @@ import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.Screenshot
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.Checkbox
@@ -54,6 +57,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
@@ -63,7 +67,9 @@ import coil.request.ImageRequest
 import com.picnick.app.ai.DefaultCategories
 import com.picnick.app.data.local.BucketCount
 import com.picnick.app.data.local.CategoryCount
+import com.picnick.app.data.local.PhotoSourceType
 import com.picnick.app.data.local.SmartAlbumEntity
+import com.picnick.app.data.local.SourceCount
 import com.picnick.app.domain.EventCapsule
 import com.picnick.app.domain.SearchScope
 
@@ -71,6 +77,7 @@ import com.picnick.app.domain.SearchScope
 fun AlbumsScreen(
     eventCapsules: List<EventCapsule>,
     categories: List<CategoryCount>,
+    sourceCounts: List<SourceCount> = emptyList(),
     smartAlbums: List<SmartAlbumEntity>,
     buckets: List<BucketCount>,
     cities: List<String> = emptyList(),
@@ -78,8 +85,19 @@ fun AlbumsScreen(
     onEventCapsuleClick: (EventCapsule) -> Unit,
     onRenameEventCapsule: (EventCapsule, String) -> Unit,
     onCategoryClick: (String, String) -> Unit,
+    onSourceTypeClick: (PhotoSourceType) -> Unit = {},
     onSmartAlbumClick: (SmartAlbumEntity) -> Unit,
-    onSaveSmartAlbum: (id: Long, title: String, query: String, onlyScreenshots: Boolean, onlyWithText: Boolean, cityFilter: String?, scopeName: String, bucketFilter: String?) -> Unit,
+    onSaveSmartAlbum: (
+        id: Long,
+        title: String,
+        query: String,
+        onlyScreenshots: Boolean,
+        onlyWithText: Boolean,
+        cityFilter: String?,
+        scopeName: String,
+        bucketFilter: String?,
+        sourceFilter: String?
+    ) -> Unit,
     onDeleteSmartAlbum: (Long) -> Unit,
     onBucketClick: (String) -> Unit
 ) {
@@ -124,6 +142,55 @@ fun AlbumsScreen(
                                 }
                             )
                         }
+                    }
+                }
+            }
+        }
+
+        // 0.5 來源智慧分類（區分相機實拍、下載／存圖、螢幕截圖）
+        item {
+            val sourceMap = remember(sourceCounts) {
+                sourceCounts.mapNotNull { sc ->
+                    PhotoSourceType.fromKey(sc.sourceType)?.let { it to sc }
+                }.toMap()
+            }
+            Column {
+                Text(
+                    text = "來源智慧分類",
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.padding(horizontal = 16.dp)
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "自動區分鏡頭實拍、下載／社群存圖與螢幕截圖。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp)
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    PhotoSourceType.entries.forEach { sourceType ->
+                        val stat = sourceMap[sourceType]
+                        val count = stat?.count ?: 0
+                        val coverUri = stat?.coverUri.orEmpty()
+                        val icon = when (sourceType) {
+                            PhotoSourceType.CAMERA -> Icons.Default.PhotoCamera
+                            PhotoSourceType.DOWNLOADED -> Icons.Default.Download
+                            PhotoSourceType.SCREENSHOT -> Icons.Default.Screenshot
+                        }
+                        SourceCategoryCard(
+                            title = sourceType.label,
+                            subtitle = "$count 張",
+                            coverUri = coverUri,
+                            fallbackIcon = icon,
+                            modifier = Modifier.weight(1f),
+                            onClick = { onSourceTypeClick(sourceType) }
+                        )
                     }
                 }
             }
@@ -199,10 +266,12 @@ fun AlbumsScreen(
                             supportingContent = {
                                 val scopeEnum = runCatching { SearchScope.valueOf(album.scopeName) }
                                     .getOrDefault(SearchScope.ALL)
+                                val sourceEnum = PhotoSourceType.fromKey(album.sourceFilter)
+                                    ?: if (album.onlyScreenshots) PhotoSourceType.SCREENSHOT else null
                                 val tags = buildList {
                                     if (album.queryText.isNotBlank()) add("條件：${album.queryText}")
                                     if (scopeEnum != SearchScope.ALL) add("範圍：${scopeEnum.label}")
-                                    if (album.onlyScreenshots) add("僅截圖")
+                                    if (sourceEnum != null) add("來源：${sourceEnum.label}")
                                     if (album.onlyWithText) add("含文字")
                                     album.cityFilter?.takeIf { it.isNotBlank() }?.let { add("地點：$it") }
                                     album.bucketFilter?.takeIf { it.isNotBlank() }?.let { add("資料夾：$it") }
@@ -300,7 +369,7 @@ fun AlbumsScreen(
             venues = venues,
             buckets = buckets,
             onDismiss = { showDialog = false },
-            onConfirm = { title, query, onlyScreenshots, onlyWithText, cityFilter, scopeName, bucketFilter ->
+            onConfirm = { title, query, onlyScreenshots, onlyWithText, cityFilter, scopeName, bucketFilter, sourceFilter ->
                 onSaveSmartAlbum(
                     current?.id ?: 0L,
                     title,
@@ -309,11 +378,86 @@ fun AlbumsScreen(
                     onlyWithText,
                     cityFilter,
                     scopeName,
-                    bucketFilter
+                    bucketFilter,
+                    sourceFilter
                 )
                 showDialog = false
             }
         )
+    }
+}
+
+@Composable
+private fun SourceCategoryCard(
+    title: String,
+    subtitle: String,
+    coverUri: String,
+    fallbackIcon: ImageVector,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Card(
+        modifier = modifier.clickable(onClick = onClick),
+        shape = RoundedCornerShape(14.dp)
+    ) {
+        val context = LocalContext.current
+        Column {
+            if (coverUri.isNotBlank()) {
+                val req = remember(coverUri) {
+                    ImageRequest.Builder(context)
+                        .data(coverUri)
+                        .size(256)
+                        .crossfade(false)
+                        .build()
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(1f)
+                        .clip(RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp))
+                ) {
+                    AsyncImage(
+                        model = req,
+                        contentDescription = title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(6.dp)
+                            .background(Color(0x99000000), RoundedCornerShape(10.dp))
+                            .padding(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = fallbackIcon,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(1f)
+                        .background(MaterialTheme.colorScheme.surfaceVariant),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = fallbackIcon,
+                        contentDescription = title,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(28.dp)
+                    )
+                }
+            }
+            Column(modifier = Modifier.padding(10.dp)) {
+                Text(title, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
     }
 }
 
@@ -513,12 +657,18 @@ private fun SmartAlbumEditorDialog(
         onlyWithText: Boolean,
         cityFilter: String?,
         scopeName: String,
-        bucketFilter: String?
+        bucketFilter: String?,
+        sourceFilter: String?
     ) -> Unit
 ) {
     var title by remember(existing) { mutableStateOf(existing?.title ?: "") }
     var query by remember(existing) { mutableStateOf(existing?.queryText ?: "") }
-    var onlyScreenshots by remember(existing) { mutableStateOf(existing?.onlyScreenshots ?: false) }
+    var sourceFilter by remember(existing) {
+        mutableStateOf(
+            PhotoSourceType.fromKey(existing?.sourceFilter)?.key
+                ?: if (existing?.onlyScreenshots == true) PhotoSourceType.SCREENSHOT.key else null
+        )
+    }
     var onlyWithText by remember(existing) { mutableStateOf(existing?.onlyWithText ?: false) }
     var cityFilter by remember(existing) { mutableStateOf(existing?.cityFilter ?: "") }
     var bucketFilter by remember(existing) { mutableStateOf(existing?.bucketFilter ?: "") }
@@ -534,7 +684,7 @@ private fun SmartAlbumEditorDialog(
 
     val canSave = title.isNotBlank() && (
         query.isNotBlank() ||
-            onlyScreenshots ||
+            sourceFilter != null ||
             onlyWithText ||
             cityFilter.isNotBlank() ||
             bucketFilter.isNotBlank()
@@ -706,13 +856,35 @@ private fun SmartAlbumEditorDialog(
                     }
                 }
 
+                // 來源類型晶片選擇（全部來源 / 相機實拍 / 下載／存圖 / 螢幕截圖）
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "照片來源",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        FilterChip(
+                            selected = sourceFilter == null,
+                            onClick = { sourceFilter = null },
+                            label = { Text("全部來源") }
+                        )
+                        PhotoSourceType.entries.forEach { src ->
+                            FilterChip(
+                                selected = sourceFilter == src.key,
+                                onClick = { sourceFilter = src.key },
+                                label = { Text(src.label) }
+                            )
+                        }
+                    }
+                }
+
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(checked = onlyWithText, onCheckedChange = { onlyWithText = it })
                     Text("只包含辨識出文字的照片")
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = onlyScreenshots, onCheckedChange = { onlyScreenshots = it })
-                    Text("只包含手機截圖")
                 }
             }
         },
@@ -720,6 +892,7 @@ private fun SmartAlbumEditorDialog(
             TextButton(
                 enabled = canSave,
                 onClick = {
+                    val onlyScreenshots = sourceFilter == PhotoSourceType.SCREENSHOT.key
                     onConfirm(
                         title.trim(),
                         query.trim(),
@@ -727,7 +900,8 @@ private fun SmartAlbumEditorDialog(
                         onlyWithText,
                         cityFilter.trim().ifBlank { null },
                         scopeName,
-                        bucketFilter.trim().ifBlank { null }
+                        bucketFilter.trim().ifBlank { null },
+                        sourceFilter
                     )
                 }
             ) { Text(if (existing == null) "建立" else "儲存") }

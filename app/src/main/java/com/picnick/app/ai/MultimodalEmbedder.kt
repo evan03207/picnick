@@ -1,9 +1,12 @@
 package com.picnick.app.ai
 
+import ai.onnxruntime.OnnxJavaType
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
+import ai.onnxruntime.TensorInfo
 import android.graphics.Bitmap
+import android.util.Half
 import com.picnick.app.data.local.EmbeddingCodec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -16,8 +19,11 @@ import java.io.DataOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.nio.LongBuffer
+import java.nio.ShortBuffer
 
 data class CategoryDefinition(
     val key: String,
@@ -51,6 +57,7 @@ interface MultimodalEmbedder {
     suspend fun ensureLoaded(): Boolean
     suspend fun ensureVisionLoaded(): Boolean = ensureLoaded()
     suspend fun ensureTextLoaded(): Boolean = ensureLoaded()
+    suspend fun unloadTextModel() {}
     suspend fun encodeImage(bitmap: Bitmap): FloatArray?
     suspend fun encodeText(query: String): FloatArray?
     suspend fun classifyImageEmbedding(imageEmbedding: FloatArray): Pair<String, Float>?
@@ -87,11 +94,13 @@ class OnnxMultimodalEmbedder(
     @Volatile
     private var categoryPrototypes: Map<String, FloatArray> = emptyMap()
 
+    @Volatile
     private var t2sConverter: TradToSimpConverter? = null
 
     // 僅於 visionRunMutex 內存取，避免批次索引照片時反覆配置大陣列造成 GC 停頓
     private var reusablePixels: IntArray? = null
     private var reusableImageBuffer: FloatBuffer? = null
+    private var reusableImageHalfBuffer: ShortBuffer? = null
     private var reusableImageSize: Int = 0
 
     @Volatile
@@ -152,7 +161,11 @@ class OnnxMultimodalEmbedder(
                     t2sConverter = TradToSimpConverter(modelManager.tradToSimpFile)
                 }
                 if (tokenizer == null) {
-                    tokenizer = SentencePieceTokenizer.load(modelManager.tokenizerFile, doLowerCase = true)
+                    tokenizer = SentencePieceTokenizer.load(
+                        file = modelManager.tokenizerFile,
+                        doLowerCase = true,
+                        cacheFile = modelManager.tokenizerCacheFile
+                    )
                 }
                 if (textSession == null) {
                     OrtSession.SessionOptions().use { options ->
@@ -171,6 +184,21 @@ class OnnxMultimodalEmbedder(
         }
     }
 
+    /**
+     * 釋放文字編碼器與分詞器記憶體，讓批次索引大量照片時僅保留視覺模型與分類原型向量，避免 OOM。
+     * 下次語意搜尋呼叫 [encodeText] 時會透過 [ensureTextLoaded] 自動按需重新載入。
+     */
+    override suspend fun unloadTextModel(): Unit = withContext(Dispatchers.IO) {
+        textLoadMutex.withLock {
+            textRunMutex.withLock {
+                runCatching { textSession?.close() }
+                textSession = null
+                tokenizer = null
+                t2sConverter = null
+            }
+        }
+    }
+
     override suspend fun encodeImage(bitmap: Bitmap): FloatArray? = withContext(Dispatchers.Default) {
         if (!ensureVisionLoaded()) return@withContext null
         val session = visionSession ?: return@withContext null
@@ -184,12 +212,19 @@ class OnnxMultimodalEmbedder(
             it == "pooler_output" || it == "image_embeds" || it.contains("image_embed")
         } ?: session.outputNames.first()
         val shape = longArrayOf(1, 3, cfg.imageSize.toLong(), cfg.imageSize.toLong())
+        val expectedInputType = (session.inputInfo[inputName]?.info as? TensorInfo)?.type
 
         try {
             visionRunMutex.withLock {
-                val inputBuffer = fillReusableChwFloatBuffer(cropped, cfg)
-                OnnxTensor.createTensor(env, inputBuffer, shape).use { tensor ->
-                    session.run(mapOf(inputName to tensor), setOf(outputName)).use { result ->
+                val tensor = if (expectedInputType == OnnxJavaType.FLOAT16) {
+                    val halfBuffer = fillReusableChwHalfBuffer(cropped, cfg)
+                    OnnxTensor.createTensor(env, halfBuffer, shape, OnnxJavaType.FLOAT16)
+                } else {
+                    val inputBuffer = fillReusableChwFloatBuffer(cropped, cfg)
+                    OnnxTensor.createTensor(env, inputBuffer, shape)
+                }
+                tensor.use {
+                    session.run(mapOf(inputName to it), setOf(outputName)).use { result ->
                         val raw = extractFloatArray(result.get(outputName).orElse(null)?.value ?: result[0].value)
                             ?: return@withLock null
                         lastError = null
@@ -206,55 +241,70 @@ class OnnxMultimodalEmbedder(
     }
 
     override suspend fun encodeText(query: String): FloatArray? = withContext(Dispatchers.Default) {
-        if (query.isBlank() || !ensureTextLoaded()) return@withContext null
-        val session = textSession ?: return@withContext null
-        val tok = tokenizer ?: return@withContext null
-        val cfg = config
+        if (query.isBlank()) return@withContext null
 
-        val preparedText = if (cfg.convertTraditionalToSimplified) {
-            (t2sConverter ?: TradToSimpConverter(modelManager.tradToSimpFile).also { t2sConverter = it })
-                .convert(query)
-        } else {
-            query
-        }
-
-        val (ids, mask) = tok.encodeWithMask(preparedText, cfg.maxTextTokens)
-        val inputNames = session.inputNames
-        val idsInputName = inputNames.firstOrNull { it == "input_ids" } ?: inputNames.first()
-        val hasAttentionMask = "attention_mask" in inputNames
-        val outputName = session.outputNames.firstOrNull {
-            it == "pooler_output" || it == "text_embeds" || it.contains("text_embed")
-        } ?: session.outputNames.first()
-        val shape = longArrayOf(1, cfg.maxTextTokens.toLong())
-
-        try {
-            textRunMutex.withLock {
-                val idTensor = OnnxTensor.createTensor(env, LongBuffer.wrap(ids), shape)
-                val maskTensor = if (hasAttentionMask) {
-                    OnnxTensor.createTensor(env, LongBuffer.wrap(mask), shape)
-                } else {
-                    null
-                }
-                try {
-                    val inputs = buildMap<String, OnnxTensor> {
-                        put(idsInputName, idTensor)
-                        if (maskTensor != null) put("attention_mask", maskTensor)
+        for (attempt in 0 until 2) {
+            var missingModel = false
+            try {
+                val encoded = textRunMutex.withLock {
+                    val session = textSession
+                    val tok = tokenizer
+                    if (session == null || tok == null) {
+                        missingModel = true
+                        return@withLock null
                     }
-                    session.run(inputs, setOf(outputName)).use { result ->
-                        val raw = extractFloatArray(result.get(outputName).orElse(null)?.value ?: result[0].value)
-                            ?: return@withLock null
-                        lastError = null
-                        EmbeddingCodec.normalize(raw)
+                    val cfg = config
+                    val preparedText = if (cfg.convertTraditionalToSimplified) {
+                        (t2sConverter ?: TradToSimpConverter(modelManager.tradToSimpFile).also { t2sConverter = it })
+                            .convert(query)
+                    } else {
+                        query
                     }
-                } finally {
-                    idTensor.close()
-                    maskTensor?.close()
+
+                    val (ids, mask) = tok.encodeWithMask(preparedText, cfg.maxTextTokens)
+                    val inputNames = session.inputNames
+                    val idsInputName = inputNames.firstOrNull { it == "input_ids" } ?: inputNames.first()
+                    val hasAttentionMask = "attention_mask" in inputNames
+                    val outputName = session.outputNames.firstOrNull {
+                        it == "pooler_output" || it == "text_embeds" || it.contains("text_embed")
+                    } ?: session.outputNames.first()
+                    val shape = longArrayOf(1, cfg.maxTextTokens.toLong())
+
+                    val idTensor = OnnxTensor.createTensor(env, LongBuffer.wrap(ids), shape)
+                    val maskTensor = if (hasAttentionMask) {
+                        OnnxTensor.createTensor(env, LongBuffer.wrap(mask), shape)
+                    } else {
+                        null
+                    }
+                    try {
+                        val inputs = buildMap<String, OnnxTensor> {
+                            put(idsInputName, idTensor)
+                            if (maskTensor != null) put("attention_mask", maskTensor)
+                        }
+                        session.run(inputs, setOf(outputName)).use { result ->
+                            val raw = extractFloatArray(result.get(outputName).orElse(null)?.value ?: result[0].value)
+                                ?: return@withLock null
+                            lastError = null
+                            EmbeddingCodec.normalize(raw)
+                        }
+                    } finally {
+                        idTensor.close()
+                        maskTensor?.close()
+                    }
                 }
+                if (!missingModel) {
+                    return@withContext encoded
+                }
+            } catch (t: Throwable) {
+                lastError = "文字向量推論失敗：${t.message ?: t.javaClass.simpleName}"
+                return@withContext null
             }
-        } catch (t: Throwable) {
-            lastError = "文字向量推論失敗：${t.message ?: t.javaClass.simpleName}"
-            null
+
+            if (attempt == 0 && !ensureTextLoaded()) {
+                return@withContext null
+            }
         }
+        null
     }
 
     override suspend fun classifyImageEmbedding(imageEmbedding: FloatArray): Pair<String, Float>? {
@@ -411,7 +461,9 @@ class OnnxMultimodalEmbedder(
         val planeSize = size * size
         if (reusableImageSize != size || reusablePixels == null || reusableImageBuffer == null) {
             reusablePixels = IntArray(planeSize)
-            reusableImageBuffer = FloatBuffer.allocate(3 * planeSize)
+            reusableImageBuffer = ByteBuffer.allocateDirect(3 * planeSize * 4)
+                .order(ByteOrder.nativeOrder())
+                .asFloatBuffer()
             reusableImageSize = size
         }
         val pixels = reusablePixels!!
@@ -436,6 +488,43 @@ class OnnxMultimodalEmbedder(
         return buffer
     }
 
+    /**
+     * 當視覺模型輸入型別為 `FLOAT16` 時，於 [visionRunMutex] 鎖定下填入 IEEE 754 half-precision [ShortBuffer]。
+     */
+    private fun fillReusableChwHalfBuffer(bitmap: Bitmap, cfg: ModelConfig): ShortBuffer {
+        val size = cfg.imageSize
+        val planeSize = size * size
+        if (reusableImageSize != size || reusablePixels == null || reusableImageHalfBuffer == null) {
+            if (reusableImageSize != size || reusablePixels == null) {
+                reusablePixels = IntArray(planeSize)
+                reusableImageSize = size
+            }
+            reusableImageHalfBuffer = ByteBuffer.allocateDirect(3 * planeSize * 2)
+                .order(ByteOrder.nativeOrder())
+                .asShortBuffer()
+        }
+        val pixels = reusablePixels!!
+        val buffer = reusableImageHalfBuffer!!
+
+        bitmap.getPixels(pixels, 0, size, 0, 0, size, size)
+        val inv255 = 1f / 255f
+        val invStdR = 1f / cfg.stdR
+        val invStdG = 1f / cfg.stdG
+        val invStdB = 1f / cfg.stdB
+
+        for (i in 0 until planeSize) {
+            val p = pixels[i]
+            val r = ((p shr 16) and 0xFF) * inv255
+            val g = ((p shr 8) and 0xFF) * inv255
+            val b = (p and 0xFF) * inv255
+            buffer.put(i, Half.toHalf((r - cfg.meanR) * invStdR))
+            buffer.put(planeSize + i, Half.toHalf((g - cfg.meanG) * invStdG))
+            buffer.put(planeSize * 2 + i, Half.toHalf((b - cfg.meanB) * invStdB))
+        }
+        buffer.rewind()
+        return buffer
+    }
+
     private fun centerCropResize(source: Bitmap, targetSize: Int): Bitmap {
         val w = source.width
         val h = source.height
@@ -451,7 +540,12 @@ class OnnxMultimodalEmbedder(
 
     private fun extractFloatArray(value: Any?): FloatArray? = when (value) {
         is FloatArray -> value
-        is Array<*> -> (value.firstOrNull() as? FloatArray)
+        is ShortArray -> FloatArray(value.size) { Half.toFloat(value[it]) }
+        is Array<*> -> when (val first = value.firstOrNull()) {
+            is FloatArray -> first
+            is ShortArray -> FloatArray(first.size) { Half.toFloat(first[it]) }
+            else -> null
+        }
         else -> null
     }
 

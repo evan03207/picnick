@@ -10,6 +10,7 @@ import android.provider.MediaStore
 import androidx.exifinterface.media.ExifInterface
 import com.picnick.app.data.local.PhotoDao
 import com.picnick.app.data.local.PhotoEntity
+import com.picnick.app.data.local.PhotoSourceType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.InputStream
@@ -34,6 +35,7 @@ class MediaStoreScanner(
             MediaStore.Images.Media.DATE_MODIFIED,
             MediaStore.Images.Media.WIDTH,
             MediaStore.Images.Media.HEIGHT,
+            MediaStore.Images.Media.ORIENTATION,
             MediaStore.Images.Media.MIME_TYPE,
             MediaStore.Images.Media.RELATIVE_PATH
         )
@@ -60,6 +62,7 @@ class MediaStoreScanner(
             val modifiedCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_MODIFIED)
             val widthCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.WIDTH)
             val heightCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.HEIGHT)
+            val orientationCol = cursor.getColumnIndex(MediaStore.Images.Media.ORIENTATION)
             val pathCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.RELATIVE_PATH)
 
             while (cursor.moveToNext()) {
@@ -69,16 +72,20 @@ class MediaStoreScanner(
                 val taken = cursor.getLong(takenCol)
                 val added = cursor.getLong(addedCol)
                 val modified = cursor.getLong(modifiedCol)
-                val width = cursor.getInt(widthCol)
-                val height = cursor.getInt(heightCol)
+                val rawWidth = cursor.getInt(widthCol)
+                val rawHeight = cursor.getInt(heightCol)
+                val orientation = if (orientationCol >= 0) cursor.getInt(orientationCol) else 0
+                val (width, height) = applyOrientation(rawWidth, rawHeight, orientation)
                 val relativePath = cursor.getString(pathCol) ?: ""
 
                 val timestamp = if (taken > 0L) taken else added * 1000L
                 val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
-                val isScreenshot = bucket.contains("screenshot", ignoreCase = true) ||
-                    relativePath.contains("screenshot", ignoreCase = true) ||
-                    name.startsWith("Screenshot", ignoreCase = true) ||
-                    name.contains("截圖")
+                val sourceType = classifySourceType(
+                    relativePath = relativePath,
+                    bucketName = bucket,
+                    displayName = name
+                )
+                val isScreenshot = sourceType == PhotoSourceType.SCREENSHOT
 
                 activeIds.add(id)
                 scanned.add(
@@ -91,30 +98,40 @@ class MediaStoreScanner(
                         dateModifiedSeconds = modified,
                         width = width,
                         height = height,
-                        isScreenshot = isScreenshot
+                        isScreenshot = isScreenshot,
+                        sourceType = sourceType.key
                     )
                 )
             }
         }
 
-        val existingRows = photoDao.getMediaModifiedRows()
-        val existingModifiedMap = existingRows.associateBy({ it.mediaId }, { it.dateModifiedSeconds })
+        val existingRows = photoDao.getMediaSyncRows()
+        val existingMap = existingRows.associateBy { it.mediaId }
 
         if (scanned.isNotEmpty()) {
             scanned.chunked(300).forEach { batch ->
                 photoDao.insertIgnore(batch)
             }
-            // 外部修圖或旋轉造成 dateModifiedSeconds 變新時，標記重跑 OCR 與向量
+            // 外部修圖或旋轉造成 dateModifiedSeconds 變新時，標記重跑 OCR 與向量；
+            // 來源分類或方向寬高異動則就地同步，不重置 indexedAtMillis / embeddingVersion
             for (photo in scanned) {
-                val prevMod = existingModifiedMap[photo.mediaId] ?: continue
-                if (photo.dateModifiedSeconds > prevMod) {
+                val prev = existingMap[photo.mediaId] ?: continue
+                if (photo.dateModifiedSeconds > prev.dateModifiedSeconds) {
                     photoDao.resetForReindex(photo.mediaId, photo.dateModifiedSeconds)
+                }
+                if (photo.sourceType != prev.sourceType || photo.isScreenshot != prev.isScreenshot) {
+                    photoDao.updateSourceType(photo.mediaId, photo.sourceType, photo.isScreenshot)
+                }
+                if (photo.width > 0 && photo.height > 0 &&
+                    (photo.width != prev.width || photo.height != prev.height)
+                ) {
+                    photoDao.updateDimensions(photo.mediaId, photo.width, photo.height)
                 }
             }
         }
 
         // 清理已在系統相簿被刪除的記錄
-        val removedIds = existingModifiedMap.keys.filterNot { it in activeIds }
+        val removedIds = existingMap.keys.filterNot { it in activeIds }
         if (removedIds.isNotEmpty()) {
             removedIds.chunked(300).forEach { batch ->
                 photoDao.deleteByIds(batch)
@@ -190,4 +207,98 @@ class MediaStoreScanner(
 
     private fun openStream(uri: Uri): InputStream? =
         context.contentResolver.openInputStream(uri)
+
+    companion object {
+        private val DOWNLOAD_SUBSTRING_HINTS = listOf(
+            "download",
+            "下載",
+            "chrome",
+            "telegram",
+            "whatsapp",
+            "messenger",
+            "facebook",
+            "instagram",
+            "wechat",
+            "twitter",
+            "pixiv",
+            "reddit",
+            "threads",
+            "restored",
+            "android/media"
+        )
+
+        private val DOWNLOAD_TOKEN_HINTS = setOf(
+            "line",
+            "browser",
+            "saved"
+        )
+
+        private val SEGMENT_SPLIT_REGEX = Regex("[/\\\\\\s_\\-.]+")
+
+        fun applyOrientation(width: Int, height: Int, orientationDegrees: Int): Pair<Int, Int> {
+            val normalized = ((orientationDegrees % 360) + 360) % 360
+            return if ((normalized == 90 || normalized == 270) && width > 0 && height > 0) {
+                height to width
+            } else {
+                width to height
+            }
+        }
+
+        fun classifySourceType(
+            relativePath: String,
+            bucketName: String,
+            displayName: String
+        ): PhotoSourceType {
+            val normPath = relativePath.replace('\\', '/').trim()
+            val lowerPath = normPath.lowercase()
+            val lowerBucket = bucketName.trim().lowercase()
+            val lowerName = displayName.trim().lowercase()
+
+            val isScreenshot = lowerBucket.contains("screenshot") ||
+                lowerBucket.contains("screen_shot") ||
+                lowerBucket.contains("截圖") ||
+                lowerBucket.contains("螢幕擷取") ||
+                lowerPath.contains("screenshot") ||
+                lowerPath.contains("screen_shot") ||
+                lowerPath.contains("截圖") ||
+                lowerPath.contains("螢幕擷取") ||
+                lowerPath.contains("screenrecorder") ||
+                lowerName.startsWith("screenshot") ||
+                lowerName.startsWith("screen_shot") ||
+                lowerName.startsWith("截圖") ||
+                lowerName.contains("截圖")
+            if (isScreenshot) return PhotoSourceType.SCREENSHOT
+
+            val matchesDownloadSubstring = DOWNLOAD_SUBSTRING_HINTS.any { hint ->
+                lowerPath.contains(hint) || lowerBucket.contains(hint)
+            }
+            if (matchesDownloadSubstring) return PhotoSourceType.DOWNLOADED
+
+            val tokens = (lowerPath.split(SEGMENT_SPLIT_REGEX) + lowerBucket.split(SEGMENT_SPLIT_REGEX))
+                .filter { it.isNotEmpty() }
+            if (tokens.any { it in DOWNLOAD_TOKEN_HINTS }) {
+                return PhotoSourceType.DOWNLOADED
+            }
+
+            if (lowerPath.isNotEmpty()) {
+                val isDcim = lowerPath == "dcim" || lowerPath.startsWith("dcim/")
+                if (!isDcim) {
+                    return PhotoSourceType.DOWNLOADED
+                }
+                if (lowerPath.startsWith("dcim/camera") ||
+                    lowerPath.startsWith("dcim/opencamera") ||
+                    lowerPath.startsWith("dcim/100")
+                ) {
+                    return PhotoSourceType.CAMERA
+                }
+                // DCIM 下其他非社群/非還原目錄（如廠牌相機子資料夾）歸為相機實拍
+                return PhotoSourceType.CAMERA
+            }
+
+            if (lowerBucket == "camera" || lowerBucket == "相機" || lowerBucket == "opencamera") {
+                return PhotoSourceType.CAMERA
+            }
+            return PhotoSourceType.CAMERA
+        }
+    }
 }

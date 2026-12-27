@@ -2,11 +2,13 @@ package com.picnick.app.domain
 
 import com.picnick.app.ai.DefaultCategories
 import com.picnick.app.ai.MultimodalEmbedder
+import com.picnick.app.data.geo.PlaceNameLocalizer
 import com.picnick.app.data.knowledge.KnowledgePackManager
 import com.picnick.app.data.local.EmbeddingCodec
 import com.picnick.app.data.local.EventLabelDao
 import com.picnick.app.data.local.PhotoDao
 import com.picnick.app.data.local.PhotoEntity
+import com.picnick.app.data.local.PhotoSourceType
 import com.picnick.app.data.local.SmartAlbumEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -68,6 +70,7 @@ data class SearchFilter(
     val query: String = "",
     val scope: SearchScope = SearchScope.ALL,
     val onlyScreenshots: Boolean = false,
+    val sourceType: PhotoSourceType? = null,
     val onlyWithText: Boolean = false,
     val cityName: String? = null,
     val bucketName: String? = null,
@@ -75,13 +78,14 @@ data class SearchFilter(
     val timeRange: TimeRangeFilter = TimeRangeFilter.ALL,
     val customStartMillis: Long? = null,
     val customEndMillis: Long? = null,
-    val minSimilarity: Float = 0.20f,
+    val minSimilarity: Float = 0.10f,
     val dismissedInferenceKeys: Set<String> = emptySet()
 ) {
     val hasActiveConstraints: Boolean
         get() = query.isNotBlank() ||
             scope != SearchScope.ALL ||
             onlyScreenshots ||
+            sourceType != null ||
             onlyWithText ||
             cityName != null ||
             bucketName != null ||
@@ -118,7 +122,12 @@ class HybridSearchEngine(
         val syntax = parseDiscordPrefixes(filter.query)
 
         val effectiveScope = syntax.scope ?: filter.scope
-        val effectiveScreenshots = syntax.onlyScreenshots ?: filter.onlyScreenshots
+        val effectiveSourceType = syntax.sourceType ?: filter.sourceType ?: if (syntax.onlyScreenshots ?: filter.onlyScreenshots) {
+            PhotoSourceType.SCREENSHOT
+        } else {
+            null
+        }
+        val effectiveScreenshots = effectiveSourceType == PhotoSourceType.SCREENSHOT
         val effectiveWithText = syntax.onlyWithText ?: filter.onlyWithText
         val rawCityOrVenue = syntax.cityName ?: filter.cityName
         val effectiveBucket = syntax.bucketName ?: filter.bucketName
@@ -135,6 +144,14 @@ class HybridSearchEngine(
             }
         }
         val sqlCityFilter = if (matchedVenue != null) null else rawCityOrVenue
+        val cityTrimmed = sqlCityFilter?.trim()?.takeIf { it.isNotEmpty() }
+        val cityAliases = cityTrimmed?.let { PlaceNameLocalizer.aliasesForQuery(it) }.orEmpty()
+        val requiresKotlinCityFilter = cityTrimmed != null && (
+            cityAliases.size > 1 ||
+                cityTrimmed.contains('·') ||
+                PlaceNameLocalizer.toChineseLabel(cityTrimmed) != cityTrimmed
+            )
+        val daoCityFilter = if (requiresKotlinCityFilter) null else sqlCityFilter
 
         val (fromMillis, toMillis) = effectiveTimeRange.toMillisRange(
             customStart = effectiveStart,
@@ -144,22 +161,26 @@ class HybridSearchEngine(
         val rawCandidates = photoDao.filterPhotos(
             onlyScreenshots = effectiveScreenshots,
             onlyWithText = effectiveWithText,
-            cityName = sqlCityFilter,
+            cityName = daoCityFilter,
             bucketName = effectiveBucket,
             categoryKey = filter.categoryKey,
             fromMillis = fromMillis,
-            toMillis = toMillis
+            toMillis = toMillis,
+            sourceType = effectiveSourceType?.key
         )
-        val candidates = if (matchedVenue != null) {
-            rawCandidates.filter { photo ->
+        val candidates = when {
+            matchedVenue != null -> rawCandidates.filter { photo ->
                 val lat = photo.latitude
                 val lon = photo.longitude
                 lat != null && lon != null && OfflineQueryParser.distanceMeters(
                     lat, lon, matchedVenue.lat, matchedVenue.lon
                 ) <= matchedVenue.radiusMeters
             }
-        } else {
-            rawCandidates
+            requiresKotlinCityFilter && cityTrimmed != null -> rawCandidates.filter { photo ->
+                PlaceNameLocalizer.matchesLocation(photo.cityName, cityTrimmed) ||
+                    PlaceNameLocalizer.matchesLocation(photo.countryName, cityTrimmed)
+            }
+            else -> rawCandidates
         }
 
         val residualText = syntax.residualQuery.trim()
@@ -261,7 +282,8 @@ class HybridSearchEngine(
                 } else if (effectiveScope == SearchScope.ALL) {
                     val allInMeta = queryTerms.all { term ->
                         photo.displayName.contains(term, ignoreCase = true) ||
-                            (photo.cityName?.contains(term, ignoreCase = true) == true) ||
+                            PlaceNameLocalizer.matchesLocation(photo.cityName, term) ||
+                            PlaceNameLocalizer.matchesLocation(photo.countryName, term) ||
                             photo.bucketName.contains(term, ignoreCase = true)
                     }
                     if (allInMeta) {
@@ -276,8 +298,8 @@ class HybridSearchEngine(
         if (queryTerms.isNotEmpty() && effectiveScope == SearchScope.EVENT_PLACE) {
             for (photo in candidates) {
                 val hitCity = queryTerms.all { term ->
-                    (photo.cityName?.contains(term, ignoreCase = true) == true) ||
-                        (photo.countryName?.contains(term, ignoreCase = true) == true)
+                    PlaceNameLocalizer.matchesLocation(photo.cityName, term) ||
+                        PlaceNameLocalizer.matchesLocation(photo.countryName, term)
                 }
                 if (hitCity) {
                     val entry = scored.getOrPut(photo.mediaId) { MutableScore() }
@@ -353,15 +375,23 @@ class HybridSearchEngine(
 
     suspend fun evaluateSmartAlbum(album: SmartAlbumEntity): SearchResponse {
         val scope = runCatching { SearchScope.valueOf(album.scopeName) }.getOrDefault(SearchScope.ALL)
+        val sourceType = PhotoSourceType.fromKey(album.sourceFilter)
+            ?: if (album.onlyScreenshots) PhotoSourceType.SCREENSHOT else null
+        val effectiveMinSimilarity = if (embedder.config.version >= 2 && album.minSimilarity >= 0.25f) {
+            embedder.config.minSimilarity
+        } else {
+            album.minSimilarity
+        }
         return search(
             SearchFilter(
                 query = album.queryText,
                 scope = scope,
-                onlyScreenshots = album.onlyScreenshots,
+                onlyScreenshots = sourceType == PhotoSourceType.SCREENSHOT,
+                sourceType = sourceType,
                 onlyWithText = album.onlyWithText,
                 cityName = album.cityFilter,
                 bucketName = album.bucketFilter,
-                minSimilarity = album.minSimilarity
+                minSimilarity = effectiveMinSimilarity
             )
         )
     }
@@ -445,8 +475,8 @@ class HybridSearchEngine(
             if (s.categoryScore > 0f) add("主題相符")
             if (s.semanticScore > 0f) {
                 val label = when {
-                    s.semanticScore >= 0.34f -> "高度相符"
-                    s.semanticScore >= 0.29f -> "內容相符"
+                    s.semanticScore >= 0.17f -> "高度相符"
+                    s.semanticScore >= 0.13f -> "內容相符"
                     else -> "內容相關"
                 }
                 add(label)
@@ -459,6 +489,7 @@ class HybridSearchEngine(
         val residualQuery: String,
         val scope: SearchScope? = null,
         val onlyScreenshots: Boolean? = null,
+        val sourceType: PhotoSourceType? = null,
         val onlyWithText: Boolean? = null,
         val cityName: String? = null,
         val bucketName: String? = null,
@@ -474,6 +505,7 @@ class HybridSearchEngine(
 
         var scope: SearchScope? = null
         var onlyScreenshots: Boolean? = null
+        var sourceType: PhotoSourceType? = null
         var onlyWithText: Boolean? = null
         var cityName: String? = null
         var bucketName: String? = null
@@ -500,7 +532,17 @@ class HybridSearchEngine(
                     else -> scope = SearchScope.ALL
                 }
                 "類型", "type" -> when {
-                    value.contains("截圖") || value.equals("screenshot", true) -> onlyScreenshots = true
+                    value.contains("相機") || value.contains("實拍") || value.equals("camera", true) -> {
+                        sourceType = PhotoSourceType.CAMERA
+                    }
+                    value.contains("下載") || value.contains("存圖") ||
+                        value.equals("download", true) || value.equals("downloaded", true) -> {
+                        sourceType = PhotoSourceType.DOWNLOADED
+                    }
+                    value.contains("截圖") || value.equals("screenshot", true) -> {
+                        sourceType = PhotoSourceType.SCREENSHOT
+                        onlyScreenshots = true
+                    }
                     value.contains("文字") || value.equals("text", true) -> onlyWithText = true
                     else -> residualTokens += tok
                 }
@@ -533,6 +575,7 @@ class HybridSearchEngine(
             residualQuery = residualTokens.joinToString(" "),
             scope = scope,
             onlyScreenshots = onlyScreenshots,
+            sourceType = sourceType,
             onlyWithText = onlyWithText,
             cityName = cityName,
             bucketName = bucketName,

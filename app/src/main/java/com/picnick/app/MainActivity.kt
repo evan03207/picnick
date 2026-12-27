@@ -177,6 +177,8 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
     val categories by vm.categories.collectAsStateWithLifecycle()
     val buckets by vm.buckets.collectAsStateWithLifecycle()
     val cities by vm.cities.collectAsStateWithLifecycle()
+    val sourceCounts by vm.sourceCounts.collectAsStateWithLifecycle()
+    val cityCounts by vm.cityCounts.collectAsStateWithLifecycle()
     val smartAlbums by vm.smartAlbums.collectAsStateWithLifecycle()
     val recentSearches by vm.recentSearches.collectAsStateWithLifecycle()
     val prefs by vm.indexingPrefs.collectAsStateWithLifecycle()
@@ -217,182 +219,192 @@ private fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
         }
     }
 
-    if (selectedPhotoId != null) {
-        PhotoDetailScreen(
-            photoIds = selectedPhotoIds,
-            initialPhotoId = selectedPhotoId!!,
-            loadPhoto = vm::observePhoto,
-            highlightTerms = searchState.highlightTerms,
-            onBack = ::closePhotoViewer,
-            onToggleFavorite = vm::toggleFavorite,
-            onDeletedConfirmed = { deletedId ->
-                vm.removeDeletedPhotoFromIndex(deletedId) {
-                    val remaining = selectedPhotoIds.filterNot { it == deletedId }
-                    if (remaining.isEmpty()) {
-                        closePhotoViewer()
-                    } else {
-                        selectedPhotoIds = remaining
-                        if (selectedPhotoId == deletedId) {
-                            selectedPhotoId = remaining.first()
-                        }
-                    }
-                }
-            },
-            onFindSameSession = { target ->
-                vm.openSameSession(target)
-                closePhotoViewer()
-                selectedTab = MainTab.SEARCH
-            },
-            onFindSimilar = { target ->
-                vm.openSimilarPhotos(target)
-                closePhotoViewer()
-                selectedTab = MainTab.SEARCH
-            },
-            onJumpToTimeline = { mediaId ->
-                vm.requestJumpToTimeline(mediaId)
-                closePhotoViewer()
-                selectedTab = MainTab.TIMELINE
-            },
-            onShowMessage = ::showToast
-        )
-        return
-    }
-
     val progress = if (indexStats.totalCount > 0) {
         indexStats.indexedCount.toFloat() / indexStats.totalCount.toFloat()
     } else 1f
 
-    Scaffold(
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        topBar = {
-            TopAppBar(
-                title = { Text("Picnick") },
-                actions = {
-                    IconButton(onClick = { showSettings = true }) {
-                        Box(contentAlignment = Alignment.Center) {
-                            if (indexStats.totalCount > 0 && indexStats.indexedCount < indexStats.totalCount) {
-                                CircularProgressIndicator(
-                                    progress = { progress },
-                                    strokeWidth = 2.5.dp,
-                                    modifier = Modifier.size(30.dp)
-                                )
+    Box(modifier = Modifier.fillMaxSize()) {
+        Scaffold(
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            topBar = {
+                TopAppBar(
+                    title = { Text("Picnick") },
+                    actions = {
+                        IconButton(onClick = { showSettings = true }) {
+                            Box(contentAlignment = Alignment.Center) {
+                                if (indexStats.totalCount > 0 && indexStats.indexedCount < indexStats.totalCount) {
+                                    CircularProgressIndicator(
+                                        progress = { progress },
+                                        strokeWidth = 2.5.dp,
+                                        modifier = Modifier.size(30.dp)
+                                    )
+                                }
+                                Icon(Icons.Default.Tune, contentDescription = "索引狀態與設定", modifier = Modifier.size(18.dp))
                             }
-                            Icon(Icons.Default.Tune, contentDescription = "索引狀態與設定", modifier = Modifier.size(18.dp))
                         }
                     }
+                )
+            },
+            bottomBar = {
+                NavigationBar {
+                    MainTab.entries.forEach { tab ->
+                        NavigationBarItem(
+                            selected = selectedTab == tab,
+                            onClick = {
+                                if (tab == MainTab.SEARCH && selectedTab == MainTab.SEARCH) {
+                                    vm.clearSearch()
+                                } else {
+                                    selectedTab = tab
+                                }
+                            },
+                            icon = { Icon(tab.icon, contentDescription = tab.label) },
+                            label = { Text(tab.label) }
+                        )
+                    }
                 }
-            )
-        },
-        bottomBar = {
-            NavigationBar {
-                MainTab.entries.forEach { tab ->
-                    NavigationBarItem(
-                        selected = selectedTab == tab,
-                        onClick = {
-                            if (tab == MainTab.SEARCH && selectedTab == MainTab.SEARCH) {
-                                vm.clearSearch()
-                            } else {
-                                selectedTab = tab
-                            }
+            }
+        ) { innerPadding ->
+            Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+                when (selectedTab) {
+                    MainTab.SEARCH -> SearchScreen(
+                        state = searchState,
+                        recentSearches = recentSearches,
+                        smartAlbums = smartAlbums,
+                        cities = cities,
+                        cityCounts = cityCounts,
+                        venues = venues,
+                        buckets = buckets,
+                        modelState = modelState,
+                        onQueryChange = vm::updateQuery,
+                        onSubmitSearch = vm::submitSearch,
+                        onClearSearch = vm::clearSearch,
+                        onDismissInference = vm::dismissInferenceChip,
+                        onSelectScope = vm::setScope,
+                        onToggleScreenshots = vm::toggleScreenshotsFilter,
+                        onSelectSourceType = vm::setSourceTypeFilter,
+                        onToggleWithText = vm::toggleWithTextFilter,
+                        onSelectTimeRange = vm::setTimeRange,
+                        onSelectCustomDateRange = vm::setCustomDateRange,
+                        onSelectCity = vm::setCityFilter,
+                        onSelectBucket = vm::setBucketFilter,
+                        onAppendPrefix = vm::appendPrefixToken,
+                        onOpenSmartAlbum = vm::openSmartAlbumInSearch,
+                        onSaveCurrentAsSmartAlbum = { title ->
+                            val f = searchState.filter
+                            vm.saveSmartAlbum(
+                                title = title,
+                                queryText = f.query,
+                                onlyScreenshots = f.onlyScreenshots,
+                                onlyWithText = f.onlyWithText,
+                                cityFilter = f.cityName,
+                                scopeName = f.scope.name,
+                                bucketFilter = f.bucketName,
+                                sourceFilter = f.sourceType?.key
+                            )
+                            showToast("已建立智慧相簿「${title.trim()}」")
                         },
-                        icon = { Icon(tab.icon, contentDescription = tab.label) },
-                        label = { Text(tab.label) }
+                        onClearRecent = vm::clearRecentSearches,
+                        onOpenSettings = { showSettings = true },
+                        onPhotoClick = ::openPhotoViewer
+                    )
+
+                    MainTab.ALBUMS -> AlbumsScreen(
+                        eventCapsules = eventCapsules,
+                        sourceCounts = sourceCounts,
+                        categories = categories,
+                        smartAlbums = smartAlbums,
+                        buckets = buckets,
+                        cities = cities,
+                        venues = venues,
+                        onEventCapsuleClick = { capsule ->
+                            vm.openEventCapsule(capsule)
+                            selectedTab = MainTab.SEARCH
+                        },
+                        onRenameEventCapsule = { capsule, newTitle ->
+                            vm.renameEventCapsule(capsule, newTitle)
+                            showToast(if (newTitle.isBlank()) "已恢復自動活動名稱" else "已命名活動「${newTitle.trim()}」")
+                        },
+                        onSourceTypeClick = { src ->
+                            vm.openSourceTypeInSearch(src)
+                            selectedTab = MainTab.SEARCH
+                        },
+                        onCategoryClick = { key, title ->
+                            vm.openCategoryInSearch(key, title)
+                            selectedTab = MainTab.SEARCH
+                        },
+                        onSmartAlbumClick = { album ->
+                            vm.openSmartAlbumInSearch(album)
+                            selectedTab = MainTab.SEARCH
+                        },
+                        onSaveSmartAlbum = { id, title, query, onlyScreenshots, onlyWithText, cityFilter, scopeName, bucketFilter, sourceFilter ->
+                            vm.saveSmartAlbum(
+                                id = id,
+                                title = title,
+                                queryText = query,
+                                onlyScreenshots = onlyScreenshots,
+                                onlyWithText = onlyWithText,
+                                cityFilter = cityFilter,
+                                scopeName = scopeName,
+                                bucketFilter = bucketFilter,
+                                sourceFilter = sourceFilter
+                            )
+                            showToast(if (id == 0L) "已建立智慧相簿「${title.trim()}」" else "已更新智慧相簿「${title.trim()}」")
+                        },
+                        onDeleteSmartAlbum = vm::deleteSmartAlbum,
+                        onBucketClick = { bucket ->
+                            vm.openBucketInSearch(bucket)
+                            selectedTab = MainTab.SEARCH
+                        }
+                    )
+
+                    MainTab.TIMELINE -> TimelineScreen(
+                        photos = timelinePhotos,
+                        jumpToMediaId = pendingTimelineJumpId,
+                        onJumpConsumed = vm::consumeTimelineJump,
+                        onPhotoClick = ::openPhotoViewer
                     )
                 }
             }
         }
-    ) { innerPadding ->
-        Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-            when (selectedTab) {
-                MainTab.SEARCH -> SearchScreen(
-                    state = searchState,
-                    recentSearches = recentSearches,
-                    smartAlbums = smartAlbums,
-                    cities = cities,
-                    venues = venues,
-                    buckets = buckets,
-                    modelState = modelState,
-                    onQueryChange = vm::updateQuery,
-                    onSubmitSearch = vm::submitSearch,
-                    onClearSearch = vm::clearSearch,
-                    onDismissInference = vm::dismissInferenceChip,
-                    onSelectScope = vm::setScope,
-                    onToggleScreenshots = vm::toggleScreenshotsFilter,
-                    onToggleWithText = vm::toggleWithTextFilter,
-                    onSelectTimeRange = vm::setTimeRange,
-                    onSelectCustomDateRange = vm::setCustomDateRange,
-                    onSelectCity = vm::setCityFilter,
-                    onSelectBucket = vm::setBucketFilter,
-                    onAppendPrefix = vm::appendPrefixToken,
-                    onOpenSmartAlbum = vm::openSmartAlbumInSearch,
-                    onSaveCurrentAsSmartAlbum = { title ->
-                        val f = searchState.filter
-                        vm.saveSmartAlbum(
-                            title = title,
-                            queryText = f.query,
-                            onlyScreenshots = f.onlyScreenshots,
-                            onlyWithText = f.onlyWithText,
-                            cityFilter = f.cityName,
-                            scopeName = f.scope.name,
-                            bucketFilter = f.bucketName
-                        )
-                        showToast("已建立智慧相簿「${title.trim()}」")
-                    },
-                    onClearRecent = vm::clearRecentSearches,
-                    onOpenSettings = { showSettings = true },
-                    onPhotoClick = ::openPhotoViewer
-                )
 
-                MainTab.ALBUMS -> AlbumsScreen(
-                    eventCapsules = eventCapsules,
-                    categories = categories,
-                    smartAlbums = smartAlbums,
-                    buckets = buckets,
-                    cities = cities,
-                    venues = venues,
-                    onEventCapsuleClick = { capsule ->
-                        vm.openEventCapsule(capsule)
-                        selectedTab = MainTab.SEARCH
-                    },
-                    onRenameEventCapsule = { capsule, newTitle ->
-                        vm.renameEventCapsule(capsule, newTitle)
-                        showToast(if (newTitle.isBlank()) "已恢復自動活動名稱" else "已命名活動「${newTitle.trim()}」")
-                    },
-                    onCategoryClick = { key, title ->
-                        vm.openCategoryInSearch(key, title)
-                        selectedTab = MainTab.SEARCH
-                    },
-                    onSmartAlbumClick = { album ->
-                        vm.openSmartAlbumInSearch(album)
-                        selectedTab = MainTab.SEARCH
-                    },
-                    onSaveSmartAlbum = { id, title, query, onlyScreenshots, onlyWithText, cityFilter, scopeName, bucketFilter ->
-                        vm.saveSmartAlbum(
-                            id = id,
-                            title = title,
-                            queryText = query,
-                            onlyScreenshots = onlyScreenshots,
-                            onlyWithText = onlyWithText,
-                            cityFilter = cityFilter,
-                            scopeName = scopeName,
-                            bucketFilter = bucketFilter
-                        )
-                        showToast(if (id == 0L) "已建立智慧相簿「${title.trim()}」" else "已更新智慧相簿「${title.trim()}」")
-                    },
-                    onDeleteSmartAlbum = vm::deleteSmartAlbum,
-                    onBucketClick = { bucket ->
-                        vm.openBucketInSearch(bucket)
-                        selectedTab = MainTab.SEARCH
+        if (selectedPhotoId != null) {
+            PhotoDetailScreen(
+                photoIds = selectedPhotoIds,
+                initialPhotoId = selectedPhotoId!!,
+                loadPhoto = vm::observePhoto,
+                highlightTerms = searchState.highlightTerms,
+                onBack = ::closePhotoViewer,
+                onToggleFavorite = vm::toggleFavorite,
+                onDeletedConfirmed = { deletedId ->
+                    vm.removeDeletedPhotoFromIndex(deletedId) {
+                        val remaining = selectedPhotoIds.filterNot { it == deletedId }
+                        if (remaining.isEmpty()) {
+                            closePhotoViewer()
+                        } else {
+                            selectedPhotoIds = remaining
+                            if (selectedPhotoId == deletedId) {
+                                selectedPhotoId = remaining.first()
+                            }
+                        }
                     }
-                )
-
-                MainTab.TIMELINE -> TimelineScreen(
-                    photos = timelinePhotos,
-                    jumpToMediaId = pendingTimelineJumpId,
-                    onJumpConsumed = vm::consumeTimelineJump,
-                    onPhotoClick = ::openPhotoViewer
-                )
-            }
+                },
+                onFindSameSession = { target ->
+                    vm.openSameSession(target)
+                    closePhotoViewer()
+                    selectedTab = MainTab.SEARCH
+                },
+                onFindSimilar = { target ->
+                    vm.openSimilarPhotos(target)
+                    closePhotoViewer()
+                    selectedTab = MainTab.SEARCH
+                },
+                onJumpToTimeline = { mediaId ->
+                    vm.requestJumpToTimeline(mediaId)
+                    closePhotoViewer()
+                    selectedTab = MainTab.TIMELINE
+                },
+                onShowMessage = ::showToast
+            )
         }
     }
 

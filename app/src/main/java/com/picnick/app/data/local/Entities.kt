@@ -4,6 +4,17 @@ import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
+enum class PhotoSourceType(val key: String, val label: String) {
+    CAMERA("camera", "相機實拍"),
+    DOWNLOADED("downloaded", "下載／存圖"),
+    SCREENSHOT("screenshot", "螢幕截圖");
+
+    companion object {
+        fun fromKey(key: String?): PhotoSourceType? =
+            entries.firstOrNull { it.key.equals(key?.trim(), ignoreCase = true) }
+    }
+}
+
 @Entity(
     tableName = "photos",
     indices = [
@@ -12,7 +23,8 @@ import androidx.room.PrimaryKey
         Index(value = ["categoryKey"]),
         Index(value = ["indexedAtMillis"]),
         Index(value = ["embeddingVersion"]),
-        Index(value = ["cityName"])
+        Index(value = ["cityName"]),
+        Index(value = ["sourceType"])
     ]
 )
 data class PhotoEntity(
@@ -43,13 +55,18 @@ data class PhotoEntity(
     val embeddingVersion: Int = 0,
     /** 0 表示尚未完成 OCR 與 EXIF 索引 */
     val indexedAtMillis: Long = 0L,
-    val indexErrorCount: Int = 0
+    val indexErrorCount: Int = 0,
+    val sourceType: String = PhotoSourceType.CAMERA.key
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is PhotoEntity) return false
         return mediaId == other.mediaId &&
             dateModifiedSeconds == other.dateModifiedSeconds &&
+            width == other.width &&
+            height == other.height &&
+            isScreenshot == other.isScreenshot &&
+            sourceType == other.sourceType &&
             isFavorite == other.isFavorite &&
             indexedAtMillis == other.indexedAtMillis &&
             embeddingVersion == other.embeddingVersion &&
@@ -72,7 +89,8 @@ data class SmartAlbumEntity(
     val scopeName: String = "ALL",
     val bucketFilter: String? = null,
     val minSimilarity: Float = 0.28f,
-    val createdAtMillis: Long = System.currentTimeMillis()
+    val createdAtMillis: Long = System.currentTimeMillis(),
+    val sourceFilter: String? = null
 )
 
 @Entity(tableName = "recent_searches")

@@ -2,10 +2,17 @@ package com.picnick.app.ai
 
 import android.util.JsonReader
 import android.util.JsonToken
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.BufferedReader
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.InputStreamReader
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Locale
 
 /**
@@ -299,6 +306,16 @@ class SentencePieceTokenizer private constructor(
         fun rankAt(slot: Int): Int = ranks[slot]
         fun mergedIdAt(slot: Int): Int = mergedIds[slot]
 
+        fun writeTo(dos: DataOutputStream) {
+            dos.writeInt(keys.size)
+            dos.writeInt(mask)
+            dos.writeInt(size)
+            dos.writeInt(resizeThreshold)
+            writeLongArray(dos, keys)
+            writeIntArray(dos, ranks)
+            writeIntArray(dos, mergedIds)
+        }
+
         private fun rehash(newCapacity: Int) {
             val oldKeys = keys
             val oldRanks = ranks
@@ -325,6 +342,31 @@ class SentencePieceTokenizer private constructor(
 
         companion object {
             private const val EMPTY_KEY = -1L
+            private const val MAX_CAPACITY = 1 shl 24
+
+            fun readFrom(dis: DataInputStream): MergeTable {
+                val capacity = dis.readInt()
+                val mask = dis.readInt()
+                val size = dis.readInt()
+                val resizeThreshold = dis.readInt()
+                require(
+                    capacity > 0 &&
+                        capacity <= MAX_CAPACITY &&
+                        (capacity and (capacity - 1)) == 0 &&
+                        mask == capacity - 1 &&
+                        size >= 0 &&
+                        size <= capacity &&
+                        resizeThreshold > 0
+                ) { "Invalid MergeTable header" }
+                val table = MergeTable(1)
+                table.keys = readLongArray(dis, capacity)
+                table.ranks = readIntArray(dis, capacity)
+                table.mergedIds = readIntArray(dis, capacity)
+                table.mask = mask
+                table.size = size
+                table.resizeThreshold = resizeThreshold
+                return table
+            }
 
             private fun pack(leftId: Int, rightId: Int): Long =
                 (leftId.toLong() shl 32) or (rightId.toLong() and 0xFFFFFFFFL)
@@ -341,13 +383,31 @@ class SentencePieceTokenizer private constructor(
     companion object {
         private const val SPIECE_UNDERLINE = '▁'
         private const val UNK_PENALTY = -100f
+        private const val CACHE_MAGIC = 0x53505432 // "SPT2"
+        private const val CACHE_VERSION = 1
+        private const val IO_BUFFER_BYTES = 64 * 1024
+        private const val MAX_VOCAB_SIZE = 2_000_000
+        private const val MAX_TOKEN_BYTES = 65_536
 
         /**
-         * 使用 [JsonReader] 串流讀取 HuggingFace `tokenizer.json`（支援 32MB+ Gemma/SigLIP 2 BPE 與 Unigram）。
+         * 使用 [JsonReader] 串流讀取 HuggingFace `tokenizer.json`（支援 32MB+ Gemma/SigLIP 2 BPE 與 Unigram），
+         * 若提供 [cacheFile] 則優先從二進位快取還原（~0.3s）並在初次解析後寫入原子快取檔。
          */
-        fun load(file: File, doLowerCase: Boolean = true): SentencePieceTokenizer {
+        fun load(
+            file: File,
+            doLowerCase: Boolean = true,
+            cacheFile: File? = null
+        ): SentencePieceTokenizer {
             require(file.exists() && file.length() > 0L) {
                 "找不到 tokenizer 檔案：${file.absolutePath}"
+            }
+
+            val sourceSize = file.length()
+            val sourceMtime = file.lastModified()
+            if (cacheFile != null && cacheFile.exists() && cacheFile.length() > 0L) {
+                val cached = readBinaryCache(cacheFile, sourceSize, sourceMtime, doLowerCase)
+                if (cached != null) return cached
+                runCatching { cacheFile.delete() }
             }
 
             var modelType = ModelType.BPE
@@ -588,7 +648,7 @@ class SentencePieceTokenizer private constructor(
             (tokenToId["<bos>"] ?: tokenToId["<s>"])?.let { bosId = it }
             (tokenToId[unkTokenName] ?: tokenToId["<unk>"])?.let { unkId = it }
 
-            return SentencePieceTokenizer(
+            val tokenizer = SentencePieceTokenizer(
                 modelType = modelType,
                 tokenToId = tokenToId,
                 byteTokenIds = byteTokenIds,
@@ -605,6 +665,221 @@ class SentencePieceTokenizer private constructor(
                 doLowerCase = doLowerCase,
                 defaultMaxLength = defaultMaxLength
             )
+            if (cacheFile != null) {
+                writeBinaryCache(cacheFile, tokenizer, sourceSize, sourceMtime)
+            }
+            return tokenizer
+        }
+
+        private fun readBinaryCache(
+            cacheFile: File,
+            expectedSize: Long,
+            expectedMtime: Long,
+            expectedDoLowerCase: Boolean
+        ): SentencePieceTokenizer? {
+            return runCatching {
+                DataInputStream(BufferedInputStream(FileInputStream(cacheFile), IO_BUFFER_BYTES)).use { dis ->
+                    if (dis.readInt() != CACHE_MAGIC) return@runCatching null
+                    if (dis.readInt() != CACHE_VERSION) return@runCatching null
+                    if (dis.readLong() != expectedSize) return@runCatching null
+                    if (dis.readLong() != expectedMtime) return@runCatching null
+                    if (dis.readBoolean() != expectedDoLowerCase) return@runCatching null
+
+                    val modelTypeOrd = dis.readInt()
+                    val modelType = ModelType.entries.getOrNull(modelTypeOrd) ?: return@runCatching null
+                    val padId = dis.readInt()
+                    val eosId = dis.readInt()
+                    val bosId = dis.readInt()
+                    val unkId = dis.readInt()
+                    val addBos = dis.readBoolean()
+                    val addEos = dis.readBoolean()
+                    val byteFallback = dis.readBoolean()
+                    val defaultMaxLength = dis.readInt()
+                    val maxUnigramPieceLen = dis.readInt()
+
+                    val byteTokenIds = IntArray(256) { dis.readInt() }
+
+                    val vocabSize = dis.readInt()
+                    if (vocabSize < 0 || vocabSize > MAX_VOCAB_SIZE) return@runCatching null
+                    val tokenToId = HashMap<String, Int>((vocabSize / 0.75f).toInt() + 16)
+                    var scratch = ByteArray(256)
+                    repeat(vocabSize) {
+                        val len = dis.readInt()
+                        if (len < 0 || len > MAX_TOKEN_BYTES) return@runCatching null
+                        if (len > scratch.size) scratch = ByteArray(len)
+                        dis.readFully(scratch, 0, len)
+                        val token = String(scratch, 0, len, Charsets.UTF_8)
+                        val id = dis.readInt()
+                        tokenToId[token] = id
+                    }
+
+                    val hasBpeMerges = dis.readBoolean()
+                    val bpeMerges = if (hasBpeMerges) MergeTable.readFrom(dis) else null
+
+                    val hasUnigramScores = dis.readBoolean()
+                    val unigramScores = if (hasUnigramScores) {
+                        val scoreCount = dis.readInt()
+                        if (scoreCount < 0 || scoreCount > MAX_VOCAB_SIZE) return@runCatching null
+                        val map = HashMap<String, Float>((scoreCount / 0.75f).toInt() + 16)
+                        repeat(scoreCount) {
+                            val len = dis.readInt()
+                            if (len < 0 || len > MAX_TOKEN_BYTES) return@runCatching null
+                            if (len > scratch.size) scratch = ByteArray(len)
+                            dis.readFully(scratch, 0, len)
+                            val piece = String(scratch, 0, len, Charsets.UTF_8)
+                            val score = dis.readFloat()
+                            map[piece] = score
+                        }
+                        map
+                    } else {
+                        null
+                    }
+
+                    SentencePieceTokenizer(
+                        modelType = modelType,
+                        tokenToId = tokenToId,
+                        byteTokenIds = byteTokenIds,
+                        bpeMerges = bpeMerges,
+                        unigramScores = unigramScores,
+                        maxUnigramPieceLen = maxUnigramPieceLen,
+                        padId = padId,
+                        eosId = eosId,
+                        bosId = bosId,
+                        unkId = unkId,
+                        addBosToken = addBos,
+                        addEosToken = addEos,
+                        byteFallback = byteFallback,
+                        doLowerCase = expectedDoLowerCase,
+                        defaultMaxLength = defaultMaxLength
+                    )
+                }
+            }.getOrNull()
+        }
+
+        private fun writeBinaryCache(
+            cacheFile: File,
+            tokenizer: SentencePieceTokenizer,
+            sourceSize: Long,
+            sourceMtime: Long
+        ) {
+            val parent = cacheFile.parentFile
+            if (parent != null && !parent.exists()) parent.mkdirs()
+            val tempFile = File(parent, "${cacheFile.name}.tmp")
+            runCatching {
+                DataOutputStream(BufferedOutputStream(FileOutputStream(tempFile), IO_BUFFER_BYTES)).use { dos ->
+                    dos.writeInt(CACHE_MAGIC)
+                    dos.writeInt(CACHE_VERSION)
+                    dos.writeLong(sourceSize)
+                    dos.writeLong(sourceMtime)
+                    dos.writeBoolean(tokenizer.doLowerCase)
+
+                    dos.writeInt(tokenizer.modelType.ordinal)
+                    dos.writeInt(tokenizer.padId)
+                    dos.writeInt(tokenizer.eosId)
+                    dos.writeInt(tokenizer.bosId)
+                    dos.writeInt(tokenizer.unkId)
+                    dos.writeBoolean(tokenizer.addBosToken)
+                    dos.writeBoolean(tokenizer.addEosToken)
+                    dos.writeBoolean(tokenizer.byteFallback)
+                    dos.writeInt(tokenizer.defaultMaxLength)
+                    dos.writeInt(tokenizer.maxUnigramPieceLen)
+
+                    for (id in tokenizer.byteTokenIds) {
+                        dos.writeInt(id)
+                    }
+
+                    dos.writeInt(tokenizer.tokenToId.size)
+                    for ((token, id) in tokenizer.tokenToId) {
+                        val bytes = token.toByteArray(Charsets.UTF_8)
+                        dos.writeInt(bytes.size)
+                        dos.write(bytes)
+                        dos.writeInt(id)
+                    }
+
+                    val merges = tokenizer.bpeMerges
+                    dos.writeBoolean(merges != null)
+                    merges?.writeTo(dos)
+
+                    val scores = tokenizer.unigramScores
+                    dos.writeBoolean(scores != null)
+                    if (scores != null) {
+                        dos.writeInt(scores.size)
+                        for ((piece, score) in scores) {
+                            val bytes = piece.toByteArray(Charsets.UTF_8)
+                            dos.writeInt(bytes.size)
+                            dos.write(bytes)
+                            dos.writeFloat(score)
+                        }
+                    }
+                }
+                if (cacheFile.exists()) cacheFile.delete()
+                if (!tempFile.renameTo(cacheFile)) {
+                    tempFile.copyTo(cacheFile, overwrite = true)
+                    tempFile.delete()
+                }
+            }.onFailure {
+                runCatching { tempFile.delete() }
+            }
+        }
+
+        private fun writeLongArray(dos: DataOutputStream, arr: LongArray) {
+            val chunkLongs = 8192
+            val byteBuf = ByteArray(chunkLongs * 8)
+            val longBuf = ByteBuffer.wrap(byteBuf).order(ByteOrder.BIG_ENDIAN).asLongBuffer()
+            var offset = 0
+            while (offset < arr.size) {
+                val count = minOf(chunkLongs, arr.size - offset)
+                longBuf.clear()
+                longBuf.put(arr, offset, count)
+                dos.write(byteBuf, 0, count * 8)
+                offset += count
+            }
+        }
+
+        private fun readLongArray(dis: DataInputStream, size: Int): LongArray {
+            val arr = LongArray(size)
+            val chunkLongs = 8192
+            val byteBuf = ByteArray(chunkLongs * 8)
+            val longBuf = ByteBuffer.wrap(byteBuf).order(ByteOrder.BIG_ENDIAN).asLongBuffer()
+            var offset = 0
+            while (offset < size) {
+                val count = minOf(chunkLongs, size - offset)
+                dis.readFully(byteBuf, 0, count * 8)
+                longBuf.clear()
+                longBuf.get(arr, offset, count)
+                offset += count
+            }
+            return arr
+        }
+
+        private fun writeIntArray(dos: DataOutputStream, arr: IntArray) {
+            val chunkInts = 16384
+            val byteBuf = ByteArray(chunkInts * 4)
+            val intBuf = ByteBuffer.wrap(byteBuf).order(ByteOrder.BIG_ENDIAN).asIntBuffer()
+            var offset = 0
+            while (offset < arr.size) {
+                val count = minOf(chunkInts, arr.size - offset)
+                intBuf.clear()
+                intBuf.put(arr, offset, count)
+                dos.write(byteBuf, 0, count * 4)
+                offset += count
+            }
+        }
+
+        private fun readIntArray(dis: DataInputStream, size: Int): IntArray {
+            val arr = IntArray(size)
+            val chunkInts = 16384
+            val byteBuf = ByteArray(chunkInts * 4)
+            val intBuf = ByteBuffer.wrap(byteBuf).order(ByteOrder.BIG_ENDIAN).asIntBuffer()
+            var offset = 0
+            while (offset < size) {
+                val count = minOf(chunkInts, size - offset)
+                dis.readFully(byteBuf, 0, count * 4)
+                intBuf.clear()
+                intBuf.get(arr, offset, count)
+                offset += count
+            }
+            return arr
         }
 
         private fun maybeRegisterByteToken(token: String, id: Int, table: IntArray) {

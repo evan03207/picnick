@@ -5,10 +5,11 @@ import java.io.File
 
 /**
  * 由下載的模型包附帶之 model_config.json 驅動；
- * 若未附帶，則採用已針對 SigLIP 2 (`google/siglip2-base-patch16-224`) 校準的預設值。
+ * 若未附帶，則採用已針對 SigLIP 2 (`onnx-community/siglip2-base-patch16-224-ONNX`) 校準的預設值。
  *
  * SigLIP 2 採用 sigmoid 對比損失，圖文餘弦相似度分佈約落在 0.08~0.22，
- * 且原生支援繁體中文、簡體中文、英文、日文等多語系，不需繁轉簡。
+ * 輸出為 768 維向量（version = 2），且原生支援繁體中文、簡體中文、英文、日文等多語系，不需繁轉簡。
+ * 視覺編碼器採用 FP32 `onnx/vision_model.onnx` 以避免 ARM64 ORT 1.20.0 不支援 `ConvInteger(10)` 的問題。
  */
 data class ModelConfig(
     val version: Int = 2,
@@ -25,7 +26,8 @@ data class ModelConfig(
     val relativeScoreRatio: Float = 0.80f,
     val minCategoryScore: Float = 0.10f,
     /** SigLIP 2 原生支援繁體中文，預設關閉繁→簡轉換 */
-    val convertTraditionalToSimplified: Boolean = false
+    val convertTraditionalToSimplified: Boolean = false,
+    val expectedEmbeddingDim: Int = 768
 ) {
     companion object {
         fun loadOrDefault(file: File): ModelConfig {
@@ -51,7 +53,8 @@ data class ModelConfig(
                     convertTraditionalToSimplified = obj.optBoolean(
                         "convertTraditionalToSimplified",
                         defaults.convertTraditionalToSimplified
-                    )
+                    ),
+                    expectedEmbeddingDim = obj.optInt("expectedEmbeddingDim", defaults.expectedEmbeddingDim)
                 )
             }.getOrDefault(defaults)
         }

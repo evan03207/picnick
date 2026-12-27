@@ -18,6 +18,17 @@ data class BucketCount(
     val coverUri: String
 )
 
+data class SourceCount(
+    val sourceType: String,
+    val count: Int,
+    val coverUri: String
+)
+
+data class CityCount(
+    val cityName: String,
+    val count: Int
+)
+
 data class IndexProgressStats(
     val totalCount: Int,
     val indexedCount: Int,
@@ -29,12 +40,23 @@ data class TimelinePhotoRow(
     val contentUri: String,
     val displayName: String,
     val dateTakenMillis: Long,
-    val isFavorite: Boolean
+    val isFavorite: Boolean,
+    val width: Int,
+    val height: Int
 )
 
 data class MediaModifiedRow(
     val mediaId: Long,
     val dateModifiedSeconds: Long
+)
+
+data class MediaSyncRow(
+    val mediaId: Long,
+    val dateModifiedSeconds: Long,
+    val sourceType: String,
+    val isScreenshot: Boolean,
+    val width: Int,
+    val height: Int
 )
 
 data class EventCandidateRow(
@@ -64,7 +86,7 @@ data class PhotoGpsRow(
 interface PhotoDao {
     @Query(
         """
-        SELECT mediaId, contentUri, displayName, dateTakenMillis, isFavorite
+        SELECT mediaId, contentUri, displayName, dateTakenMillis, isFavorite, width, height
         FROM photos
         ORDER BY dateTakenMillis DESC
         """
@@ -88,6 +110,15 @@ interface PhotoDao {
 
     @Query("SELECT mediaId, dateModifiedSeconds FROM photos")
     suspend fun getMediaModifiedRows(): List<MediaModifiedRow>
+
+    @Query("SELECT mediaId, dateModifiedSeconds, sourceType, isScreenshot, width, height FROM photos")
+    suspend fun getMediaSyncRows(): List<MediaSyncRow>
+
+    @Query("UPDATE photos SET sourceType = :sourceType, isScreenshot = :isScreenshot WHERE mediaId = :mediaId")
+    suspend fun updateSourceType(mediaId: Long, sourceType: String, isScreenshot: Boolean)
+
+    @Query("UPDATE photos SET width = :width, height = :height WHERE mediaId = :mediaId")
+    suspend fun updateDimensions(mediaId: Long, width: Int, height: Int)
 
     @Query("SELECT * FROM photos WHERE dateTakenMillis BETWEEN :startMillis AND :endMillis ORDER BY dateTakenMillis ASC")
     suspend fun getPhotosInTimeWindow(startMillis: Long, endMillis: Long): List<PhotoEntity>
@@ -196,6 +227,7 @@ interface PhotoDao {
           AND (:categoryKey IS NULL OR categoryKey = :categoryKey)
           AND (:fromMillis IS NULL OR dateTakenMillis >= :fromMillis)
           AND (:toMillis IS NULL OR dateTakenMillis <= :toMillis)
+          AND (:sourceType IS NULL OR sourceType = :sourceType)
         ORDER BY dateTakenMillis DESC
         """
     )
@@ -206,7 +238,8 @@ interface PhotoDao {
         bucketName: String? = null,
         categoryKey: String? = null,
         fromMillis: Long? = null,
-        toMillis: Long? = null
+        toMillis: Long? = null,
+        sourceType: String? = null
     ): List<PhotoEntity>
 
     @Query(
@@ -234,6 +267,28 @@ interface PhotoDao {
 
     @Query("SELECT DISTINCT cityName FROM photos WHERE cityName IS NOT NULL ORDER BY cityName ASC")
     fun observeCities(): Flow<List<String>>
+
+    @Query(
+        """
+        SELECT sourceType, COUNT(*) AS count,
+               (SELECT contentUri FROM photos p2 WHERE p2.sourceType = p1.sourceType ORDER BY dateTakenMillis DESC LIMIT 1) AS coverUri
+        FROM photos p1
+        GROUP BY sourceType
+        ORDER BY count DESC
+        """
+    )
+    fun observeSourceCounts(): Flow<List<SourceCount>>
+
+    @Query(
+        """
+        SELECT cityName, COUNT(*) AS count
+        FROM photos
+        WHERE cityName IS NOT NULL
+        GROUP BY cityName
+        ORDER BY count DESC, cityName ASC
+        """
+    )
+    fun observeCityCounts(): Flow<List<CityCount>>
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertIgnore(photos: List<PhotoEntity>)

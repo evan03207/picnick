@@ -7,16 +7,20 @@ import androidx.lifecycle.viewModelScope
 import com.picnick.app.PicnickApp
 import com.picnick.app.ai.ModelDownloadState
 import com.picnick.app.data.geo.OfflineGeoResolver
+import com.picnick.app.data.geo.PlaceNameLocalizer
 import com.picnick.app.data.knowledge.KnowledgeSnapshot
 import com.picnick.app.data.knowledge.KnowledgeSyncState
 import com.picnick.app.data.knowledge.KnowledgeSyncWorker
 import com.picnick.app.data.local.BucketCount
 import com.picnick.app.data.local.CategoryCount
+import com.picnick.app.data.local.CityCount
 import com.picnick.app.data.local.EventLabelEntity
 import com.picnick.app.data.local.IndexProgressStats
 import com.picnick.app.data.local.PhotoEntity
+import com.picnick.app.data.local.PhotoSourceType
 import com.picnick.app.data.local.RecentSearchEntity
 import com.picnick.app.data.local.SmartAlbumEntity
+import com.picnick.app.data.local.SourceCount
 import com.picnick.app.data.local.TimelinePhotoRow
 import com.picnick.app.data.settings.IndexingPreferences
 import com.picnick.app.domain.EventCapsule
@@ -39,6 +43,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -75,7 +80,19 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     val buckets: StateFlow<List<BucketCount>> = container.photoDao.observeBucketCounts()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    val sourceCounts: StateFlow<List<SourceCount>> = container.photoDao.observeSourceCounts()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val cityCounts: StateFlow<List<CityCount>> = container.photoDao.observeCityCounts()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
     val cities: StateFlow<List<String>> = container.photoDao.observeCities()
+        .map { rawCities ->
+            rawCities
+                .map { PlaceNameLocalizer.toChineseLabel(it).ifBlank { it } }
+                .filter { it.isNotBlank() }
+                .distinct()
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val smartAlbums: StateFlow<List<SmartAlbumEntity>> = container.smartAlbumDao.observeAll()
@@ -170,7 +187,31 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
 
     fun toggleScreenshotsFilter() {
         _searchState.update {
-            it.copy(filter = it.filter.copy(onlyScreenshots = !it.filter.onlyScreenshots))
+            val nextOnlyScreenshots = !it.filter.onlyScreenshots
+            it.copy(
+                filter = it.filter.copy(
+                    onlyScreenshots = nextOnlyScreenshots,
+                    sourceType = if (nextOnlyScreenshots) {
+                        PhotoSourceType.SCREENSHOT
+                    } else if (it.filter.sourceType == PhotoSourceType.SCREENSHOT) {
+                        null
+                    } else {
+                        it.filter.sourceType
+                    }
+                )
+            )
+        }
+        triggerSearch(0L)
+    }
+
+    fun setSourceTypeFilter(sourceType: PhotoSourceType?) {
+        _searchState.update {
+            it.copy(
+                filter = it.filter.copy(
+                    sourceType = sourceType,
+                    onlyScreenshots = (sourceType == PhotoSourceType.SCREENSHOT)
+                )
+            )
         }
         triggerSearch(0L)
     }
@@ -247,17 +288,31 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
         triggerSearch(0L)
     }
 
+    fun openSourceTypeInSearch(sourceType: PhotoSourceType) {
+        _searchState.value = SearchUiState(
+            filter = SearchFilter(
+                sourceType = sourceType,
+                onlyScreenshots = (sourceType == PhotoSourceType.SCREENSHOT)
+            ),
+            activeHeaderTitle = "來源：${sourceType.label}"
+        )
+        triggerSearch(0L)
+    }
+
     fun openSmartAlbumInSearch(album: SmartAlbumEntity) {
         val scope = runCatching { SearchScope.valueOf(album.scopeName) }.getOrDefault(SearchScope.ALL)
+        val sourceType = PhotoSourceType.fromKey(album.sourceFilter)
+            ?: if (album.onlyScreenshots) PhotoSourceType.SCREENSHOT else null
         _searchState.value = SearchUiState(
             filter = SearchFilter(
                 query = album.queryText,
                 scope = scope,
-                onlyScreenshots = album.onlyScreenshots,
+                onlyScreenshots = (sourceType == PhotoSourceType.SCREENSHOT),
+                sourceType = sourceType,
                 onlyWithText = album.onlyWithText,
                 cityName = album.cityFilter,
                 bucketName = album.bucketFilter,
-                minSimilarity = album.minSimilarity
+                minSimilarity = if (container.embedder.config.version >= 2 && album.minSimilarity >= 0.25f) container.embedder.config.minSimilarity else album.minSimilarity
             ),
             activeHeaderTitle = "智慧相簿：${album.title}"
         )
@@ -406,20 +461,25 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
         onlyWithText: Boolean,
         cityFilter: String?,
         scopeName: String = SearchScope.ALL.name,
-        bucketFilter: String? = null
+        bucketFilter: String? = null,
+        sourceFilter: String? = null
     ) {
         if (title.isBlank()) return
+        val normalizedSource = PhotoSourceType.fromKey(sourceFilter)?.key
+        val effectiveOnlyScreenshots = (normalizedSource == PhotoSourceType.SCREENSHOT.key) ||
+            (normalizedSource == null && onlyScreenshots)
         viewModelScope.launch {
             container.smartAlbumDao.upsert(
                 SmartAlbumEntity(
                     id = id,
                     title = title.trim(),
                     queryText = queryText.trim(),
-                    onlyScreenshots = onlyScreenshots,
+                    onlyScreenshots = effectiveOnlyScreenshots,
                     onlyWithText = onlyWithText,
                     cityFilter = cityFilter,
                     scopeName = scopeName,
-                    bucketFilter = bucketFilter
+                    bucketFilter = bucketFilter,
+                    sourceFilter = normalizedSource
                 )
             )
         }
@@ -497,8 +557,12 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
             if (result.isSuccess) {
                 val loaded = container.embedder.ensureLoaded()
                 _embedderError.value = container.embedder.lastError
-                if (loaded && !indexingPrefs.value.isIndexingPaused) {
-                    IndexCoordinator.enqueueQuickStart(appContext, limit = Int.MAX_VALUE, replaceExisting = true)
+                if (loaded) {
+                    container.photoDao.resetFailedIndex()
+                    _failedIndexCount.value = 0
+                    if (!indexingPrefs.value.isIndexingPaused) {
+                        IndexCoordinator.enqueueQuickStart(appContext, limit = Int.MAX_VALUE, replaceExisting = true)
+                    }
                 }
             }
         }

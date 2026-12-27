@@ -1,7 +1,8 @@
 package com.picnick.app.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -11,15 +12,21 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -37,14 +44,17 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
@@ -61,45 +71,27 @@ import coil.request.ImageRequest
 import com.picnick.app.data.local.TimelinePhotoRow
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.withContext
 import java.util.Calendar
+import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.roundToInt
 
 private const val UNIFIED_THUMB_PX = 256
 private const val DETAIL_THUMB_PX = 800
 
-enum class TimelineScale(
-    val columns: Int,
-    val label: String
-) {
-    DETAIL(1, "大圖"),
-    DAY(2, "日"),
-    MONTH(3, "月"),
-    COMPACT_MONTH(4, "密月"),
-    YEAR(8, "年");
+private enum class GroupingGranularity(val label: String) {
+    DAY("日"),
+    MONTH("月"),
+    YEAR("年");
 
-    fun zoomIn(): TimelineScale = when (this) {
-        YEAR -> COMPACT_MONTH
-        COMPACT_MONTH -> MONTH
-        MONTH -> DAY
-        DAY -> DETAIL
-        DETAIL -> DETAIL
-    }
-
-    fun zoomOut(): TimelineScale = when (this) {
-        DETAIL -> DAY
-        DAY -> MONTH
-        MONTH -> COMPACT_MONTH
-        COMPACT_MONTH -> YEAR
-        YEAR -> YEAR
-    }
-
-    fun nextCycle(): TimelineScale = when (this) {
-        DETAIL -> DAY
-        DAY -> MONTH
-        MONTH -> COMPACT_MONTH
-        COMPACT_MONTH -> YEAR
-        YEAR -> DETAIL
+    companion object {
+        fun fromColumns(columns: Int): GroupingGranularity = when {
+            columns <= 2 -> DAY
+            columns <= 5 -> MONTH
+            else -> YEAR
+        }
     }
 }
 
@@ -119,9 +111,15 @@ private sealed interface TimelineGridItem {
     ) : TimelineGridItem
 }
 
+private data class GroupedGridData(
+    val granularity: GroupingGranularity,
+    val items: List<TimelineGridItem>
+)
+
 private data class PendingAnchor(
     val mediaId: Long,
-    val screenOffsetY: Int
+    val screenY: Float,
+    val pivotY: Float
 )
 
 @Composable
@@ -140,31 +138,66 @@ fun TimelineScreen(
 
     val context = LocalContext.current
     val density = LocalDensity.current
-    var scale by remember { mutableStateOf(TimelineScale.MONTH) }
+    var continuousColumns by remember { mutableFloatStateOf(3f) }
+    var isPinching by remember { mutableStateOf(false) }
+    var settleTrigger by remember { mutableIntStateOf(0) }
     var pendingAnchor by remember { mutableStateOf<PendingAnchor?>(null) }
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
     var originX by remember { mutableFloatStateOf(0.5f) }
     var originY by remember { mutableFloatStateOf(0.5f) }
-    var isPinching by remember { mutableStateOf(false) }
-    var liveZoom by remember { mutableFloatStateOf(1f) }
     val gridState = rememberLazyGridState()
+
+    val activeColumns = ceil(continuousColumns).toInt().coerceIn(1, 8)
+    val visualScale = (activeColumns.toFloat() / continuousColumns).coerceAtLeast(1f)
+    val groupingGranularity = GroupingGranularity.fromColumns(activeColumns)
 
     val orderedPhotoIds = remember(photos) { photos.map { it.mediaId } }
 
-    val animatedResetZoom by animateFloatAsState(
-        targetValue = if (isPinching) liveZoom else 1f,
-        animationSpec = tween(durationMillis = if (isPinching) 0 else 140),
-        label = "timeline_zoom_reset"
-    )
-
-    // 於背景執行緒使用純整數年月日分組，避免主執行緒 SimpleDateFormat 造成掉幀
-    val gridItems by produceState<List<TimelineGridItem>>(initialValue = emptyList(), key1 = photos, key2 = scale) {
-        value = withContext(Dispatchers.Default) {
-            buildGroupedItems(photos, scale)
+    // 放開雙指後平滑收斂至最近整數欄數（不回彈至捏合前狀態）
+    LaunchedEffect(isPinching, settleTrigger) {
+        if (isPinching || settleTrigger == 0) return@LaunchedEffect
+        val start = continuousColumns
+        val target = start.roundToInt().coerceIn(1, 8).toFloat()
+        if (abs(start - target) > 0.001f) {
+            val anim = Animatable(start)
+            anim.animateTo(
+                targetValue = target,
+                animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing)
+            ) {
+                val prevCols = ceil(continuousColumns).toInt().coerceIn(1, 8)
+                val nextCols = ceil(value).toInt().coerceIn(1, 8)
+                if (nextCols != prevCols && pendingAnchor == null) {
+                    val visible = gridState.layoutInfo.visibleItemsInfo
+                    val hit = visible.firstOrNull { (it.key as? String)?.startsWith("photo_") == true }
+                    val mediaId = (hit?.key as? String)?.removePrefix("photo_")?.toLongOrNull()
+                    if (hit != null && mediaId != null) {
+                        val prevScale = (prevCols.toFloat() / continuousColumns).coerceAtLeast(1f)
+                        val pivotY = originY * containerSize.height.toFloat()
+                        val screenY = pivotY + (hit.offset.y - pivotY) * prevScale
+                        pendingAnchor = PendingAnchor(mediaId = mediaId, screenY = screenY, pivotY = pivotY)
+                    }
+                }
+                continuousColumns = value
+            }
         }
+        continuousColumns = target
     }
 
-    val latestScale by rememberUpdatedState(scale)
+    // 僅依 photos 與 groupingGranularity 分組（同粒度欄數切換如 4 <-> 3 不重建列表）
+    val groupedData by produceState(
+        initialValue = GroupedGridData(granularity = groupingGranularity, items = emptyList()),
+        key1 = photos,
+        key2 = groupingGranularity
+    ) {
+        value = withContext(Dispatchers.Default) {
+            GroupedGridData(
+                granularity = groupingGranularity,
+                items = buildGroupedItems(photos, groupingGranularity)
+            )
+        }
+    }
+    val gridItems = groupedData.items
+
     val latestContainerSize by rememberUpdatedState(containerSize)
 
     // 計算目前捲動頂端照片所屬的「yyyy 年 M 月」與垂直捲動比例
@@ -172,15 +205,16 @@ fun TimelineScreen(
         derivedStateOf {
             val layoutInfo = gridState.layoutInfo
             val visible = layoutInfo.visibleItemsInfo
-            if (visible.isEmpty() || gridItems.isEmpty()) return@derivedStateOf null
+            val items = groupedData.items
+            if (visible.isEmpty() || items.isEmpty()) return@derivedStateOf null
 
             val firstInfo = visible.firstOrNull { info ->
                 val idx = info.index
-                idx in gridItems.indices && gridItems[idx] is TimelineGridItem.Photo
-            } ?: visible.firstOrNull { it.index in gridItems.indices }
+                idx in items.indices && items[idx] is TimelineGridItem.Photo
+            } ?: visible.firstOrNull { it.index in items.indices }
                 ?: return@derivedStateOf null
 
-            val label = when (val item = gridItems[firstInfo.index]) {
+            val label = when (val item = items[firstInfo.index]) {
                 is TimelineGridItem.Photo -> "${item.year} 年 ${item.month} 月"
                 is TimelineGridItem.Header -> "${item.year} 年 ${item.month} 月"
             }
@@ -191,43 +225,90 @@ fun TimelineScreen(
         }
     }
 
-    // 捲動時顯示右側年月指示氣泡，停止捲動約 900ms 後淡出
-    var showDateBubble by remember { mutableStateOf(false) }
-    LaunchedEffect(gridState.isScrollInProgress) {
-        if (gridState.isScrollInProgress) {
-            showDateBubble = true
-        } else if (showDateBubble) {
-            delay(900)
-            showDateBubble = false
+    val canScroll by remember {
+        derivedStateOf { gridState.canScrollForward || gridState.canScrollBackward }
+    }
+
+    // 垂直捲動軸拖曳／點擊狀態
+    var isScrubbing by remember { mutableStateOf(false) }
+    var scrubFraction by remember { mutableFloatStateOf(0f) }
+    var showScrubber by remember { mutableStateOf(false) }
+    var scrubInteractionToken by remember { mutableIntStateOf(0) }
+    var scrubSeq by remember { mutableIntStateOf(0) }
+    var scrubRequest by remember { mutableStateOf<Pair<Float, Int>?>(null) }
+
+    fun emitScrub(fraction: Float) {
+        val clamped = fraction.coerceIn(0f, 1f)
+        scrubFraction = clamped
+        scrubSeq++
+        scrubRequest = clamped to scrubSeq
+    }
+
+    LaunchedEffect(gridState) {
+        snapshotFlow { scrubRequest }
+            .collectLatest { req ->
+                val frac = req?.first ?: return@collectLatest
+                val layoutInfo = gridState.layoutInfo
+                val visible = layoutInfo.visibleItemsInfo
+                val total = layoutInfo.totalItemsCount
+                if (total <= 0) return@collectLatest
+                val maxFirstIndex = (total - visible.size).coerceAtLeast(1)
+                val targetIndex = (frac * maxFirstIndex).roundToInt().coerceIn(0, maxFirstIndex)
+                gridState.scrollToItem(targetIndex)
+            }
+    }
+
+    // 捲動或拖曳捲軸時顯示滑塊與年月氣泡，結束後保留 1200ms 才淡出
+    LaunchedEffect(gridState.isScrollInProgress, isScrubbing, scrubInteractionToken) {
+        if (gridState.isScrollInProgress || isScrubbing) {
+            showScrubber = true
+        } else if (showScrubber) {
+            delay(1200)
+            showScrubber = false
         }
     }
 
-    // 切換尺度後，將原本雙指中心那張照片精準鎖回原本的螢幕垂直位置
-    LaunchedEffect(gridItems, pendingAnchor) {
+    // 欄數變更時將雙指中心照片鎖回原螢幕位置（同粒度不需等 gridItems 重建）
+    LaunchedEffect(activeColumns, groupedData, pendingAnchor) {
         val anchor = pendingAnchor ?: return@LaunchedEffect
-        val targetKey = "photo_${anchor.mediaId}"
-        val targetIdx = gridItems.indexOfFirst { it.key == targetKey }
-        if (targetIdx >= 0) {
-            gridState.scrollToItem(index = targetIdx, scrollOffset = -anchor.screenOffsetY)
-            pendingAnchor = null
-            liveZoom = 1f
+        if (groupedData.granularity != groupingGranularity || groupedData.items.isEmpty()) {
+            return@LaunchedEffect
         }
+        val targetIdx = groupedData.items.indexOfFirst { it.key == "photo_${anchor.mediaId}" }
+        if (targetIdx >= 0) {
+            val currentScale = (activeColumns.toFloat() / continuousColumns).coerceAtLeast(1f)
+            val desiredLayoutY = anchor.pivotY + (anchor.screenY - anchor.pivotY) / currentScale
+            gridState.scrollToItem(index = targetIdx, scrollOffset = -desiredLayoutY.roundToInt())
+        }
+        pendingAnchor = null
     }
 
     // 從照片詳情頁「定位時間軸」跳轉至此
-    LaunchedEffect(gridItems, jumpToMediaId) {
+    LaunchedEffect(groupedData, jumpToMediaId) {
         val targetId = jumpToMediaId ?: return@LaunchedEffect
-        if (gridItems.isEmpty()) return@LaunchedEffect
-        val targetIdx = gridItems.indexOfFirst { it.key == "photo_$targetId" }
+        if (groupedData.items.isEmpty()) return@LaunchedEffect
+        val targetIdx = groupedData.items.indexOfFirst { it.key == "photo_$targetId" }
         if (targetIdx >= 0) {
             gridState.scrollToItem(index = targetIdx)
         }
         onJumpConsumed()
     }
 
-    val gridSpacing = if (scale == TimelineScale.YEAR) 1.dp else 2.dp
-    val bubbleTopMarginPx = remember(density) { with(density) { 16.dp.toPx() } }
-    val bubbleBottomReservePx = remember(density) { with(density) { 108.dp.toPx() } }
+    val gridSpacing = if (activeColumns >= 6) 1.dp else 2.dp
+    val bubbleTopMargin = 16.dp
+    val bubbleBottomReserve = 108.dp
+    val thumbHeight = 42.dp
+    val bubbleTopMarginPx = remember(density) { with(density) { bubbleTopMargin.toPx() } }
+    val thumbHeightPx = remember(density) { with(density) { thumbHeight.toPx() } }
+    var trackHeightPx by remember { mutableFloatStateOf(1f) }
+    var bubbleHeightPx by remember { mutableIntStateOf(0) }
+    val usableTravelPx = (trackHeightPx - thumbHeightPx).coerceAtLeast(1f)
+
+    val latestUsableTravelPx by rememberUpdatedState(usableTravelPx)
+    val latestThumbHeightPx by rememberUpdatedState(thumbHeightPx)
+
+    fun fractionForTrackY(y: Float): Float =
+        ((y - latestThumbHeightPx / 2f) / latestUsableTravelPx).coerceIn(0f, 1f)
 
     Box(
         modifier = Modifier
@@ -236,108 +317,91 @@ fun TimelineScreen(
             .pointerInput(Unit) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
-                    var cumulativeZoom = 1f
                     var pinchingNow = false
-                    var anchorItem: PendingAnchor? = null
-                    // 防連跳：單次雙指手勢同方向最多切換 1 級，需放手或反向才能再切
-                    var lastSwitchDirection = 0
+
+                    fun resolveAnchor(
+                        centroid: Offset,
+                        currentScale: Float,
+                        pivotX: Float,
+                        pivotY: Float
+                    ): PendingAnchor? {
+                        val visible = gridState.layoutInfo.visibleItemsInfo
+                        val unscaledX = (pivotX + (centroid.x - pivotX) / currentScale).toInt()
+                        val unscaledY = (pivotY + (centroid.y - pivotY) / currentScale).toInt()
+                        val hit = visible.firstOrNull { info ->
+                            val keyStr = info.key as? String ?: return@firstOrNull false
+                            keyStr.startsWith("photo_") &&
+                                unscaledY in info.offset.y..(info.offset.y + info.size.height) &&
+                                unscaledX in info.offset.x..(info.offset.x + info.size.width)
+                        } ?: visible.firstOrNull { (it.key as? String)?.startsWith("photo_") == true }
+
+                        val hitKey = hit?.key as? String
+                        val mediaId = hitKey?.removePrefix("photo_")?.toLongOrNull() ?: return null
+                        val screenY = pivotY + (hit.offset.y - pivotY) * currentScale
+                        return PendingAnchor(mediaId = mediaId, screenY = screenY, pivotY = pivotY)
+                    }
 
                     do {
                         val event = awaitPointerEvent()
                         val pressed = event.changes.filter { it.pressed }
                         if (pressed.size >= 2) {
                             val centroid = event.calculateCentroid(useCurrent = true)
-                            fun resolveAnchor(c: androidx.compose.ui.geometry.Offset): PendingAnchor? {
-                                val visible = gridState.layoutInfo.visibleItemsInfo
-                                val hit = visible.firstOrNull { info ->
-                                    val keyStr = info.key as? String ?: return@firstOrNull false
-                                    keyStr.startsWith("photo_") &&
-                                        c.y.toInt() in info.offset.y..(info.offset.y + info.size.height) &&
-                                        c.x.toInt() in info.offset.x..(info.offset.x + info.size.width)
-                                } ?: visible.firstOrNull { (it.key as? String)?.startsWith("photo_") == true }
-
-                                val hitKey = hit?.key as? String
-                                val mediaId = hitKey?.removePrefix("photo_")?.toLongOrNull() ?: return null
-                                return PendingAnchor(mediaId = mediaId, screenOffsetY = hit.offset.y)
-                            }
-
+                            val sz = latestContainerSize
                             if (!pinchingNow) {
                                 pinchingNow = true
                                 isPinching = true
-                                val sz = latestContainerSize
                                 if (sz.width > 0 && sz.height > 0) {
                                     originX = (centroid.x / sz.width).coerceIn(0f, 1f)
                                     originY = (centroid.y / sz.height).coerceIn(0f, 1f)
                                 }
-                                anchorItem = resolveAnchor(centroid)
                             }
 
                             val zoomChange = event.calculateZoom()
-                            cumulativeZoom = (cumulativeZoom * zoomChange).coerceIn(0.65f, 1.50f)
                             event.changes.forEach { it.consume() }
 
-                            val cur = latestScale
-                            when {
-                                cumulativeZoom >= 1.22f && lastSwitchDirection != 1 -> {
-                                    val nextScale = cur.zoomIn()
-                                    if (nextScale != cur) {
-                                        if (lastSwitchDirection != 0) anchorItem = resolveAnchor(centroid)
-                                        pendingAnchor = anchorItem
-                                        scale = nextScale
-                                        lastSwitchDirection = 1
-                                        cumulativeZoom = 1f
-                                        liveZoom = 1f
-                                    } else {
-                                        liveZoom = 1.04f
-                                    }
-                                }
-                                cumulativeZoom <= 0.82f && lastSwitchDirection != -1 -> {
-                                    val nextScale = cur.zoomOut()
-                                    if (nextScale != cur) {
-                                        if (lastSwitchDirection != 0) anchorItem = resolveAnchor(centroid)
-                                        pendingAnchor = anchorItem
-                                        scale = nextScale
-                                        lastSwitchDirection = -1
-                                        cumulativeZoom = 1f
-                                        liveZoom = 1f
-                                    } else {
-                                        liveZoom = 0.96f
-                                    }
-                                }
-                                else -> {
-                                    // 已切換過同方向時收斂視覺縮放，避免連跳誤導
-                                    liveZoom = if (lastSwitchDirection == 0) {
-                                        cumulativeZoom.coerceIn(0.84f, 1.22f)
-                                    } else {
-                                        1f
-                                    }
-                                }
+                            val prevCont = continuousColumns
+                            val nextCont = (prevCont / zoomChange).coerceIn(1f, 8f)
+                            val prevActive = ceil(prevCont).toInt().coerceIn(1, 8)
+                            val nextActive = ceil(nextCont).toInt().coerceIn(1, 8)
+
+                            if (nextActive != prevActive && pendingAnchor == null) {
+                                val prevScale = (prevActive.toFloat() / prevCont).coerceAtLeast(1f)
+                                val pivotX = originX * sz.width.toFloat()
+                                val pivotY = originY * sz.height.toFloat()
+                                pendingAnchor = resolveAnchor(centroid, prevScale, pivotX, pivotY)
                             }
+                            continuousColumns = nextCont
+                        } else if (pinchingNow) {
+                            pinchingNow = false
+                            isPinching = false
+                            settleTrigger++
                         }
                     } while (event.changes.any { it.pressed })
 
-                    isPinching = false
-                    liveZoom = 1f
+                    if (pinchingNow) {
+                        pinchingNow = false
+                        isPinching = false
+                        settleTrigger++
+                    }
                 }
             }
     ) {
         LazyVerticalGrid(
             state = gridState,
-            columns = GridCells.Fixed(scale.columns),
+            columns = GridCells.Fixed(activeColumns),
             contentPadding = PaddingValues(
-                start = if (scale == TimelineScale.DETAIL) 8.dp else 3.dp,
-                end = if (scale == TimelineScale.DETAIL) 8.dp else 3.dp,
+                start = if (activeColumns == 1) 8.dp else 3.dp,
+                end = if (activeColumns == 1) 8.dp else 3.dp,
                 top = 3.dp,
                 bottom = 72.dp
             ),
             horizontalArrangement = Arrangement.spacedBy(gridSpacing),
-            verticalArrangement = Arrangement.spacedBy(if (scale == TimelineScale.DETAIL) 8.dp else gridSpacing),
+            verticalArrangement = Arrangement.spacedBy(if (activeColumns == 1) 8.dp else gridSpacing),
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
-                    val z = if (isPinching) liveZoom else animatedResetZoom
-                    scaleX = z
-                    scaleY = z
+                    scaleX = visualScale
+                    scaleY = visualScale
                     transformOrigin = TransformOrigin(originX, originY)
                 }
         ) {
@@ -345,7 +409,11 @@ fun TimelineScreen(
                 count = gridItems.size,
                 key = { idx -> gridItems[idx].key },
                 contentType = { idx ->
-                    if (gridItems[idx] is TimelineGridItem.Header) "header" else "photo_${scale.name}"
+                    when {
+                        gridItems[idx] is TimelineGridItem.Header -> "header_${groupingGranularity.name}"
+                        activeColumns == 1 -> "photo_detail"
+                        else -> "photo_grid"
+                    }
                 },
                 span = { idx ->
                     if (gridItems[idx] is TimelineGridItem.Header) {
@@ -359,12 +427,11 @@ fun TimelineScreen(
                     is TimelineGridItem.Header -> {
                         Text(
                             text = item.title,
-                            style = when (scale) {
-                                TimelineScale.DETAIL -> MaterialTheme.typography.titleMedium
-                                TimelineScale.DAY -> MaterialTheme.typography.titleMedium
-                                TimelineScale.MONTH -> MaterialTheme.typography.titleSmall
-                                TimelineScale.COMPACT_MONTH -> MaterialTheme.typography.labelLarge
-                                TimelineScale.YEAR -> MaterialTheme.typography.titleLarge
+                            style = when {
+                                activeColumns <= 2 -> MaterialTheme.typography.titleMedium
+                                activeColumns == 3 -> MaterialTheme.typography.titleSmall
+                                activeColumns <= 5 -> MaterialTheme.typography.labelLarge
+                                else -> MaterialTheme.typography.titleLarge
                             },
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -373,10 +440,9 @@ fun TimelineScreen(
                     }
                     is TimelineGridItem.Photo -> {
                         val photo = item.row
-                        val isDetail = scale == TimelineScale.DETAIL
-                        // 2/3/4/8 欄統一固定 256px 縮圖鍵值，切欄數 100% 命中同一份記憶體快取；
-                        // 1 欄大圖則改用 800px 保持清晰度
-                        val targetPx = if (isDetail) DETAIL_THUMB_PX else UNIFIED_THUMB_PX
+                        val isSingleColumn = activeColumns == 1
+                        // 2..8 欄統一固定 256px 縮圖鍵值，切欄數命中同一份記憶體快取；1 欄大圖用 800px
+                        val targetPx = if (isSingleColumn) DETAIL_THUMB_PX else UNIFIED_THUMB_PX
                         val request = remember(photo.contentUri, targetPx) {
                             ImageRequest.Builder(context)
                                 .data(photo.contentUri)
@@ -384,12 +450,18 @@ fun TimelineScreen(
                                 .crossfade(false)
                                 .build()
                         }
-                        if (isDetail) {
-                            // 友善 4:3 容器搭配 Fit，避免硬切成 1:1 裁掉直式人像頭腳，同時維持穩定排版不跳動
+                        if (isSingleColumn) {
+                            val rawRatio = if (photo.width > 0 && photo.height > 0) {
+                                photo.width.toFloat() / photo.height.toFloat()
+                            } else {
+                                4f / 3f
+                            }
+                            val isExtremeAspect = rawRatio < 0.35f || rawRatio > 3.0f
+                            val ratio = rawRatio.coerceIn(0.35f, 3.0f)
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .aspectRatio(4f / 3f)
+                                    .aspectRatio(ratio)
                                     .clip(RoundedCornerShape(12.dp))
                                     .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
                                     .clickable { onPhotoClick(photo.mediaId, orderedPhotoIds) },
@@ -398,7 +470,7 @@ fun TimelineScreen(
                                 AsyncImage(
                                     model = request,
                                     contentDescription = photo.displayName,
-                                    contentScale = ContentScale.Fit,
+                                    contentScale = if (isExtremeAspect) ContentScale.Crop else ContentScale.Fit,
                                     modifier = Modifier.fillMaxSize()
                                 )
                                 if (photo.isFavorite) {
@@ -431,7 +503,7 @@ fun TimelineScreen(
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize()
                                 )
-                                if (photo.isFavorite && scale.columns <= 3) {
+                                if (photo.isFavorite && activeColumns <= 3) {
                                     Icon(
                                         imageVector = Icons.Default.Favorite,
                                         contentDescription = "已收藏",
@@ -449,20 +521,118 @@ fun TimelineScreen(
             }
         }
 
-        // 右側浮動年月指示氣泡（捲動時跟隨進度顯示，方便萬張相簿快速定位）
         val bubbleInfo = currentBubbleInfo
+        val displayFraction = if (isScrubbing) scrubFraction else (bubbleInfo?.second ?: 0f)
+
+        // 右側互動式垂直捲動軌道（避開右下角尺度膠囊）
+        if (canScroll && bubbleInfo != null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = bubbleTopMargin, bottom = bubbleBottomReserve)
+                    .width(36.dp)
+                    .fillMaxHeight()
+                    .onSizeChanged { trackHeightPx = it.height.toFloat().coerceAtLeast(1f) }
+                    .pointerInput(Unit) {
+                        detectVerticalDragGestures(
+                            onDragStart = { offset ->
+                                isScrubbing = true
+                                showScrubber = true
+                                scrubInteractionToken++
+                                val frac = ((offset.y - latestThumbHeightPx / 2f) / latestUsableTravelPx).coerceIn(0f, 1f)
+                                emitScrub(frac)
+                            },
+                            onVerticalDrag = { change, _ ->
+                                change.consume()
+                                val frac = ((change.position.y - latestThumbHeightPx / 2f) / latestUsableTravelPx).coerceIn(0f, 1f)
+                                emitScrub(frac)
+                            },
+                            onDragEnd = {
+                                isScrubbing = false
+                                scrubInteractionToken++
+                            },
+                            onDragCancel = {
+                                isScrubbing = false
+                                scrubInteractionToken++
+                            }
+                        )
+                    }
+            ) {
+                AnimatedVisibility(
+                    visible = showScrubber || isScrubbing,
+                    enter = fadeIn(tween(120)),
+                    exit = fadeOut(tween(260)),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(Unit) {
+                                detectTapGestures { offset ->
+                                    showScrubber = true
+                                    scrubInteractionToken++
+                                    emitScrub(fractionForTrackY(offset.y))
+                                }
+                            }
+                    ) {
+                        // 細軌道導引線
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.CenterEnd)
+                                .padding(end = 11.dp)
+                                .width(2.dp)
+                                .fillMaxHeight()
+                                .background(Color(0x33888888), RoundedCornerShape(1.dp))
+                        )
+
+                        // 可拖曳握把滑塊
+                        Surface(
+                            color = if (isScrubbing) MaterialTheme.colorScheme.primary else Color(0xD91E1E1E),
+                            shape = RoundedCornerShape(14.dp),
+                            shadowElevation = 4.dp,
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(end = 4.dp)
+                                .offset {
+                                    IntOffset(0, (usableTravelPx * displayFraction).roundToInt())
+                                }
+                                .width(22.dp)
+                                .height(thumbHeight)
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxSize(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically)
+                            ) {
+                                repeat(3) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(10.dp)
+                                            .height(2.dp)
+                                            .background(Color.White.copy(alpha = 0.9f), RoundedCornerShape(1.dp))
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 配對於滑塊左側同一垂直位置的年月氣泡
         AnimatedVisibility(
-            visible = showDateBubble && bubbleInfo != null,
+            visible = (showScrubber || isScrubbing) && canScroll && bubbleInfo != null,
             enter = fadeIn(tween(120)),
             exit = fadeOut(tween(260)),
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .padding(end = 12.dp)
+                .padding(end = 44.dp)
+                .onSizeChanged { bubbleHeightPx = it.height }
                 .offset {
-                    val trackHeight = (containerSize.height - bubbleTopMarginPx - bubbleBottomReservePx)
-                        .coerceAtLeast(0f)
-                    val fraction = bubbleInfo?.second ?: 0f
-                    IntOffset(0, (bubbleTopMarginPx + trackHeight * fraction).roundToInt())
+                    val thumbCenterY = bubbleTopMarginPx + usableTravelPx * displayFraction + thumbHeightPx / 2f
+                    val maxBubbleTop = (bubbleTopMarginPx + trackHeightPx - bubbleHeightPx).coerceAtLeast(bubbleTopMarginPx)
+                    val bubbleY = (thumbCenterY - bubbleHeightPx / 2f).coerceIn(bubbleTopMarginPx, maxBubbleTop)
+                    IntOffset(0, bubbleY.roundToInt())
                 }
         ) {
             if (bubbleInfo != null) {
@@ -481,17 +651,37 @@ fun TimelineScreen(
             }
         }
 
-        // 右下角尺度指示膠囊（捏合時同步變化，亦可直接點擊切換）
+        // 右下角尺度指示膠囊（捏合時即時更新，亦可點擊依序循環切換）
         Surface(
             color = Color(0xCC1E1E1E),
             shape = RoundedCornerShape(20.dp),
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .padding(16.dp)
-                .clickable { scale = scale.nextCycle() }
+                .clickable {
+                    val nextCols = when (activeColumns) {
+                        8 -> 4
+                        6, 7 -> 4
+                        4, 5 -> 3
+                        3 -> 2
+                        2 -> 1
+                        else -> 8
+                    }
+                    val visible = gridState.layoutInfo.visibleItemsInfo
+                    val hit = visible.firstOrNull { (it.key as? String)?.startsWith("photo_") == true }
+                    val mediaId = (hit?.key as? String)?.removePrefix("photo_")?.toLongOrNull()
+                    if (hit != null && mediaId != null) {
+                        val pivotY = containerSize.height.toFloat() * 0.5f
+                        val screenY = pivotY + (hit.offset.y - pivotY) * visualScale
+                        pendingAnchor = PendingAnchor(mediaId = mediaId, screenY = screenY, pivotY = pivotY)
+                    }
+                    isPinching = false
+                    settleTrigger = 0
+                    continuousColumns = nextCols.toFloat()
+                }
         ) {
             Text(
-                text = "${scale.label}檢視 · ${scale.columns} 欄",
+                text = "${groupingGranularity.label}檢視 · ${activeColumns} 欄",
                 color = Color.White,
                 style = MaterialTheme.typography.labelMedium,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
@@ -502,7 +692,7 @@ fun TimelineScreen(
 
 private fun buildGroupedItems(
     photos: List<TimelinePhotoRow>,
-    scale: TimelineScale
+    granularity: GroupingGranularity
 ): List<TimelineGridItem> {
     if (photos.isEmpty()) return emptyList()
     val cal = Calendar.getInstance()
@@ -513,10 +703,10 @@ private fun buildGroupedItems(
         val year = cal.get(Calendar.YEAR)
         val month = cal.get(Calendar.MONTH) + 1
         val day = cal.get(Calendar.DAY_OF_MONTH)
-        val bucketKey = when (scale) {
-            TimelineScale.DETAIL, TimelineScale.DAY -> year * 10000 + month * 100 + day
-            TimelineScale.MONTH, TimelineScale.COMPACT_MONTH -> year * 100 + month
-            TimelineScale.YEAR -> year
+        val bucketKey = when (granularity) {
+            GroupingGranularity.DAY -> year * 10000 + month * 100 + day
+            GroupingGranularity.MONTH -> year * 100 + month
+            GroupingGranularity.YEAR -> year
         }
         buckets.getOrPut(bucketKey) { mutableListOf() }.add(Triple(p, year, month))
     }
@@ -524,23 +714,23 @@ private fun buildGroupedItems(
     val out = ArrayList<TimelineGridItem>(photos.size + buckets.size)
     for ((k, list) in buckets) {
         val sample = list.first()
-        val title = when (scale) {
-            TimelineScale.DETAIL, TimelineScale.DAY -> {
+        val title = when (granularity) {
+            GroupingGranularity.DAY -> {
                 val y = k / 10000
                 val m = (k / 100) % 100
                 val d = k % 100
                 "$y 年 $m 月 $d 日（${list.size}）"
             }
-            TimelineScale.MONTH, TimelineScale.COMPACT_MONTH -> {
+            GroupingGranularity.MONTH -> {
                 val y = k / 100
                 val m = k % 100
                 "$y 年 $m 月（${list.size}）"
             }
-            TimelineScale.YEAR -> "$k 年（${list.size}）"
+            GroupingGranularity.YEAR -> "$k 年（${list.size}）"
         }
         out.add(
             TimelineGridItem.Header(
-                key = "header_${scale.name}_$k",
+                key = "header_${granularity.name}_$k",
                 title = title,
                 year = sample.second,
                 month = sample.third

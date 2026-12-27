@@ -14,8 +14,8 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         RecentSearchEntity::class,
         EventLabelEntity::class
     ],
-    version = 6,
-    exportSchema = false
+    version = 7,
+    exportSchema = true
 )
 abstract class PicnickDatabase : RoomDatabase() {
     abstract fun photoDao(): PhotoDao
@@ -57,6 +57,34 @@ abstract class PicnickDatabase : RoomDatabase() {
             }
         }
 
+        /** 新增照片來源分類（相機實拍 / 下載存圖 / 螢幕截圖）與智慧相簿來源篩選 */
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE photos ADD COLUMN sourceType TEXT NOT NULL DEFAULT 'camera'")
+                db.execSQL(
+                    """
+                    UPDATE photos SET sourceType = CASE
+                        WHEN isScreenshot = 1 THEN 'screenshot'
+                        WHEN lower(bucketName) IN ('download', 'downloads', 'chrome', 'line', 'telegram', 'whatsapp', 'messenger', 'facebook', 'instagram', 'wechat', 'twitter', 'pixiv', 'reddit', 'saved pictures', '下載')
+                          OR lower(bucketName) LIKE '%download%'
+                          OR lower(bucketName) LIKE '%line%'
+                          OR lower(bucketName) LIKE '%telegram%'
+                          OR lower(bucketName) LIKE '%whatsapp%'
+                          OR lower(bucketName) LIKE '%instagram%'
+                          OR lower(bucketName) LIKE '%facebook%'
+                          OR lower(bucketName) LIKE '%wechat%'
+                          OR lower(bucketName) LIKE '%chrome%'
+                        THEN 'downloaded'
+                        ELSE 'camera'
+                    END
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_photos_sourceType ON photos (sourceType)")
+                db.execSQL("ALTER TABLE smart_albums ADD COLUMN sourceFilter TEXT")
+                db.execSQL("UPDATE smart_albums SET sourceFilter = 'screenshot' WHERE onlyScreenshots = 1")
+            }
+        }
+
         fun getInstance(context: Context): PicnickDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -64,7 +92,7 @@ abstract class PicnickDatabase : RoomDatabase() {
                     PicnickDatabase::class.java,
                     "picnick.db"
                 )
-                    .addMigrations(MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                    .addMigrations(MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
                     .build()
                     .also { instance = it }
             }

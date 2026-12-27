@@ -44,6 +44,10 @@ class PhotoIndexWorker(
 
         container.mediaStoreScanner.syncMediaStore()
         val modelReady = container.embedder.ensureLoaded()
+        if (modelReady) {
+            // ensureLoaded() 已確保 category_prototypes_v2.bin 就緒，隨即卸載文字模型以降低索引期記憶體壓力
+            container.embedder.unloadTextModel()
+        }
         val modelVersion = if (modelReady) container.embedder.config.version else 0
 
         val totalPending = container.photoDao.countUnindexed()

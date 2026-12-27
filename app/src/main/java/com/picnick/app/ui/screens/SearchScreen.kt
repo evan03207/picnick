@@ -37,17 +37,21 @@ import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Category
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.DateRange
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.ImageSearch
 import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Screenshot
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
-import androidx.compose.material3.DatePickerDialog
-import androidx.compose.material3.DateRangePicker
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -56,11 +60,11 @@ import androidx.compose.material3.InputChipDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberDateRangePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -90,7 +94,10 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.picnick.app.ai.DefaultCategories
 import com.picnick.app.ai.ModelDownloadState
+import com.picnick.app.data.geo.PlaceNameLocalizer
 import com.picnick.app.data.local.BucketCount
+import com.picnick.app.data.local.CityCount
+import com.picnick.app.data.local.PhotoSourceType
 import com.picnick.app.data.local.RecentSearchEntity
 import com.picnick.app.data.local.SmartAlbumEntity
 import com.picnick.app.domain.SearchFilter
@@ -102,7 +109,6 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
-import java.util.TimeZone
 
 private data class ActivePrefixToken(
     val prefixKey: String,
@@ -115,9 +121,10 @@ private sealed interface AutocompleteAction {
     data class SelectCity(val value: String) : AutocompleteAction
     data class SelectBucket(val value: String) : AutocompleteAction
     data class SelectTimeRange(val range: TimeRangeFilter) : AutocompleteAction
+    data class SelectCustomDateRange(val startMillis: Long, val endMillis: Long) : AutocompleteAction
     data object OpenDatePicker : AutocompleteAction
     data class SelectScope(val scope: SearchScope) : AutocompleteAction
-    data object EnableScreenshots : AutocompleteAction
+    data class SelectSourceType(val sourceType: PhotoSourceType) : AutocompleteAction
     data object EnableWithText : AutocompleteAction
 }
 
@@ -135,6 +142,7 @@ fun SearchScreen(
     recentSearches: List<RecentSearchEntity>,
     smartAlbums: List<SmartAlbumEntity>,
     cities: List<String>,
+    cityCounts: List<CityCount> = emptyList(),
     venues: List<String>,
     buckets: List<BucketCount>,
     modelState: ModelDownloadState,
@@ -144,6 +152,7 @@ fun SearchScreen(
     onDismissInference: (String) -> Unit,
     onSelectScope: (SearchScope) -> Unit,
     onToggleScreenshots: () -> Unit,
+    onSelectSourceType: (PhotoSourceType?) -> Unit = {},
     onToggleWithText: () -> Unit,
     onSelectTimeRange: (TimeRangeFilter) -> Unit,
     onSelectCustomDateRange: (Long?, Long?) -> Unit,
@@ -208,23 +217,19 @@ fun SearchScreen(
         parseActivePrefixToken(fieldValue)
     }
 
-    val autocompleteOptions = remember(activePrefix, cities, venues, buckets) {
+    val autocompleteOptions = remember(activePrefix, cities, cityCounts, venues, buckets) {
         val token = activePrefix ?: return@remember emptyList()
-        val partial = token.partialValue.lowercase()
+        val rawPartial = token.partialValue.trim()
+        val partial = rawPartial.lowercase()
         val partialNoSpace = partial.replace(" ", "")
         when (token.prefixKey) {
             "地點", "loc", "city" -> {
-                val merged = (cities + venues).distinct()
-                merged.filter { partial.isBlank() || it.lowercase().contains(partial) }
-                    .take(10)
-                    .map { place ->
-                        AutocompleteOption(
-                            label = place,
-                            subtitle = if (place in venues) "公開場館／地標" else "照片位置",
-                            icon = Icons.Default.LocationOn,
-                            action = AutocompleteAction.SelectCity(place)
-                        )
-                    }
+                buildLocationAutocompleteOptions(
+                    rawPartial = rawPartial,
+                    cities = cities,
+                    cityCounts = cityCounts,
+                    venues = venues
+                )
             }
             "資料夾", "folder", "bucket" -> {
                 buckets.filter { partial.isBlank() || it.bucketName.lowercase().contains(partial) }
@@ -239,14 +244,18 @@ fun SearchScreen(
                     }
             }
             "時間", "time", "date" -> {
+                val (last3mStart, last3mEnd) = rollingScaleBounds(months = 3)
+                val (last9yStart, last9yEnd) = rollingScaleBounds(months = 12 * 9)
                 val items = listOf(
                     AutocompleteOption("近 7 天", icon = Icons.Default.Schedule, action = AutocompleteAction.SelectTimeRange(TimeRangeFilter.LAST_7_DAYS)),
                     AutocompleteOption("近 30 天", icon = Icons.Default.Schedule, action = AutocompleteAction.SelectTimeRange(TimeRangeFilter.LAST_30_DAYS)),
+                    AutocompleteOption("近 3 個月", icon = Icons.Default.Schedule, action = AutocompleteAction.SelectCustomDateRange(last3mStart, last3mEnd)),
                     AutocompleteOption("今年", icon = Icons.Default.Schedule, action = AutocompleteAction.SelectTimeRange(TimeRangeFilter.THIS_YEAR)),
                     AutocompleteOption("去年", icon = Icons.Default.Schedule, action = AutocompleteAction.SelectTimeRange(TimeRangeFilter.LAST_YEAR)),
+                    AutocompleteOption("近 9 年", icon = Icons.Default.Schedule, action = AutocompleteAction.SelectCustomDateRange(last9yStart, last9yEnd)),
                     AutocompleteOption(
-                        label = "自訂日期區間…",
-                        subtitle = "開啟日曆挑選起訖日期",
+                        label = "點選年月區間…",
+                        subtitle = "開啟 9 年～1 個月點選器",
                         icon = Icons.Default.DateRange,
                         action = AutocompleteAction.OpenDatePicker
                     )
@@ -266,9 +275,35 @@ fun SearchScreen(
             }
             "類型", "type" -> {
                 listOf(
-                    AutocompleteOption("截圖", "只看手機螢幕截圖", Icons.AutoMirrored.Filled.Input, AutocompleteAction.EnableScreenshots),
-                    AutocompleteOption("含文字", "只看辨識出文字的照片", Icons.Default.TextFields, AutocompleteAction.EnableWithText)
-                ).filter { partial.isBlank() || it.label.lowercase().contains(partial) }
+                    AutocompleteOption(
+                        label = PhotoSourceType.CAMERA.label,
+                        subtitle = "鏡頭拍攝的原圖",
+                        icon = Icons.Default.PhotoCamera,
+                        action = AutocompleteAction.SelectSourceType(PhotoSourceType.CAMERA)
+                    ),
+                    AutocompleteOption(
+                        label = PhotoSourceType.DOWNLOADED.label,
+                        subtitle = "瀏覽器或通訊軟體下載圖",
+                        icon = Icons.Default.Download,
+                        action = AutocompleteAction.SelectSourceType(PhotoSourceType.DOWNLOADED)
+                    ),
+                    AutocompleteOption(
+                        label = PhotoSourceType.SCREENSHOT.label,
+                        subtitle = "只看手機螢幕截圖",
+                        icon = Icons.Default.Screenshot,
+                        action = AutocompleteAction.SelectSourceType(PhotoSourceType.SCREENSHOT)
+                    ),
+                    AutocompleteOption(
+                        label = "含文字",
+                        subtitle = "只看辨識出文字的照片",
+                        icon = Icons.Default.TextFields,
+                        action = AutocompleteAction.EnableWithText
+                    )
+                ).filter {
+                    partial.isBlank() ||
+                        it.label.lowercase().contains(partial) ||
+                        (it.action is AutocompleteAction.SelectSourceType && it.action.sourceType.key.contains(partial))
+                }
             }
             else -> emptyList()
         }
@@ -284,12 +319,17 @@ fun SearchScreen(
         }
     }
 
-    val hasFilterCapsules = remember(state.filter, state.inferredChips) {
+    val activeSourceType = remember(state.filter.sourceType, state.filter.onlyScreenshots) {
+        state.filter.sourceType
+            ?: if (state.filter.onlyScreenshots) PhotoSourceType.SCREENSHOT else null
+    }
+
+    val hasFilterCapsules = remember(state.filter, activeSourceType, state.inferredChips) {
         state.filter.cityName != null ||
             state.filter.bucketName != null ||
             state.filter.timeRange != TimeRangeFilter.ALL ||
             state.filter.scope != SearchScope.ALL ||
-            state.filter.onlyScreenshots ||
+            activeSourceType != null ||
             state.filter.onlyWithText ||
             state.filter.categoryKey != null ||
             state.inferredChips.isNotEmpty()
@@ -340,8 +380,9 @@ fun SearchScreen(
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 state.filter.cityName?.let { city ->
+                    val displayCity = PlaceNameLocalizer.toChineseLabel(city).ifBlank { city }
                     AppliedFilterCapsule(
-                        label = "📍 $city",
+                        label = "📍 $displayCity",
                         onRemove = { onSelectCity(null) }
                     )
                 }
@@ -363,10 +404,15 @@ fun SearchScreen(
                         onRemove = { onSelectScope(SearchScope.ALL) }
                     )
                 }
-                if (state.filter.onlyScreenshots) {
+                activeSourceType?.let { src ->
+                    val prefix = when (src) {
+                        PhotoSourceType.CAMERA -> "📷"
+                        PhotoSourceType.DOWNLOADED -> "⬇"
+                        PhotoSourceType.SCREENSHOT -> "🖼"
+                    }
                     AppliedFilterCapsule(
-                        label = "🖼 截圖",
-                        onRemove = onToggleScreenshots
+                        label = "$prefix ${src.label}",
+                        onRemove = { onSelectSourceType(null) }
                     )
                 }
                 if (state.filter.onlyWithText) {
@@ -460,6 +506,10 @@ fun SearchScreen(
                                         removeTokenFromField(activePrefix)
                                         onSelectTimeRange(act.range)
                                     }
+                                    is AutocompleteAction.SelectCustomDateRange -> {
+                                        removeTokenFromField(activePrefix)
+                                        onSelectCustomDateRange(act.startMillis, act.endMillis)
+                                    }
                                     AutocompleteAction.OpenDatePicker -> {
                                         pendingRemoveToken = activePrefix
                                         showDatePicker = true
@@ -468,9 +518,9 @@ fun SearchScreen(
                                         removeTokenFromField(activePrefix)
                                         onSelectScope(act.scope)
                                     }
-                                    AutocompleteAction.EnableScreenshots -> {
+                                    is AutocompleteAction.SelectSourceType -> {
                                         removeTokenFromField(activePrefix)
-                                        if (!state.filter.onlyScreenshots) onToggleScreenshots()
+                                        onSelectSourceType(act.sourceType)
                                     }
                                     AutocompleteAction.EnableWithText -> {
                                         removeTokenFromField(activePrefix)
@@ -505,13 +555,13 @@ fun SearchScreen(
                     DiscordFilterRow(Icons.Default.Folder, "資料夾", "資料夾:", "依裝置資料夾（Camera、LINE…）篩選") {
                         insertPrefixAndFocus("資料夾:")
                     }
-                    DiscordFilterRow(Icons.Default.DateRange, "時間", "時間:", "近 7 天、今年，或自訂日期區間") {
+                    DiscordFilterRow(Icons.Default.DateRange, "時間", "時間:", "近 7 天、近 3 個月、9 年～1 個月點選") {
                         insertPrefixAndFocus("時間:")
                     }
                     DiscordFilterRow(Icons.Default.Category, "範圍", "範圍:", "僅文字、僅內容、活動／地點") {
                         insertPrefixAndFocus("範圍:")
                     }
-                    DiscordFilterRow(Icons.AutoMirrored.Filled.Input, "類型", "類型:", "截圖或含文字照片") {
+                    DiscordFilterRow(Icons.AutoMirrored.Filled.Input, "類型", "類型:", "相機實拍、下載／存圖、截圖或含文字") {
                         insertPrefixAndFocus("類型:")
                     }
                 }
@@ -645,7 +695,7 @@ fun SearchScreen(
                             style = MaterialTheme.typography.titleSmall,
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
                         )
-                        DiscordFilterRow(Icons.Default.LocationOn, "地點:", "地點:雲林", "點擊選取已去過的縣市、鄉鎮區或場館") {
+                        DiscordFilterRow(Icons.Default.LocationOn, "地點:", "地點:胡志明市 / 台北", "點擊選取已去過的城市或輸入地點") {
                             insertPrefixAndFocus("地點:")
                         }
                         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
@@ -653,7 +703,7 @@ fun SearchScreen(
                             insertPrefixAndFocus("資料夾:")
                         }
                         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                        DiscordFilterRow(Icons.Default.DateRange, "時間:", "近 7 天 / 今年 / 自訂區間", "精準對應本地時區全日 00:00~23:59") {
+                        DiscordFilterRow(Icons.Default.DateRange, "時間:", "近 1 個月 ～ 近 9 年", "點選年月或快速尺標，免手動輸入日期格式") {
                             insertPrefixAndFocus("時間:")
                         }
                     }
@@ -680,9 +730,9 @@ fun SearchScreen(
                         onClick = {
                             albumTitleInput = state.filter.query.ifBlank {
                                 listOfNotNull(
-                                    state.filter.cityName,
+                                    state.filter.cityName?.let { PlaceNameLocalizer.toChineseLabel(it).ifBlank { it } },
                                     state.filter.bucketName,
-                                    if (state.filter.onlyScreenshots) "截圖" else null,
+                                    activeSourceType?.label,
                                     if (state.filter.onlyWithText) "含文字" else null
                                 ).joinToString(" ")
                             }
@@ -719,7 +769,7 @@ fun SearchScreen(
                                 onClick = {
                                     when (suggestion) {
                                         is RefineSuggestion.WithText -> onToggleWithText()
-                                        is RefineSuggestion.Screenshots -> onToggleScreenshots()
+                                        is RefineSuggestion.Screenshots -> onSelectSourceType(PhotoSourceType.SCREENSHOT)
                                         is RefineSuggestion.City -> onSelectCity(suggestion.name)
                                         is RefineSuggestion.YearMonth -> {
                                             val (s, e) = monthBounds(suggestion.year, suggestion.month)
@@ -832,51 +882,20 @@ fun SearchScreen(
     }
 
     if (showDatePicker) {
-        val initialStartUtc = remember(state.filter.customStartMillis) {
-            state.filter.customStartMillis?.let(::localMillisToUtcMidnight)
-        }
-        val initialEndUtc = remember(state.filter.customEndMillis) {
-            state.filter.customEndMillis?.let(::localMillisToUtcMidnight)
-        }
-        val pickerState = rememberDateRangePickerState(
-            initialSelectedStartDateMillis = initialStartUtc,
-            initialSelectedEndDateMillis = initialEndUtc
-        )
-        DatePickerDialog(
-            onDismissRequest = {
+        TapYearMonthDateDialog(
+            initialStartMillis = state.filter.customStartMillis,
+            initialEndMillis = state.filter.customEndMillis,
+            onDismiss = {
                 pendingRemoveToken = null
                 showDatePicker = false
             },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        // DateRangePicker 回傳 UTC 午夜毫秒，轉成 UTC 年月日後再轉為本地時區當日 00:00:00.000 ~ 23:59:59.999
-                        val startUtc = pickerState.selectedStartDateMillis
-                        val endUtc = pickerState.selectedEndDateMillis ?: startUtc
-                        val localStart = startUtc?.let(::utcMidnightToLocalStartOfDay)
-                        val localEnd = endUtc?.let(::utcMidnightToLocalEndOfDay)
-                        removeTokenFromField(pendingRemoveToken)
-                        pendingRemoveToken = null
-                        if (localStart != null || localEnd != null) {
-                            onSelectCustomDateRange(localStart, localEnd)
-                        }
-                        showDatePicker = false
-                    }
-                ) { Text("套用") }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    pendingRemoveToken = null
-                    showDatePicker = false
-                }) { Text("取消") }
+            onApply = { localStart, localEnd ->
+                removeTokenFromField(pendingRemoveToken)
+                pendingRemoveToken = null
+                onSelectCustomDateRange(localStart, localEnd)
+                showDatePicker = false
             }
-        ) {
-            DateRangePicker(
-                state = pickerState,
-                title = { Text("選擇日期區間", modifier = Modifier.padding(16.dp)) },
-                modifier = Modifier.height(420.dp)
-            )
-        }
+        )
     }
 
     if (showSaveDialog) {
@@ -970,67 +989,409 @@ private fun parseActivePrefixToken(value: TextFieldValue): ActivePrefixToken? {
     )
 }
 
-private fun utcMidnightToLocalStartOfDay(utcMillis: Long): Long {
-    val utcCal = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
-        timeInMillis = utcMillis
-    }
-    return Calendar.getInstance().apply {
-        clear()
-        set(
-            utcCal.get(Calendar.YEAR),
-            utcCal.get(Calendar.MONTH),
-            utcCal.get(Calendar.DAY_OF_MONTH),
-            0, 0, 0
-        )
-        set(Calendar.MILLISECOND, 0)
-    }.timeInMillis
+private data class YearMonthPoint(
+    val year: Int,
+    val month: Int
+) : Comparable<YearMonthPoint> {
+    override fun compareTo(other: YearMonthPoint): Int =
+        (year * 12 + month).compareTo(other.year * 12 + other.month)
 }
 
-private fun utcMidnightToLocalEndOfDay(utcMillis: Long): Long {
-    val utcCal = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
-        timeInMillis = utcMillis
+private data class QuickScalePreset(
+    val label: String,
+    val months: Int
+)
+
+private val QUICK_SCALE_PRESETS = listOf(
+    QuickScalePreset("近 1 個月", 1),
+    QuickScalePreset("近 3 個月", 3),
+    QuickScalePreset("近 6 個月", 6),
+    QuickScalePreset("近 1 年", 12),
+    QuickScalePreset("近 3 年", 36),
+    QuickScalePreset("近 5 年", 60),
+    QuickScalePreset("近 9 年", 108)
+)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun TapYearMonthDateDialog(
+    initialStartMillis: Long?,
+    initialEndMillis: Long?,
+    onDismiss: () -> Unit,
+    onApply: (Long, Long) -> Unit
+) {
+    val nowCal = remember { Calendar.getInstance() }
+    val currentYear = remember { nowCal.get(Calendar.YEAR) }
+    val years = remember(currentYear) { ((currentYear - 8)..currentYear).toList() }
+    val minPoint = remember(currentYear) { YearMonthPoint(currentYear - 8, 1) }
+    val maxPoint = remember(currentYear) { YearMonthPoint(currentYear, 12) }
+
+    val initialPair = remember(initialStartMillis, initialEndMillis, currentYear) {
+        val s = initialStartMillis?.let { millisToYearMonthPoint(it).coerceIn(minPoint, maxPoint) }
+        val e = initialEndMillis?.let { millisToYearMonthPoint(it).coerceIn(minPoint, maxPoint) }
+        when {
+            s != null && e != null -> minOf(s, e) to maxOf(s, e)
+            s != null -> s to s
+            e != null -> e to e
+            else -> null
+        }
     }
-    return Calendar.getInstance().apply {
-        clear()
-        set(
-            utcCal.get(Calendar.YEAR),
-            utcCal.get(Calendar.MONTH),
-            utcCal.get(Calendar.DAY_OF_MONTH),
-            23, 59, 59
+
+    var focusedYear by remember(initialPair, currentYear) {
+        mutableStateOf(initialPair?.second?.year ?: currentYear)
+    }
+    var firstTap by remember(initialPair) {
+        mutableStateOf(initialPair?.first)
+    }
+    var secondTap by remember(initialPair) {
+        mutableStateOf(
+            if (initialPair != null && initialPair.second != initialPair.first) {
+                initialPair.second
+            } else {
+                null
+            }
         )
-        set(Calendar.MILLISECOND, 999)
-    }.timeInMillis
+    }
+
+    val selectedRange = remember(firstTap, secondTap) {
+        when {
+            firstTap == null -> null
+            secondTap == null -> firstTap!! to firstTap!!
+            else -> minOf(firstTap!!, secondTap!!) to maxOf(firstTap!!, secondTap!!)
+        }
+    }
+
+    val previewText = remember(selectedRange) {
+        val range = selectedRange ?: return@remember "請點選下方月份（最小 1 個月，可跨年選取最長 9 年）"
+        val (s, e) = range
+        if (s == e) {
+            String.format(Locale.US, "%d年%02d月（1 個月）", s.year, s.month)
+        } else {
+            val totalMonths = (e.year - s.year) * 12 + (e.month - s.month) + 1
+            String.format(Locale.US, "%d年%02d月 ～ %d年%02d月（共 %d 個月）", s.year, s.month, e.year, e.month, totalMonths)
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("點選時間尺標（9 年 ～ 1 個月）") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                // 1. 快速尺標（一鍵套用）
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "快速尺標（點一下直接套用）",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        QUICK_SCALE_PRESETS.forEach { preset ->
+                            AssistChip(
+                                onClick = {
+                                    val (s, e) = rollingScaleBounds(preset.months)
+                                    onApply(s, e)
+                                },
+                                label = { Text(preset.label) }
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider()
+
+                // 2. 近 9 年選擇器（3x3 格狀）＋ 整年一鍵套用
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "選擇年份（${years.first()} ～ ${years.last()}）",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        TextButton(
+                            onClick = {
+                                val (s, _) = monthBounds(focusedYear, 1)
+                                val (_, e) = monthBounds(focusedYear, 12)
+                                onApply(s, e)
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text("整年 ($focusedYear)")
+                        }
+                    }
+                    years.chunked(3).forEach { rowYears ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            rowYears.forEach { year ->
+                                val isFocused = year == focusedYear
+                                val hasSelectedInYear = selectedRange != null &&
+                                    year in selectedRange.first.year..selectedRange.second.year
+                                FilterChip(
+                                    selected = isFocused,
+                                    onClick = { focusedYear = year },
+                                    label = {
+                                        Text(
+                                            text = if (hasSelectedInYear && !isFocused) "$year •" else "$year",
+                                            maxLines = 1
+                                        )
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 3. 12 個月點選格（4x3）：第 1 下選單月、第 2 下跨年範圍、第 3 下重選
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "${focusedYear} 年月份（點 1 下單月、點 2 下區間）",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    (1..12).chunked(4).forEach { rowMonths ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            rowMonths.forEach { month ->
+                                val point = YearMonthPoint(focusedYear, month)
+                                val isEndpoint = selectedRange != null &&
+                                    (point == selectedRange.first || point == selectedRange.second)
+                                val isInRange = selectedRange != null &&
+                                    point > selectedRange.first && point < selectedRange.second
+                                val onMonthTap = {
+                                    if (firstTap == null || secondTap != null) {
+                                        firstTap = point
+                                        secondTap = null
+                                    } else {
+                                        secondTap = point
+                                    }
+                                }
+                                when {
+                                    isEndpoint -> FilledTonalButton(
+                                        onClick = onMonthTap,
+                                        colors = ButtonDefaults.filledTonalButtonColors(
+                                            containerColor = MaterialTheme.colorScheme.primary,
+                                            contentColor = MaterialTheme.colorScheme.onPrimary
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("${month}月", maxLines = 1, fontSize = 13.sp)
+                                    }
+                                    isInRange -> FilledTonalButton(
+                                        onClick = onMonthTap,
+                                        colors = ButtonDefaults.filledTonalButtonColors(
+                                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("${month}月", maxLines = 1, fontSize = 13.sp)
+                                    }
+                                    else -> OutlinedButton(
+                                        onClick = onMonthTap,
+                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("${month}月", maxLines = 1, fontSize = 13.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 4. 即時區間預覽
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = previewText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = selectedRange != null,
+                onClick = {
+                    val range = selectedRange ?: return@TextButton
+                    val (startMillis, _) = monthBounds(range.first.year, range.first.month)
+                    val (_, endMillis) = monthBounds(range.second.year, range.second.month)
+                    onApply(startMillis, endMillis)
+                }
+            ) { Text("套用") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
 }
 
-private fun localMillisToUtcMidnight(localMillis: Long): Long {
-    val localCal = Calendar.getInstance().apply { timeInMillis = localMillis }
-    return Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
-        clear()
-        set(
-            localCal.get(Calendar.YEAR),
-            localCal.get(Calendar.MONTH),
-            localCal.get(Calendar.DAY_OF_MONTH),
-            0, 0, 0
-        )
+private fun buildLocationAutocompleteOptions(
+    rawPartial: String,
+    cities: List<String>,
+    cityCounts: List<CityCount>,
+    venues: List<String>
+): List<AutocompleteOption> {
+    val sourceCounts = if (cityCounts.isNotEmpty()) {
+        cityCounts
+    } else {
+        cities.map { CityCount(it, 0) }
+    }
+
+    val detailedCounts = LinkedHashMap<String, Int>()
+    val cityLevelCounts = LinkedHashMap<String, Int>()
+    for (entry in sourceCounts) {
+        val localized = PlaceNameLocalizer.toChineseLabel(entry.cityName).ifBlank { entry.cityName.trim() }
+        if (localized.isBlank()) continue
+        detailedCounts[localized] = (detailedCounts[localized] ?: 0) + entry.count
+        val cityLevel = localized.substringBefore('·').trim()
+        if (cityLevel.isNotBlank()) {
+            cityLevelCounts[cityLevel] = (cityLevelCounts[cityLevel] ?: 0) + entry.count
+        }
+    }
+
+    if (rawPartial.isBlank()) {
+        val sortedTopCities = cityLevelCounts.entries
+            .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key })
+            .take(8)
+        if (sortedTopCities.isNotEmpty()) {
+            return sortedTopCities.map { (city, cnt) ->
+                AutocompleteOption(
+                    label = city,
+                    subtitle = if (cnt > 0) "$cnt 張照片" else "照片位置",
+                    icon = Icons.Default.LocationOn,
+                    action = AutocompleteAction.SelectCity(city)
+                )
+            }
+        }
+        return venues.distinct().take(8).map { venue ->
+            AutocompleteOption(
+                label = venue,
+                subtitle = "公開場館／地標",
+                icon = Icons.Default.LocationOn,
+                action = AutocompleteAction.SelectCity(venue)
+            )
+        }
+    }
+
+    val partialLower = rawPartial.lowercase()
+    val strippedPartial = PlaceNameLocalizer.stripDiacritics(rawPartial).lowercase()
+    val queryAliases = PlaceNameLocalizer.aliasesForQuery(rawPartial)
+
+    fun matchesLocation(label: String): Boolean {
+        if (label.lowercase().contains(partialLower)) return true
+        val strippedLabel = PlaceNameLocalizer.stripDiacritics(label).lowercase()
+        if (strippedLabel.contains(strippedPartial)) return true
+        if (queryAliases.any { alias -> label.contains(alias, ignoreCase = true) }) return true
+        val labelAliases = PlaceNameLocalizer.aliasesForQuery(label)
+        return labelAliases.any { alias ->
+            alias.contains(rawPartial, ignoreCase = true) ||
+                PlaceNameLocalizer.stripDiacritics(alias).lowercase().contains(strippedPartial)
+        }
+    }
+
+    val mergedCandidates = LinkedHashMap<String, Int>()
+    cityLevelCounts.entries
+        .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key })
+        .forEach { (k, v) -> mergedCandidates[k] = v }
+    detailedCounts.entries
+        .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key })
+        .forEach { (k, v) -> mergedCandidates.putIfAbsent(k, v) }
+
+    val options = mutableListOf<AutocompleteOption>()
+    val seen = HashSet<String>()
+    for ((place, cnt) in mergedCandidates) {
+        if (matchesLocation(place) && seen.add(place)) {
+            options += AutocompleteOption(
+                label = place,
+                subtitle = if (cnt > 0) "$cnt 張照片" else "照片位置",
+                icon = Icons.Default.LocationOn,
+                action = AutocompleteAction.SelectCity(place)
+            )
+        }
+    }
+    for (venue in venues) {
+        if (matchesLocation(venue) && seen.add(venue)) {
+            options += AutocompleteOption(
+                label = venue,
+                subtitle = "公開場館／地標",
+                icon = Icons.Default.LocationOn,
+                action = AutocompleteAction.SelectCity(venue)
+            )
+        }
+    }
+    return options.take(10)
+}
+
+private fun millisToYearMonthPoint(millis: Long): YearMonthPoint {
+    val cal = Calendar.getInstance().apply { timeInMillis = millis }
+    return YearMonthPoint(cal.get(Calendar.YEAR), cal.get(Calendar.MONTH) + 1)
+}
+
+private fun rollingScaleBounds(months: Int, nowMillis: Long = System.currentTimeMillis()): Pair<Long, Long> {
+    val startCal = Calendar.getInstance().apply {
+        timeInMillis = nowMillis
+        add(Calendar.MONTH, -months)
+        set(Calendar.HOUR_OF_DAY, 0)
+        set(Calendar.MINUTE, 0)
+        set(Calendar.SECOND, 0)
         set(Calendar.MILLISECOND, 0)
-    }.timeInMillis
+    }
+    return startCal.timeInMillis to nowMillis
 }
 
 private fun formatCustomDateRangeLabel(startMillis: Long?, endMillis: Long?): String {
-    val fullFmt = SimpleDateFormat("yy/MM/dd", Locale.US)
+    val ymFullFmt = SimpleDateFormat("yyyy/MM", Locale.US)
+    val ymShortFmt = SimpleDateFormat("yy/MM", Locale.US)
+    val fullDayFmt = SimpleDateFormat("yy/MM/dd", Locale.US)
     val mdFmt = SimpleDateFormat("MM/dd", Locale.US)
     if (startMillis == null && endMillis == null) return "自訂區間"
-    if (startMillis != null && endMillis == null) return "${fullFmt.format(Date(startMillis))}~"
-    if (startMillis == null && endMillis != null) return "~${fullFmt.format(Date(endMillis))}"
+    if (startMillis != null && endMillis == null) return "${ymFullFmt.format(Date(startMillis))}~"
+    if (startMillis == null && endMillis != null) return "~${ymFullFmt.format(Date(endMillis))}"
     val sCal = Calendar.getInstance().apply { timeInMillis = startMillis!! }
     val eCal = Calendar.getInstance().apply { timeInMillis = endMillis!! }
-    val sameYear = sCal.get(Calendar.YEAR) == eCal.get(Calendar.YEAR)
-    val sameMonth = sameYear && sCal.get(Calendar.MONTH) == eCal.get(Calendar.MONTH)
+    val sYear = sCal.get(Calendar.YEAR)
+    val eYear = eCal.get(Calendar.YEAR)
+    val sMonth = sCal.get(Calendar.MONTH)
+    val eMonth = eCal.get(Calendar.MONTH)
+    val sameYear = sYear == eYear
+    val sameMonth = sameYear && sMonth == eMonth
     val sameDay = sameMonth && sCal.get(Calendar.DAY_OF_MONTH) == eCal.get(Calendar.DAY_OF_MONTH)
+    val isStartOfMonth = sCal.get(Calendar.DAY_OF_MONTH) == 1
+    val isEndOfMonth = eCal.get(Calendar.DAY_OF_MONTH) == eCal.getActualMaximum(Calendar.DAY_OF_MONTH)
+    val isFullJanToDec = sMonth == Calendar.JANUARY && isStartOfMonth &&
+        eMonth == Calendar.DECEMBER && isEndOfMonth
+
     return when {
-        sameDay -> fullFmt.format(Date(startMillis!!))
-        sameYear -> "${fullFmt.format(Date(startMillis!!))}~${mdFmt.format(Date(endMillis!!))}"
-        else -> "${fullFmt.format(Date(startMillis!!))}~${fullFmt.format(Date(endMillis!!))}"
+        sameMonth && isStartOfMonth && isEndOfMonth -> ymFullFmt.format(Date(startMillis!!))
+        sameDay -> fullDayFmt.format(Date(startMillis!!))
+        sameMonth -> "${fullDayFmt.format(Date(startMillis!!))}~${mdFmt.format(Date(endMillis!!))}"
+        sameYear && isFullJanToDec -> sYear.toString()
+        !sameYear && isFullJanToDec -> "$sYear~$eYear"
+        else -> "${ymShortFmt.format(Date(startMillis!!))}~${ymShortFmt.format(Date(endMillis!!))}"
     }
 }
 
@@ -1050,12 +1411,17 @@ private fun buildRefineSuggestions(
         val cnt = results.count { it.photo.ocrText.isNotBlank() }
         if (cnt in 1 until results.size) suggestions += RefineSuggestion.WithText(cnt)
     }
-    if (!filter.onlyScreenshots) {
+    val hasSourceFilter = filter.sourceType != null || filter.onlyScreenshots
+    if (!hasSourceFilter) {
         val cnt = results.count { it.photo.isScreenshot }
         if (cnt in 1 until results.size) suggestions += RefineSuggestion.Screenshots(cnt)
     }
     if (filter.cityName == null) {
-        results.mapNotNull { it.photo.cityName }
+        results.mapNotNull { item ->
+            item.photo.cityName?.let { raw ->
+                PlaceNameLocalizer.toChineseLabel(raw).ifBlank { raw }
+            }
+        }
             .groupingBy { it }
             .eachCount()
             .entries

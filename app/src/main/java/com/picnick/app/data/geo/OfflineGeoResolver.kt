@@ -94,7 +94,7 @@ object OfflineGeoResolver {
             }
 
             if (address == null) return@withTimeoutOrNull null
-            val country = address.countryName?.trim().orEmpty()
+            val countryRaw = address.countryName?.trim().orEmpty()
             val adminRaw = address.adminArea?.trim().orEmpty()
             // 台灣非六都（雲林縣、彰化縣、嘉義縣等）adminArea 會回傳「臺灣省」，必須過濾以免誤判
             val admin = if (isProvinceNoise(adminRaw)) "" else adminRaw
@@ -102,20 +102,29 @@ object OfflineGeoResolver {
             val locality = address.locality?.trim().orEmpty()
             val subLocality = address.subLocality?.trim().orEmpty()
 
-            val countyOrCity = when {
+            val countyOrCityRaw = when {
                 admin.isNotBlank() -> admin
                 subAdmin.isNotBlank() -> subAdmin
                 locality.isNotBlank() -> locality
                 else -> return@withTimeoutOrNull null
             }
-            val district = when {
-                subLocality.isNotBlank() && subLocality != countyOrCity -> subLocality
-                locality.isNotBlank() && locality != countyOrCity -> locality
-                subAdmin.isNotBlank() && subAdmin != countyOrCity -> subAdmin
+            val districtRaw = when {
+                subLocality.isNotBlank() && subLocality != countyOrCityRaw -> subLocality
+                locality.isNotBlank() && locality != countyOrCityRaw -> locality
+                subAdmin.isNotBlank() && subAdmin != countyOrCityRaw -> subAdmin
                 else -> ""
             }
+            val countyOrCity = PlaceNameLocalizer.toChineseLabel(countyOrCityRaw)
+            val district = PlaceNameLocalizer.toChineseLabel(districtRaw)
+            val country = PlaceNameLocalizer.toChineseLabel(countryRaw).ifBlank { countryRaw }
+            if (countyOrCity.isBlank()) return@withTimeoutOrNull null
+
             // 使用「·」連接避免空白切斷搜尋語法 token（例：地點:雲林縣·斗六市）
-            val label = if (district.isNotBlank()) "$countyOrCity·$district" else countyOrCity
+            val label = if (district.isNotBlank() && district != countyOrCity) {
+                "$countyOrCity·$district"
+            } else {
+                countyOrCity
+            }
             OfflinePlace(
                 cityName = label,
                 countryName = country,
@@ -124,11 +133,7 @@ object OfflineGeoResolver {
             )
         }
 
-    private fun isProvinceNoise(value: String): Boolean {
-        val normalized = value.lowercase()
-        return normalized == "臺灣省" || normalized == "台灣省" || normalized == "福建省" ||
-            normalized.contains("taiwan province")
-    }
+    private fun isProvinceNoise(value: String): Boolean = PlaceNameLocalizer.isProvinceNoise(value)
 
     private val cities = listOf(
         // 台灣主要城市（離線回退）
@@ -165,6 +170,19 @@ object OfflineGeoResolver {
         OfflinePlace("曼谷", "泰國", 13.7563, 100.5018),
         OfflinePlace("胡志明市", "越南", 10.8231, 106.6297),
         OfflinePlace("河內", "越南", 21.0285, 105.8542),
+        OfflinePlace("峴港", "越南", 16.0544, 108.2022),
+        OfflinePlace("會安", "越南", 15.8801, 108.3380),
+        OfflinePlace("順化", "越南", 16.4637, 107.5909),
+        OfflinePlace("芽莊", "越南", 12.2388, 109.1967),
+        OfflinePlace("大叻", "越南", 11.9404, 108.4583),
+        OfflinePlace("富國島", "越南", 10.2899, 103.9840),
+        OfflinePlace("下龍灣", "越南", 20.9101, 107.1839),
+        OfflinePlace("沙壩", "越南", 22.3364, 103.8438),
+        OfflinePlace("頭頓", "越南", 10.4114, 107.1362),
+        OfflinePlace("芹苴", "越南", 10.0452, 105.7469),
+        OfflinePlace("海防", "越南", 20.8449, 106.6881),
+        OfflinePlace("寧平", "越南", 20.2506, 105.9745),
+        OfflinePlace("美奈", "越南", 10.9332, 108.2872),
         OfflinePlace("倫敦", "英國", 51.5072, -0.1276),
         OfflinePlace("巴黎", "法國", 48.8566, 2.3522),
         OfflinePlace("紐約", "美國", 40.7128, -74.0060),

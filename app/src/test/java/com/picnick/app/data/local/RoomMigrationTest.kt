@@ -1,0 +1,315 @@
+package com.picnick.app.data.local
+
+import android.content.Context
+import androidx.room.Room
+import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.sqlite.db.SupportSQLiteOpenHelper
+import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
+import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.runTest
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.File
+import java.io.FileNotFoundException
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class RoomMigrationTest {
+
+    private lateinit var context: Context
+    private val createdDbNames = mutableListOf<String>()
+
+    @Before
+    fun setUp() {
+        context = ApplicationProvider.getApplicationContext()
+    }
+
+    @After
+    fun tearDown() {
+        for (name in createdDbNames) {
+            context.deleteDatabase(name)
+        }
+    }
+
+    @Test
+    fun migration6To7_directMigratePreservesIndexesMatchesSchema7AndBackfillsRows() {
+        val dbName = "picnick_direct_migration_test.db"
+        createdDbNames += dbName
+        context.deleteDatabase(dbName)
+
+        val helper = createV6Helper(dbName)
+        try {
+            val db = helper.writableDatabase
+            seedV6Rows(db)
+
+            PicnickDatabase.MIGRATION_6_7.migrate(db)
+
+            val expectedSchema = loadSchema7()
+            val expectedPhotoEntity = expectedSchema
+                .getJSONObject("database")
+                .getJSONArray("entities")
+                .let { arr ->
+                    (0 until arr.length())
+                        .map { arr.getJSONObject(it) }
+                        .first { it.getString("tableName") == "photos" }
+                }
+            val expectedIndexNames = expectedPhotoEntity.getJSONArray("indices").let { idxArr ->
+                (0 until idxArr.length()).map { idxArr.getJSONObject(it).getString("name") }.toSet()
+            }
+            assertEquals(7, expectedIndexNames.size)
+
+            val actualIndexNames = queryPhotoIndexNames(db)
+            assertEquals(expectedIndexNames, actualIndexNames)
+
+            val photoSources = queryPhotoSourceTypes(db)
+            assertEquals("camera", photoSources[1L])
+            assertEquals("downloaded", photoSources[2L])
+            assertEquals("downloaded", photoSources[3L])
+            assertEquals("screenshot", photoSources[4L])
+
+            val albumFilters = queryAlbumSourceFilters(db)
+            assertEquals("screenshot", albumFilters[10L])
+            assertNull(albumFilters[11L])
+            assertTrue(albumFilters.containsKey(11L))
+        } finally {
+            helper.close()
+        }
+    }
+
+    @Test
+    fun migration6To7_roomV7ValidationPassesWithZeroErrorsAndReadsMigratedEntities() = runTest {
+        val dbName = "picnick_room_migration_test.db"
+        createdDbNames += dbName
+        context.deleteDatabase(dbName)
+
+        // 1. Create and populate v6 SQLite DB outside Room, then close
+        val helper = createV6Helper(dbName)
+        seedV6Rows(helper.writableDatabase)
+        helper.close()
+
+        // 2. Open Room v7 against the v6 DB using MIGRATION_6_7 (validates full schema identity)
+        val roomDb = Room.databaseBuilder(context, PicnickDatabase::class.java, dbName)
+            .addMigrations(PicnickDatabase.MIGRATION_6_7)
+            .allowMainThreadQueries()
+            .build()
+
+        try {
+            val writableDb = roomDb.openHelper.writableDatabase
+            assertEquals(7, writableDb.version)
+
+            val expectedHash = loadSchema7().getJSONObject("database").getString("identityHash")
+            writableDb.query("SELECT identity_hash FROM room_master_table WHERE id = 42").use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals(expectedHash, cursor.getString(0))
+            }
+
+            // Verify all 7 indexes on photos exist
+            val actualIndexes = queryPhotoIndexNames(writableDb)
+            assertEquals(
+                setOf(
+                    "index_photos_dateTakenMillis",
+                    "index_photos_bucketName",
+                    "index_photos_categoryKey",
+                    "index_photos_indexedAtMillis",
+                    "index_photos_embeddingVersion",
+                    "index_photos_cityName",
+                    "index_photos_sourceType"
+                ),
+                actualIndexes
+            )
+
+            // Verify Room DAOs read migrated entities cleanly
+            val camera = roomDb.photoDao().getPhoto(1L)
+            val line = roomDb.photoDao().getPhoto(2L)
+            val download = roomDb.photoDao().getPhoto(3L)
+            val screenshot = roomDb.photoDao().getPhoto(4L)
+
+            assertNotNull(camera)
+            assertNotNull(line)
+            assertNotNull(download)
+            assertNotNull(screenshot)
+            assertEquals(PhotoSourceType.CAMERA.key, camera!!.sourceType)
+            assertEquals(PhotoSourceType.DOWNLOADED.key, line!!.sourceType)
+            assertEquals(PhotoSourceType.DOWNLOADED.key, download!!.sourceType)
+            assertEquals(PhotoSourceType.SCREENSHOT.key, screenshot!!.sourceType)
+
+            val albums = roomDb.smartAlbumDao().observeAll().first().associateBy { it.id }
+            assertEquals(PhotoSourceType.SCREENSHOT.key, albums[10L]?.sourceFilter)
+            assertNull(albums[11L]?.sourceFilter)
+        } finally {
+            roomDb.close()
+        }
+    }
+
+    private fun createV6Helper(dbName: String): SupportSQLiteOpenHelper {
+        val config = SupportSQLiteOpenHelper.Configuration.builder(context)
+            .name(dbName)
+            .callback(object : SupportSQLiteOpenHelper.Callback(6) {
+                override fun onCreate(db: SupportSQLiteDatabase) {
+                    db.execSQL(
+                        """
+                        CREATE TABLE IF NOT EXISTS `photos` (
+                            `mediaId` INTEGER NOT NULL,
+                            `contentUri` TEXT NOT NULL,
+                            `displayName` TEXT NOT NULL,
+                            `bucketName` TEXT NOT NULL,
+                            `dateTakenMillis` INTEGER NOT NULL,
+                            `dateModifiedSeconds` INTEGER NOT NULL,
+                            `width` INTEGER NOT NULL,
+                            `height` INTEGER NOT NULL,
+                            `isScreenshot` INTEGER NOT NULL,
+                            `isFavorite` INTEGER NOT NULL,
+                            `latitude` REAL,
+                            `longitude` REAL,
+                            `cityName` TEXT,
+                            `countryName` TEXT,
+                            `ocrText` TEXT NOT NULL,
+                            `ocrSearchTokens` TEXT NOT NULL,
+                            `ocrBoxesJson` TEXT NOT NULL,
+                            `categoryKey` TEXT,
+                            `categoryScore` REAL NOT NULL,
+                            `embedding` BLOB,
+                            `embeddingVersion` INTEGER NOT NULL,
+                            `indexedAtMillis` INTEGER NOT NULL,
+                            `indexErrorCount` INTEGER NOT NULL,
+                            PRIMARY KEY(`mediaId`)
+                        )
+                        """.trimIndent()
+                    )
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_photos_dateTakenMillis` ON `photos` (`dateTakenMillis`)")
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_photos_bucketName` ON `photos` (`bucketName`)")
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_photos_categoryKey` ON `photos` (`categoryKey`)")
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_photos_indexedAtMillis` ON `photos` (`indexedAtMillis`)")
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_photos_embeddingVersion` ON `photos` (`embeddingVersion`)")
+                    db.execSQL("CREATE INDEX IF NOT EXISTS `index_photos_cityName` ON `photos` (`cityName`)")
+
+                    db.execSQL(
+                        """
+                        CREATE TABLE IF NOT EXISTS `smart_albums` (
+                            `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                            `title` TEXT NOT NULL,
+                            `queryText` TEXT NOT NULL,
+                            `onlyScreenshots` INTEGER NOT NULL,
+                            `onlyWithText` INTEGER NOT NULL,
+                            `cityFilter` TEXT,
+                            `scopeName` TEXT NOT NULL,
+                            `bucketFilter` TEXT,
+                            `minSimilarity` REAL NOT NULL,
+                            `createdAtMillis` INTEGER NOT NULL
+                        )
+                        """.trimIndent()
+                    )
+                    db.execSQL(
+                        """
+                        CREATE TABLE IF NOT EXISTS `recent_searches` (
+                            `query` TEXT NOT NULL,
+                            `updatedAtMillis` INTEGER NOT NULL,
+                            PRIMARY KEY(`query`)
+                        )
+                        """.trimIndent()
+                    )
+                    db.execSQL(
+                        """
+                        CREATE TABLE IF NOT EXISTS `event_labels` (
+                            `eventKey` TEXT NOT NULL,
+                            `customTitle` TEXT NOT NULL,
+                            `startMillis` INTEGER NOT NULL,
+                            `endMillis` INTEGER NOT NULL,
+                            `updatedAtMillis` INTEGER NOT NULL,
+                            PRIMARY KEY(`eventKey`)
+                        )
+                        """.trimIndent()
+                    )
+                }
+
+                override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+            })
+            .build()
+        return FrameworkSQLiteOpenHelperFactory().create(config)
+    }
+
+    private fun seedV6Rows(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            """
+            INSERT INTO photos (
+                mediaId, contentUri, displayName, bucketName, dateTakenMillis, dateModifiedSeconds,
+                width, height, isScreenshot, isFavorite, latitude, longitude, cityName, countryName,
+                ocrText, ocrSearchTokens, ocrBoxesJson, categoryKey, categoryScore, embedding,
+                embeddingVersion, indexedAtMillis, indexErrorCount
+            ) VALUES
+            (1, 'content://media/1', 'IMG_001.jpg', 'Camera', 1700000001000, 1700000001, 4000, 3000, 0, 1, NULL, NULL, '胡志明市', '越南', '', '', '', 'travel', 0.85, NULL, 2, 1700000100000, 0),
+            (2, 'content://media/2', 'line_002.jpg', 'LINE', 1700000002000, 1700000002, 1080, 1920, 0, 0, NULL, NULL, NULL, NULL, '聚餐', '聚餐', '', 'food', 0.72, NULL, 2, 1700000100000, 0),
+            (3, 'content://media/3', 'dl_003.png', 'Download', 1700000003000, 1700000003, 1200, 900, 0, 0, NULL, NULL, NULL, NULL, '', '', '', NULL, 0.0, NULL, 0, 0, 0),
+            (4, 'content://media/4', 'Screenshot_004.png', 'Screenshots', 1700000004000, 1700000004, 1220, 2712, 1, 0, NULL, NULL, NULL, NULL, '訂單編號', '訂單編號', '', 'screenshot', 0.90, NULL, 2, 1700000100000, 0)
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            INSERT INTO smart_albums (
+                id, title, queryText, onlyScreenshots, onlyWithText, cityFilter,
+                scopeName, bucketFilter, minSimilarity, createdAtMillis
+            ) VALUES
+            (10, '舊版截圖相簿', '發票', 1, 1, NULL, 'TEXT', NULL, 0.28, 1700000000000),
+            (11, '旅遊相簿', '海邊', 0, 0, '峴港', 'ALL', NULL, 0.28, 1700000005000)
+            """.trimIndent()
+        )
+        db.execSQL("INSERT INTO recent_searches (query, updatedAtMillis) VALUES ('胡志明市', 1700000000000)")
+        db.execSQL("INSERT INTO event_labels (eventKey, customTitle, startMillis, endMillis, updatedAtMillis) VALUES ('ev_1', '越南行', 1700000000000, 1700086400000, 1700000000000)")
+    }
+
+    private fun queryPhotoIndexNames(db: SupportSQLiteDatabase): Set<String> = buildSet {
+        db.query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'photos'").use { cursor ->
+            while (cursor.moveToNext()) {
+                val name = cursor.getString(0)
+                if (!name.startsWith("sqlite_autoindex_")) {
+                    add(name)
+                }
+            }
+        }
+    }
+
+    private fun queryPhotoSourceTypes(db: SupportSQLiteDatabase): Map<Long, String> = buildMap {
+        db.query("SELECT mediaId, sourceType FROM photos").use { cursor ->
+            while (cursor.moveToNext()) {
+                put(cursor.getLong(0), cursor.getString(1))
+            }
+        }
+    }
+
+    private fun queryAlbumSourceFilters(db: SupportSQLiteDatabase): Map<Long, String?> = buildMap {
+        db.query("SELECT id, sourceFilter FROM smart_albums").use { cursor ->
+            while (cursor.moveToNext()) {
+                val value = if (cursor.isNull(1)) null else cursor.getString(1)
+                put(cursor.getLong(0), value)
+            }
+        }
+    }
+
+    private fun loadSchema7(): JSONObject {
+        val relativePath = "com.picnick.app.data.local.PicnickDatabase/7.json"
+        val schemaFile = listOf(
+            File("schemas/$relativePath"),
+            File("app/schemas/$relativePath")
+        ).firstOrNull { it.isFile }
+
+        val jsonText = when {
+            schemaFile != null -> schemaFile.readText()
+            else -> runCatching {
+                context.assets.open(relativePath).bufferedReader().use { it.readText() }
+            }.getOrElse {
+                throw FileNotFoundException("Unable to locate Room schema $relativePath in schemas/, app/schemas/, or assets")
+            }
+        }
+        return JSONObject(jsonText)
+    }
+}
