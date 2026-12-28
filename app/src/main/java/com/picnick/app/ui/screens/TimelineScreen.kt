@@ -40,6 +40,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -69,6 +70,7 @@ import androidx.compose.ui.unit.dp
 import android.util.LruCache
 import coil.compose.AsyncImage
 import coil.imageLoader
+import coil.request.CachePolicy
 import coil.request.ImageRequest
 import coil.request.Parameters
 import com.picnick.app.data.local.TimelinePhotoRow
@@ -239,57 +241,168 @@ fun TimelineScreen(
     }
     val gridItems = groupedData.items
 
-    // 方向性 18 張縮圖預載器：滑動時僅往目前滑動方向預載可視範圍外的 18 張 256px 縮圖
+    // T1：單一速度／拖曳狀態機與有界可取消預載器（可見格與預載器共用 loadState）
     val imageLoader = remember(context) { context.imageLoader }
-    val prefetchedIds = remember { LruCache<Long, Boolean>(96) }
-    var lastFirstVisibleIndex by remember { mutableIntStateOf(0) }
-    LaunchedEffect(gridState, gridItems) {
-        snapshotFlow {
-            Triple(
-                gridState.firstVisibleItemIndex,
-                gridState.isScrollInProgress,
-                gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            )
-        }.collectLatest { (firstIdx, scrolling, lastIdx) ->
-            val direction = if (firstIdx >= lastFirstVisibleIndex) 1 else -1
-            lastFirstVisibleIndex = firstIdx
-            if (!scrolling || gridItems.isEmpty()) return@collectLatest
+    val velocityMachine = remember { TimelineVelocityStateMachine() }
+    val prefetchController = remember { TimelinePrefetchController() }
+    var loadState by remember { mutableStateOf(TimelineLoadState.SETTLED) }
+    var pendingScrubScrollApply by remember { mutableStateOf(false) }
 
-            val toPrefetch = ArrayList<TimelinePhotoRow>(18)
-            if (direction >= 0) {
-                var i = lastIdx + 1
-                while (i < gridItems.size && toPrefetch.size < 18) {
-                    val item = gridItems[i]
-                    if (item is TimelineGridItem.Photo && prefetchedIds.get(item.row.mediaId) == null) {
-                        toPrefetch.add(item.row)
-                    }
-                    i++
-                }
+    DisposableEffect(Unit) {
+        onDispose {
+            prefetchController.disposeAll()
+            velocityMachine.resetToSettled()
+        }
+    }
+
+    // 垂直捲動軸拖曳／點擊狀態
+    var isScrubbing by remember { mutableStateOf(false) }
+    var scrubFraction by remember { mutableFloatStateOf(0f) }
+    var showScrubber by remember { mutableStateOf(false) }
+    var scrubInteractionToken by remember { mutableIntStateOf(0) }
+    var scrubSeq by remember { mutableIntStateOf(0) }
+    var scrubRequest by remember { mutableStateOf<Pair<Float, Int>?>(null) }
+
+    fun emitScrub(fraction: Float) {
+        val clamped = fraction.coerceIn(0f, 1f)
+        scrubFraction = clamped
+        scrubSeq++
+        pendingScrubScrollApply = true
+        loadState = velocityMachine.onScrubbingChanged(isScrubbing = true, pendingScrubScrollApply = true)
+        prefetchController.disposeAll()
+        scrubRequest = clamped to scrubSeq
+    }
+
+    LaunchedEffect(isScrubbing, pendingScrubScrollApply) {
+        val next = velocityMachine.onScrubbingChanged(isScrubbing, pendingScrubScrollApply)
+        loadState = next
+        if (next.memoryOnlyVisible) {
+            prefetchController.disposeAll()
+        }
+        if (!isScrubbing && !pendingScrubScrollApply && velocityMachine.needsSettleDelay) {
+            delay(velocityMachine.settleDelayMs)
+            loadState = velocityMachine.onSettleDelayElapsed(
+                isScrollInProgress = gridState.isScrollInProgress,
+                isScrubbing = isScrubbing
+            )
+        }
+    }
+
+    LaunchedEffect(gridState, gridItems, activeColumns) {
+        snapshotFlow {
+            val layoutInfo = gridState.layoutInfo
+            val visibleCount = layoutInfo.visibleItemsInfo.size
+            val lastIdx = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            intArrayOf(
+                gridState.firstVisibleItemIndex,
+                gridState.firstVisibleItemScrollOffset,
+                visibleCount,
+                lastIdx,
+                if (gridState.isScrollInProgress) 1 else 0
+            )
+        }.collectLatest { sample ->
+            val firstIdx = sample[0]
+            val firstOffset = sample[1]
+            val visibleCount = sample[2]
+            val lastIdx = sample[3]
+            val scrolling = sample[4] == 1
+
+            val next = velocityMachine.onScrollSample(
+                firstVisibleIndex = firstIdx,
+                firstVisibleOffsetPx = firstOffset,
+                visibleItemCount = visibleCount,
+                totalItemCount = gridItems.size,
+                activeColumns = activeColumns,
+                viewportHeightPx = containerSize.height,
+                isScrollInProgress = scrolling,
+                isScrubbing = isScrubbing,
+                pendingScrubScrollApply = pendingScrubScrollApply
+            )
+            loadState = next
+            val targetPx = if (activeColumns == 1) DETAIL_THUMB_PX else UNIFIED_THUMB_PX
+            if (next.memoryOnlyVisible) {
+                prefetchController.disposeAll()
             } else {
-                var i = firstIdx - 1
-                while (i >= 0 && toPrefetch.size < 18) {
-                    val item = gridItems[i]
-                    if (item is TimelineGridItem.Photo && prefetchedIds.get(item.row.mediaId) == null) {
-                        toPrefetch.add(item.row)
-                    }
-                    i--
+                prefetchController.updateWindow(
+                    state = next,
+                    items = gridItems,
+                    firstVisibleIndex = firstIdx,
+                    lastVisibleIndex = lastIdx,
+                    direction = velocityMachine.lastDirection,
+                    targetPx = targetPx
+                ) { row, key, onResult ->
+                    val req = ImageRequest.Builder(context)
+                        .data(row.contentUri)
+                        .size(key.targetPx)
+                        .memoryCacheKey(
+                            MediaStoreThumbFetcher.memoryKey(
+                                key.targetPx,
+                                row.mediaId,
+                                row.mediaInstanceId,
+                                row.contentVersion
+                            )
+                        )
+                        .parameters(
+                            Parameters.Builder()
+                                .set(MediaStoreThumbFetcher.PARAM_INSTANCE_ID, row.mediaInstanceId)
+                                .set(MediaStoreThumbFetcher.PARAM_CONTENT_VERSION, row.contentVersion)
+                                .build()
+                        )
+                        .listener(
+                            onSuccess = { _, _ -> onResult(true) },
+                            onError = { _, _ -> onResult(false) },
+                            onCancel = { onResult(false) }
+                        )
+                        .crossfade(false)
+                        .build()
+                    imageLoader.enqueue(req)
                 }
             }
-            for (row in toPrefetch) {
-                prefetchedIds.put(row.mediaId, true)
-                val req = ImageRequest.Builder(context)
-                    .data(row.contentUri)
-                    .size(UNIFIED_THUMB_PX)
-                    .memoryCacheKey(MediaStoreThumbFetcher.memoryKey(UNIFIED_THUMB_PX, row.mediaId, row.mediaInstanceId, row.contentVersion))
-                    .parameters(
-                        Parameters.Builder()
-                            .set(MediaStoreThumbFetcher.PARAM_INSTANCE_ID, row.mediaInstanceId)
-                            .set(MediaStoreThumbFetcher.PARAM_CONTENT_VERSION, row.contentVersion)
+
+            if (!scrolling && !isScrubbing && !pendingScrubScrollApply && velocityMachine.needsSettleDelay) {
+                delay(velocityMachine.settleDelayMs)
+                val settled = velocityMachine.onSettleDelayElapsed(
+                    isScrollInProgress = gridState.isScrollInProgress,
+                    isScrubbing = isScrubbing
+                )
+                loadState = settled
+                if (!settled.memoryOnlyVisible && gridItems.isNotEmpty()) {
+                    val visLast = gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: lastIdx
+                    prefetchController.updateWindow(
+                        state = settled,
+                        items = gridItems,
+                        firstVisibleIndex = gridState.firstVisibleItemIndex,
+                        lastVisibleIndex = visLast,
+                        direction = velocityMachine.lastDirection,
+                        targetPx = targetPx
+                    ) { row, key, onResult ->
+                        val req = ImageRequest.Builder(context)
+                            .data(row.contentUri)
+                            .size(key.targetPx)
+                            .memoryCacheKey(
+                                MediaStoreThumbFetcher.memoryKey(
+                                    key.targetPx,
+                                    row.mediaId,
+                                    row.mediaInstanceId,
+                                    row.contentVersion
+                                )
+                            )
+                            .parameters(
+                                Parameters.Builder()
+                                    .set(MediaStoreThumbFetcher.PARAM_INSTANCE_ID, row.mediaInstanceId)
+                                    .set(MediaStoreThumbFetcher.PARAM_CONTENT_VERSION, row.contentVersion)
+                                    .build()
+                            )
+                            .listener(
+                                onSuccess = { _, _ -> onResult(true) },
+                                onError = { _, _ -> onResult(false) },
+                                onCancel = { onResult(false) }
+                            )
+                            .crossfade(false)
                             .build()
-                    )
-                    .crossfade(false)
-                    .build()
-                imageLoader.enqueue(req)
+                        imageLoader.enqueue(req)
+                    }
+                }
             }
         }
     }
@@ -325,21 +438,6 @@ fun TimelineScreen(
         derivedStateOf { gridState.canScrollForward || gridState.canScrollBackward }
     }
 
-    // 垂直捲動軸拖曳／點擊狀態
-    var isScrubbing by remember { mutableStateOf(false) }
-    var scrubFraction by remember { mutableFloatStateOf(0f) }
-    var showScrubber by remember { mutableStateOf(false) }
-    var scrubInteractionToken by remember { mutableIntStateOf(0) }
-    var scrubSeq by remember { mutableIntStateOf(0) }
-    var scrubRequest by remember { mutableStateOf<Pair<Float, Int>?>(null) }
-
-    fun emitScrub(fraction: Float) {
-        val clamped = fraction.coerceIn(0f, 1f)
-        scrubFraction = clamped
-        scrubSeq++
-        scrubRequest = clamped to scrubSeq
-    }
-
     LaunchedEffect(gridState) {
         snapshotFlow { scrubRequest }
             .collectLatest { req ->
@@ -347,10 +445,12 @@ fun TimelineScreen(
                 val layoutInfo = gridState.layoutInfo
                 val visible = layoutInfo.visibleItemsInfo
                 val total = layoutInfo.totalItemsCount
-                if (total <= 0) return@collectLatest
-                val maxFirstIndex = (total - visible.size).coerceAtLeast(1)
-                val targetIndex = (frac * maxFirstIndex).roundToInt().coerceIn(0, maxFirstIndex)
-                gridState.scrollToItem(targetIndex)
+                if (total > 0) {
+                    val maxFirstIndex = (total - visible.size).coerceAtLeast(1)
+                    val targetIndex = (frac * maxFirstIndex).roundToInt().coerceIn(0, maxFirstIndex)
+                    gridState.scrollToItem(targetIndex)
+                }
+                pendingScrubScrollApply = false
             }
     }
 
@@ -539,13 +639,16 @@ fun TimelineScreen(
                         val isSingleColumn = activeColumns == 1
                         // 2..8 欄統一固定 256px 縮圖鍵值，切欄數命中同一份記憶體快取；1 欄大圖用 800px
                         val targetPx = if (isSingleColumn) DETAIL_THUMB_PX else UNIFIED_THUMB_PX
+                        val memoryOnly = loadState.memoryOnlyVisible
                         val request = remember(
                             photo.mediaId,
                             photo.mediaInstanceId,
                             photo.contentVersion,
                             photo.contentUri,
-                            targetPx
+                            targetPx,
+                            memoryOnly
                         ) {
+                            prefetchController.recordVisibleRequest(memoryOnly)
                             ImageRequest.Builder(context)
                                 .data(photo.contentUri)
                                 .size(targetPx)
@@ -557,10 +660,17 @@ fun TimelineScreen(
                                         photo.contentVersion
                                     )
                                 )
+                                .apply {
+                                    if (memoryOnly) {
+                                        diskCachePolicy(CachePolicy.DISABLED)
+                                        networkCachePolicy(CachePolicy.DISABLED)
+                                    }
+                                }
                                 .parameters(
                                     Parameters.Builder()
                                         .set(MediaStoreThumbFetcher.PARAM_INSTANCE_ID, photo.mediaInstanceId)
                                         .set(MediaStoreThumbFetcher.PARAM_CONTENT_VERSION, photo.contentVersion)
+                                        .set(MediaStoreThumbFetcher.PARAM_MEMORY_ONLY, memoryOnly)
                                         .build()
                                 )
                                 .crossfade(false)
@@ -611,6 +721,7 @@ fun TimelineScreen(
                             Box(
                                 modifier = Modifier
                                     .aspectRatio(1f)
+                                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
                                     .clickable { onPhotoClick(photo.mediaId, orderedPhotoIds) }
                             ) {
                                 AsyncImage(

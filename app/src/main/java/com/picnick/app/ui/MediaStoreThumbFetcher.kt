@@ -17,6 +17,7 @@ import coil.memory.MemoryCache
 import coil.request.ErrorResult
 import coil.request.ImageResult
 import coil.request.Options
+import coil.request.SuccessResult
 import coil.size.Dimension
 import com.picnick.app.data.local.PhotoVisibilityStamp
 import java.io.File
@@ -216,6 +217,7 @@ class MediaStoreThumbFetcher(
 
         const val PARAM_INSTANCE_ID = "picnick_instance_id"
         const val PARAM_CONTENT_VERSION = "picnick_content_version"
+        const val PARAM_MEMORY_ONLY = "picnick_memory_only"
         private val KEY_STAMP_REGEX = Regex("_i(\\d+)_v(\\d+)")
 
         private val writeCounter = AtomicInteger(0)
@@ -300,10 +302,14 @@ class MediaStoreThumbFetcher(
     }
 }
 
+class MemoryOnlyCacheMissException : Exception("Memory-only fast scroll cache miss")
+
 /**
- * QA-29 / QA-35：Coil 記憶體快取前的權限／身分版本攔截器。
+ * QA-29 / QA-35 / T1：Coil 記憶體快取前的權限／身分版本攔截器。
  * 即使舊縮圖或詳情圖仍在 `MemoryCache` 中，只要 DB 判定不可見或 `(mediaInstanceId, contentVersion)` 過期，
  * 立即驅逐並拒絕回傳 `SuccessResult`；並為未帶版本鍵的請求補上版本化 `memoryCacheKey`。
+ * 當請求帶有 `PARAM_MEMORY_ONLY = true`（時間軸高速滑動／日期拖曳）時，驗權後僅允許命中記憶體快取，
+ * 未命中立即回傳 `MemoryOnlyCacheMissException`，絕不回退磁碟、原圖解碼或 `loadThumbnail()`。
  */
 class VisibilityGuardInterceptor(
     private val context: Context,
@@ -362,18 +368,38 @@ class VisibilityGuardInterceptor(
             val expectedTag = "_i${stamp.mediaInstanceId}_v${stamp.contentVersion}"
             val needsNormalizedKey = existingKeyStr == null || !existingKeyStr.contains(expectedTag)
             val needsParams = paramInstanceId == null || paramVersion == null
-            if (needsNormalizedKey || needsParams) {
-                val normalizedKey = when {
-                    existingKeyStr == null -> "media_${mediaId}_${request.sizeResolver}$expectedTag"
-                    existingKeyStr.contains(expectedTag) -> existingKeyStr
-                    else -> "$existingKeyStr$expectedTag"
+            val effectiveKeyStr = when {
+                existingKeyStr == null -> "media_${mediaId}_${request.sizeResolver}$expectedTag"
+                existingKeyStr.contains(expectedTag) -> existingKeyStr
+                else -> "$existingKeyStr$expectedTag"
+            }
+
+            // T1：高速滑動／日期拖曳模式僅取已驗證版本的記憶體快取，未命中即回傳佔位，禁止磁碟／解碼回退
+            if (request.parameters.value<Boolean>(MediaStoreThumbFetcher.PARAM_MEMORY_ONLY) == true) {
+                val memCache = runCatching { coil.Coil.imageLoader(context).memoryCache }.getOrNull()
+                val hit = memCache?.get(MemoryCache.Key(effectiveKeyStr))
+                return if (hit != null) {
+                    SuccessResult(
+                        drawable = BitmapDrawable(context.resources, hit.bitmap),
+                        request = request,
+                        dataSource = DataSource.MEMORY_CACHE
+                    )
+                } else {
+                    ErrorResult(
+                        drawable = null,
+                        request = request,
+                        throwable = MemoryOnlyCacheMissException()
+                    )
                 }
+            }
+
+            if (needsNormalizedKey || needsParams) {
                 val newParams = request.parameters.newBuilder()
                     .set(MediaStoreThumbFetcher.PARAM_INSTANCE_ID, stamp.mediaInstanceId)
                     .set(MediaStoreThumbFetcher.PARAM_CONTENT_VERSION, stamp.contentVersion)
                     .build()
                 val updatedRequest = request.newBuilder()
-                    .memoryCacheKey(normalizedKey)
+                    .memoryCacheKey(effectiveKeyStr)
                     .parameters(newParams)
                     .build()
                 return chain.proceed(updatedRequest)
