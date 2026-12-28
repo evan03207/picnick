@@ -1200,3 +1200,118 @@ ui/screens/IndexSettingsSheet.kt 標示每週 Wi-Fi 更新。實際 WorkInfo 為
 2. **`S3` 實機預熱成本與 Picnick 600 基準複測（待驗證）**：以桌面 ORT／實機模型檔案重跑 Picnick 600（42 次中英查詢）核對開／關與磁碟快取逐筆一致性及實機預熱時間與電量成本（阻礙：測試沙盒未含 625MB 實機 ONNX 模型檔與實機）。
 3. **Android 14+／13 以下隔離裝置端對端流程（待驗證）**：U5 首次引導與權限切換錄證、真實系統設定改選 `PARTIAL → PARTIAL`、背景撤權、程序死亡重建、詳情頁分享與 TalkBack 實際操作、以及同簽章 Release APK 覆蓋升級驗證。
 4. **後續規格備註（待後續評估）**：本交付日誌前段於 2026-12-28 外部追加之 `T1` 時間軸動態縮圖、`S4` 明確送出搜尋及 `QA-40`（第八輪隔離模擬驗收），已完整保留原文未動，屬本 4 批任務（`QA-33～QA-39`、`S1`、`S2`、`S3`）之後續工作，維持 `待後續評估／待驗證`。
+
+---
+
+## 2026-12-28｜第九輪獨立驗收與反覆問題追蹤
+
+A 版為 292af10（程式 a629747），使用 git archive 隔離副本。開發中變更另列 B 版，兩者不可混用。原專案僅追加此日誌，裝置限 5057 / emulator-5580 / PicnickQA34HW Android 14。證據目錄為 %USERPROFILE%\.codex\visualizations\2026\12\27\01a2b72c-9ca4-7e62-925c-8dbcfcf6c63d\AndroidLab\qa9。
+
+### 優先交接給開發 AI
+
+| 項目 | A 版判定與證據 | 結案要求 |
+|---|---|---|
+| QA-40 P1 | 第八輪兩例，第九輪再現 2/2。Debug 覆蓋安裝後，無模型及有模型各一次，逐字輸入 cosplay，兩次 EditText 都有焦點。KEYCODE_ENTER 均誤開「離線索引與模型設定」。見 typed、enter、typedModel、enterModel.xml。 | 與 S4 合驗主鍵、數字鍵盤、IME、畫面按鈕，每次只送出一次，設定頁誤開 0 次。 |
+| 搜尋打字卡頓與 S4 | 歷經 A+、防抖設定與向量快取後，輸入仍能觸發搜尋。輸入 ninthquery 等待後只按 Back 收鍵盤，顯示 4 張。recent_searches 前後僅 cosplay，未見新詞寫入。見 unsubmitted、hidden.xml、before、after、history.txt。未量到使用者手機的掉幀。 | 未送出時查詢、推論、歷史寫入皆 0。卡頓另用實機量化。 |
+| L2、T1 | A 版未交付完整結果快取。TimelineScreen.kt 242–279 仍為滑動方向預載最多 18 張。第八輪時間軸卡頓保留追蹤，沒有新幀率證據。 | 分別量測 L2 命中是否跳過全掃描、快滑時解碼量與停下首屏延遲。 |
+| QA-33～39 | 第六、七輪曾有 12 項失敗。本次專案內 SixthAuditRegressionTest 23/23、FreshGrantTest 12/12、RoomMigrationTest 8/8 通過。 | 移出目前可重現清單。仍要驗同數量換授權、背景撤權、程序重建、詳情分享與 Release 升級。 |
+
+QA-40、S4、L2、T1 在 A 版尚未完整交付，不計為多次修復失敗。上述分開追蹤使用者痛點與實際修復次數。
+
+### A 版自動測試與效能
+
+- 離線 :app:testDebugUnitTest 與 :app:assembleDebug 成功。20 組 165/165，失敗、錯誤、略過均 0，含 A+ 27、遙測 19、概念快取 15。見 original、totals.csv。另加 3 項隔離測試，2 過 1 失敗，見 TEST-*.xml。未把額外失敗算進原套件。
+- Picnick 600 沿用 2948b1b 的真實影像及文字向量，替代推論，使用正式搜尋和快取程式。42 個中英查詢 × 詞庫關／開 × 空快取／RAM／新物件讀磁碟／清除，336 份結果的完整 ID、排序與分數均與對應舊 TSV 一致。四階段推論替身呼叫數關為 42/0/33/42，開為 42/0/19/42。僅白名單跨物件保存。未重算 ONNX 全集、命中原因或獨立盲測。
+- Robolectric API 34、Room、CONTENT，600 張向量複用不同 ID 擴量。共 268 次，以下每格 30 次，毫秒 P50/P95。從 search 呼叫至完整結果返回，排除輸入、防抖、真實文字推論、UI 和縮圖。單輪差異不能歸因於某項修改。
+
+| 筆數 | 2948b1b 換詞 | A 換詞 | A 立即重搜 |
+|---|---|---|---|
+| 600 | 12.42/16.04 | 9.20/13.11 | 9.20/11.22 |
+| 3,688 | 47.61/58.61 | 42.38/45.62 | 43.86/46.74 |
+| 10,000 | 115.33/134.87 | 117.79/129.13 | 117.23/132.14 |
+| 30,000 | 359.74/432.57 | 352.51/380.54 | 356.37/385.31 |
+
+### QA-41 P2｜同程序更換分詞器後 RAM 仍回舊向量
+
+NinthInvalidationTest 使用可辨識的推論替身。同一 embedder、模型版本、命名空間與詞，替換為不同長度的 tokenizer 後，第二次查詢累計推論仍 1 次，向量相同。清 RAM 後才到 2 次且向量更新。MultimodalEmbedder.kt 437–465 記憶體鍵缺少磁碟標頭的檔案識別資訊，先命中即返回。請統一兩層版本判定，確認已載入的分詞器同步更新、舊推論不能回填。補同程序更換及正常移除重載對照。此為直接換檔邊界，未證明一般操作必然觸發。
+
+### QA-42 P2｜小相簿無意義字串仍標示高度相符
+
+隔離裝置載入實際 SigLIP 2 模型，產生 221,218 bytes 概念快取，8 張公開圖皆可見且已有向量。依次輸入 zqxvjjkq、plmzzxq、ninthquery，僅收鍵盤，分別顯示 8/8、5/8、4/8，首列均有「高度相符」。見同名 XML、model.txt、complete.txt。SearchEngine.kt 738–749 在不足 25 筆時不採統計門檻，高度相符使用相對最高分等條件。建議加 8、24、25、600 張負例與罕見合法詞對照，分開校準無結果與高度相符標籤。此為小樣本信心提示風險，不能外推全相簿誤報率。
+
+### B 版開發中快照｜建置阻斷，請優先確認
+
+11:21 左右另複製未提交的 app/src，含 S4、QA-40、L2、T1 的開發中變更。檔案雜湊見 snapshot.csv。離線 :app:assembleDebug :app:testDebugUnitTest --continue 在 :app:compileDebugKotlin 失敗，見 b.log。TimelineThumbScheduler.kt 246–248 的 public updateWindow 暴露 TimelineScreen.kt 104 的 internal TimelineGridItem。建議把僅供模組內使用的 API 可見性對齊，再跑兩個任務。此為開發中快照，未列為正式交付回歸。沒有 B 版 APK 可驗，A 版的 Enter、輸入、新詞負例及時間數據均不能拿來判定 B 版修復成敗。
+
+本輪維持內測。S2 兩級隔離實機、低記憶體、耗電、TalkBack、Android 13 以下及同簽章 Release 覆蓋均待驗。未操作私人手機、相片或索引。
+
+### 第九輪補驗 C～E｜開發中同一 APK，以下取代 B 的建置阻斷狀態
+
+開發 AI 已將 updateWindow 改為 internal。C、D、E 三次隔離快照 Debug APK SHA-256 均為 35D44C66493DF1FE2FBEB7CE6CB3649033C3B75379E783FCECD23B813B6E9788。C、D 的測試替身先缺 withRequest，再遇遞迴型別推斷，E 已能執行。以 snapshotE.csv、e.log、resultsE/*.xml 為準，後續變更另驗。
+
+**最優先 QA-40 P1，已有修正仍失敗。** 同一 Android 14 模擬器覆蓋安裝，模型就緒，索引 8/8。請保留這組實際 MainActivity 的失敗案例作為發布門檻。
+
+- 主鍵 Enter 兩次皆誤開設定。cosplay 逐字輸入及 catENTER 兩次送出前 EditText 均 focused=true。後者資料庫已寫入 catENTER，仍跳出設定，必須同時驗證送出與導航。見 typedC、enterC、preENTER、postENTER.xml、ENTER.txt。
+- 數字鍵盤 Enter 兩次均停在最近搜尋。zqxvjjkq 失焦後仍無結果，另測 catNUMPAD_ENTER 未寫入歷史，見 numC、numSentC、laterC、preNUMPAD_ENTER、postNUMPAD_ENTER.xml、NUMPAD_ENTER.txt。點畫面放大鏡可送出 zqxvjjkq，回 8 張，QA-42 仍在。見 buttonC.xml。
+- S4 輸入期間保留最近搜尋，符合草稿預期。SearchExplicitSubmitAndEnterTest 3/3，含 Enter 測試，但模擬器與組件測試不一致。請用完整 MainActivity、實際焦點和系統按鍵 Down/Up 回歸，分別斷言只查一次、歷史一次、結果頁正確、設定未開。另測軟鍵盤、組字與藍牙鍵盤。未以 ADB 代替實體鍵盤簽核。
+
+**E 快照 23 組，162/174 通過，12 失敗，0 略過及錯誤。** 不能沿用 A 的全綠結論，也不能把 12 項都算功能退步。
+
+1. 10 項預期自動防抖卻得到 IDLE。請依明確送出改寫前置步驟，保留取消、舊結果隔離、撤權、統計及重複送出斷言，不要為舊測試恢復自動搜尋。
+2. SearchTelemetryAndYieldTest.kt 751 的 Compose 組字測試發生 offset(0) 越界。需釐清測試選錯節點或實際組字問題，尚無裝置崩潰證據。
+3. T1 的 TimelineThumbSchedulerTest.kt 189 預載失敗後重試預期 14 次、實得 0，該組 2/3。請檢查失敗回呼、去重及同視窗重試，補同步及延遲回呼，另量快滑與停下首屏。L2 的 SearchResultCacheTest 3/3，未以此快照複跑大相簿效能，不能套用 A 版數據。
+
+結論仍為內測。優先 QA-40、T1 重試及組字測試，再驗 QA-41、42 與 L2 效能。已關閉模擬器與獨立 ADB 服務。
+
+
+---
+
+## 2026-12-28｜交付紀錄：S4 明確送出搜尋、QA-40 Enter 修復、L2 搜尋結果快取與 T1 時間軸動態縮圖
+
+**狀態：待獨立 QA 複驗**（23 組測試套件、**174 / 174 通過**，0 失敗、0 錯誤、0 跳過；Room 維持 `version = 11`，無 `.fallbackToDestructiveMigration()`；未修改或清除 QA 獨立環境，未操作實機 `a4b22b2e`；L3 自動標籤與超低解析度預覽圖依指示暫緩）
+
+### 1. 本次提交總覽（基準 `292af10` → `main`）
+
+| 批次 | Commit SHA | 提交摘要 |
+|---|---|---|
+| **S4 + QA-40 + L2** | `a207a98` | `feat(search-s4,l2): explicit search submit, QA-40 Enter fix, and bounded L2 result cache` |
+| **T1 時間軸動態縮圖** | `4b8dec4` | `feat(timeline-t1): add velocity and scrub-aware dynamic thumbnail loading` |
+
+### 2. 變更內容與關鍵修正
+
+#### S4：明確送出搜尋（取代防抖自動搜尋）
+- [PicnickViewModel.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/main/java/com/picnick/app/ui/PicnickViewModel.kt)：
+  - `SearchUiState` 分離 `draftQuery`（編輯中草稿）與 `filter.query`（已提交查詢）。
+  - `updateQuery` 與 `appendPrefixToken` 僅編輯草稿，**完全移除打字自動觸發搜尋**；草稿文字實際異動時立即取消在途工作並清空舊結果／舊張數／可操作網格，純游標移動（文字未變）不清空畫面。
+  - 篩選切換、詞庫切換、回前景重同步皆僅以已提交 `filter` 為準，絕不挾帶未提交草稿；空白且無篩選條件送出不查詢、不寫歷史；重複送出自動合併去重。
+- [SearchScreen.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/main/java/com/picnick/app/ui/screens/SearchScreen.kt)：
+  - 搜尋欄左側放大鏡改為有無障礙名稱（`搜尋`）的 `IconButton`，與軟鍵盤 `ImeAction.Search`、實體 `Enter`／`NumPadEnter` 共用單一提交入口。
+  - 點選「最近搜尋」或「語意內容搜尋範例」改為僅填入草稿供使用者按搜尋送出；動態智慧相簿捷徑保留獨立執行且不挾帶草稿。
+- 舊防抖測試更新：[SearchPlanAPlusTest.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/test/java/com/picnick/app/domain/SearchPlanAPlusTest.kt)、[SearchPlanAPlusCriticProbeTest.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/test/java/com/picnick/app/domain/SearchPlanAPlusCriticProbeTest.kt)、[SearchTelemetryAndYieldTest.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/test/java/com/picnick/app/domain/SearchTelemetryAndYieldTest.kt)（同時修復 Robolectric `MultiParagraph` 尚未完成重排即呼叫 `RequestFocus` 的時序競態）、[SearchTelemetryCriticProbeTest.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/test/java/com/picnick/app/domain/SearchTelemetryCriticProbeTest.kt)，均改為驗證 S4 明確送出並保留所有取消、排序、IME、前景禮讓與隱私斷言。
+
+#### QA-40：修復實體 Enter 意外開啟設定（三層根因防護）
+- 依第九輪模擬器補驗 C～E 定位根因：Gboard 英文輸入時會保留 ASCII 拼字底線 `composition`，導致先前 `composition != null` 放行 `KEYCODE_ENTER`（`KeyboardActions.onSearch` 於 `KeyDown` 同步 `clearFocus()` 使 `KeyUp` 落到 `TopAppBar` 設定鈕）及 `KEYCODE_NUMPAD_ENTER`（失焦未送出）。
+- 三層修正：
+  1. [SearchScreen.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/main/java/com/picnick/app/ui/screens/SearchScreen.kt) 改採 `isNonAsciiComposing(fieldValue)` 僅在中文／日韓文等非 ASCII 組字選字時放行給 IME；純英文或無組字時於 `OutlinedTextField.onPreviewKeyEvent` 攔截 `Key.Enter` 與 `Key.NumPadEnter` 之 `KeyDown`（送出一次、不立即清焦）與 `KeyUp`（消費後再清焦），並在根 `Column` 補 `KeyUp` 攔截。
+  2. `KeyboardActions(onSearch)` 改為延遲 60 ms 清焦且與硬體鍵送出時間窗去重，避免同次按鍵重複送出或 `KeyUp` 逸出。
+  3. [MainActivity.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/main/java/com/picnick/app/MainActivity.kt) `TopAppBar` 設定 `IconButton` 加上 `Modifier.focusProperties { canFocus = false }`（維持觸控與 TalkBack 無障礙點擊，杜絕焦點回退誤觸設定頁）。
+
+#### L2：程序內有界搜尋結果快取
+- 新增 [SearchResultCache.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/main/java/com/picnick/app/domain/SearchResultCache.kt)：程序內 LRU（上限 `32` 筆查詢、`12,000` 總命中、`4 MiB`，單筆超過 `4,000` 筆跳過不截斷），僅保存 `(mediaId, mediaInstanceId, contentVersion, score, matchReason)` 與必要結構資訊，不持有 `Bitmap`、`PhotoEntity`、`ocrText` 或文字片段，絕不寫入磁碟／資料庫／日誌。
+- 更新 [Daos.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/main/java/com/picnick/app/data/local/Daos.kt)（新增 `VisibleIndexFingerprint`、`getVisibleIndexFingerprint()` 與批次查詢 `getPhotoSearchRowsByIds`）、[SearchEngine.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/main/java/com/picnick/app/domain/SearchEngine.kt)（快取鍵含原查詢、範圍、所有篩選、解析後相對日期與時區、門檻、模型／詞庫／知識包／演算法版本、授權層級、資料庫指紋與事件標籤指紋；命中時批次查庫並逐筆驗證可見性與 `(mediaInstanceId, contentVersion)`，0 次文字推論、0 次全庫向量掃描；寫回前二次確認世代未變）、[SearchTelemetry.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/main/java/com/picnick/app/domain/SearchTelemetry.kt)（新增 `CacheHitLevel.L2_RESULT`）。
+- 獨立開關與清除入口：[AppPreferences.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/main/java/com/picnick/app/data/settings/AppPreferences.kt) 新增 `enableSearchResultCache`（預設 `true`），於 [IndexSettingsSheet.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/main/java/com/picnick/app/ui/screens/IndexSettingsSheet.kt) 提供「搜尋結果記憶體快取（L2）」開關與「清除搜尋結果快取」按鈕；於撤權、重選、清除搜尋紀錄、移除模型、清除快取、知識包／詞表切換、收藏／刪除照片時同步失效。
+
+#### T1：時間軸依滑動速度與操作狀態動態載入縮圖
+- 新增 [TimelineThumbScheduler.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/main/java/com/picnick/app/ui/screens/TimelineThumbScheduler.kt)：
+  - `TimelineVelocityStateMachine`：單調時鐘計算視窗移動速度（進入高速 `2.2`／退出 `0.8` viewports/sec 遲滯門檻），優先級 `SCRUBBING > FAST_SCROLL > SLOW_BROWSE > SETTLED`；初次進頁直接 `SETTLED`（0 延遲），高速／拖曳結束後等待 `110 ms` 停穩（重新移動即取消），並等最後一次 scrub `scrollToItem` 套用完成後才進入停穩。
+  - `TimelinePrefetchController`：以 `(mediaId, mediaInstanceId, contentVersion, targetPx)` 為鍵管理 Coil `Disposable`；上限 `SCRUBBING/FAST_SCROLL = 0`、`SLOW_BROWSE = 8`、`SETTLED = 14`，進入高速／拖曳、反向、換欄或離頁立即 `dispose()`；同步／非同步失敗與取消皆可重試；單欄僅排 `800px`。
+- 更新 [MediaStoreThumbFetcher.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/main/java/com/picnick/app/ui/MediaStoreThumbFetcher.kt)（`VisibilityGuardInterceptor` 強制先驗權與版本後，對 `PARAM_MEMORY_ONLY = true` 僅取記憶體快取，未命中立即回傳 `MemoryOnlyCacheMissException`，0 次磁碟讀取或 `loadThumbnail()`）與 [TimelineScreen.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/main/java/com/picnick/app/ui/screens/TimelineScreen.kt)（可見格與預載器共用 `loadState`，未命中顯示同幾何靜態佔位，無轉圈動畫）。
+
+### 3. 建置與單元測試驗證（乾淨 JDK 17）
+- **執行結果**：`.\gradlew.bat :app:testDebugUnitTest :app:assembleDebug --console=plain` → **`BUILD SUCCESSFUL`**
+- **JUnit XML 總計**：**23 組、174 / 174 通過（0 失敗、0 錯誤、0 跳過）**，含新增：
+  - [SearchExplicitSubmitAndEnterTest.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/test/java/com/picnick/app/domain/SearchExplicitSubmitAndEnterTest.kt)：3 / 3
+  - [SearchResultCacheTest.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/test/java/com/picnick/app/domain/SearchResultCacheTest.kt)：3 / 3
+  - [TimelineThumbSchedulerTest.kt](file:///C:/Users/evan1/.gemini/antigravity/scratch/picnick/app/src/test/java/com/picnick/app/ui/TimelineThumbSchedulerTest.kt)：3 / 3
+- **Debug APK**：`app/build/outputs/apk/debug/app-debug.apk`（`224,288,216` bytes，`jar -tf` 591 項完整，SHA-256 `DD1ABA3DB47F03254138B1FE6FD34434A6999C83C4D8E8CD225C8533C2B7A275`）。
+- **待獨立 QA 複驗（隔離模擬器／實機）**：Android 14 模擬器實測主鍵 `KEYCODE_ENTER` 與數字鍵 `KEYCODE_NUMPAD_ENTER` 送出一次且設定頁誤開 0 次、S4 逐字輸入零查詢、L2 600～30,000 筆 P50／P95 對照、T1／T2 實機／模擬器快滑掉幀與停穩首屏時間，以及先前列記之 P2 `QA-41`／`QA-42`。
