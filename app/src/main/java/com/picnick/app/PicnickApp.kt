@@ -39,6 +39,8 @@ class AppContainer(context: Context) {
     val modelManager = ModelManager(appContext)
     @Volatile
     var visualConceptLexiconEnabled: Boolean = true
+    @Volatile
+    var searchResultCacheEnabled: Boolean = true
     lateinit var knowledgePackManager: KnowledgePackManager
         private set
     val embedder: MultimodalEmbedder = OnnxMultimodalEmbedder(
@@ -53,7 +55,12 @@ class AppContainer(context: Context) {
     init {
         knowledgePackManager = KnowledgePackManager(
             context = appContext,
-            onSnapshotUpdated = { embedder.notifyWhitelistEnvironmentChanged() }
+            onSnapshotUpdated = {
+                embedder.notifyWhitelistEnvironmentChanged()
+                if (::searchEngine.isInitialized) {
+                    searchEngine.clearResultCache()
+                }
+            }
         )
     }
     val ocrEngine = OcrEngine()
@@ -106,7 +113,9 @@ class AppContainer(context: Context) {
             embedder = embedder,
             knowledgePackManager = knowledgePackManager,
             eventLabelDao = eventLabelDao,
-            isVisualConceptLexiconEnabled = { visualConceptLexiconEnabled }
+            isVisualConceptLexiconEnabled = { visualConceptLexiconEnabled },
+            isSearchResultCacheEnabled = { searchResultCacheEnabled },
+            currentAccessLevel = { MediaStoreScanner.resolveMediaAccessLevel(appContext) }
         )
     }
 }

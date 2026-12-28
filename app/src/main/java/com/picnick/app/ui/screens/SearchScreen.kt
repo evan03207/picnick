@@ -77,8 +77,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -88,12 +90,18 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -129,6 +137,8 @@ import com.picnick.app.domain.SuggestedTag
 import com.picnick.app.domain.TimeRangeFilter
 import com.picnick.app.ui.SearchPhase
 import com.picnick.app.ui.SearchUiState
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import java.text.SimpleDateFormat
@@ -200,6 +210,8 @@ fun SearchScreen(
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val scope = rememberCoroutineScope()
     val searchFocusRequester = remember { FocusRequester() }
     var showDatePicker by remember { mutableStateOf(false) }
     var pendingRemoveToken by remember { mutableStateOf<ActivePrefixToken?>(null) }
@@ -208,15 +220,55 @@ fun SearchScreen(
     var isSearchFocused by remember { mutableStateOf(false) }
     var isFilterDrawerExpanded by remember { mutableStateOf(false) }
     var isAutocompleteDismissed by remember { mutableStateOf(false) }
+    // QA-40：攔截實體鍵盤 Enter / NumpadEnter（Down + Up），在 KeyUp 消費前絕不釋放焦點，避免 KeyUp 落到 TopAppBar 設定鈕
+    var hardwareEnterPendingUp by remember { mutableStateOf(false) }
+    var lastKeySubmitNs by remember { mutableLongStateOf(0L) }
+
+    // 判斷是否處於非 ASCII（例如中文注音／倉頡／日韓文）組字選字中；純英文拼字底線（Gboard composing）不阻擋 Enter 送出
+    fun isNonAsciiComposing(v: TextFieldValue): Boolean {
+        val comp = v.composition ?: return false
+        if (comp.collapsed) return false
+        val start = comp.min.coerceIn(0, v.text.length)
+        val end = comp.max.coerceIn(start, v.text.length)
+        if (start >= end) return false
+        return v.text.substring(start, end).any { ch -> ch.code > 0x7F }
+    }
 
     // 使用 TextFieldValue 管理游標，讓前綴偵測支援游標所在位置
     var fieldValue by remember {
-        mutableStateOf(TextFieldValue(state.filter.query, TextRange(state.filter.query.length)))
+        mutableStateOf(TextFieldValue(state.draftQuery, TextRange(state.draftQuery.length)))
     }
-    LaunchedEffect(state.filter.query) {
-        if (fieldValue.composition == null && state.filter.query != fieldValue.text) {
-            fieldValue = TextFieldValue(state.filter.query, TextRange(state.filter.query.length))
+    LaunchedEffect(state.draftQuery) {
+        if (fieldValue.composition == null && state.draftQuery != fieldValue.text) {
+            fieldValue = TextFieldValue(state.draftQuery, TextRange(state.draftQuery.length))
         }
+    }
+
+    fun updateDraftText(text: String) {
+        isAutocompleteDismissed = false
+        fieldValue = TextFieldValue(text, TextRange(text.length))
+        if (onQueryStateChange != null) {
+            onQueryStateChange(text, false)
+        } else {
+            onQueryChange(text)
+        }
+    }
+
+    fun submitCurrentDraft(clearFocusNow: Boolean = true, deferClearFocus: Boolean = false) {
+        isFilterDrawerExpanded = false
+        isAutocompleteDismissed = true
+        keyboardController?.hide()
+        if (clearFocusNow && !deferClearFocus) {
+            focusManager.clearFocus()
+        } else if (deferClearFocus) {
+            scope.launch {
+                delay(60L)
+                if (!hardwareEnterPendingUp) {
+                    focusManager.clearFocus()
+                }
+            }
+        }
+        onSubmitSearch(fieldValue.text)
     }
 
     fun removeTokenFromField(token: ActivePrefixToken?) {
@@ -379,33 +431,80 @@ fun SearchScreen(
         !isAutocompleteDismissed
     val showingResults = state.filter.hasActiveConstraints || state.activeHeaderTitle != null
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        // 頂部真・膠囊化 Discord 搜尋框
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .onPreviewKeyEvent { keyEvent ->
+                val isEnter = keyEvent.key == Key.Enter || keyEvent.key == Key.NumPadEnter
+                if (isEnter && keyEvent.type == KeyEventType.KeyUp) {
+                    val recentSubmit = (System.nanoTime() - lastKeySubmitNs) < 350_000_000L
+                    if (hardwareEnterPendingUp || recentSubmit) {
+                        hardwareEnterPendingUp = false
+                        focusManager.clearFocus()
+                        return@onPreviewKeyEvent true
+                    }
+                }
+                false
+            }
+    ) {
+        // 頂部真・膠囊化 Discord 搜尋框（S4 明確送出 ＋ QA-40 實體 Enter 焦點防護）
         OutlinedTextField(
             value = fieldValue,
             onValueChange = { next ->
-                isAutocompleteDismissed = false
+                val prevText = fieldValue.text
+                val prevComposing = fieldValue.composition != null
+                val nextComposing = next.composition != null
                 fieldValue = next
-                val isComposing = next.composition != null
-                if (onQueryStateChange != null) {
-                    onQueryStateChange(next.text, isComposing)
-                } else if (!isComposing) {
-                    onQueryChange(next.text)
+                if (next.text != prevText || nextComposing != prevComposing) {
+                    isAutocompleteDismissed = false
+                    if (onQueryStateChange != null) {
+                        onQueryStateChange(next.text, nextComposing)
+                    } else if (!nextComposing) {
+                        onQueryChange(next.text)
+                    }
                 }
             },
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 8.dp)
                 .focusRequester(searchFocusRequester)
-                .onFocusChanged { isSearchFocused = it.isFocused },
+                .onFocusChanged { isSearchFocused = it.isFocused }
+                .onPreviewKeyEvent { keyEvent ->
+                    val isEnter = keyEvent.key == Key.Enter || keyEvent.key == Key.NumPadEnter
+                    if (!isEnter) return@onPreviewKeyEvent false
+                    // 中文／日韓文組字選字中，放行交給 IME 確認候選字
+                    if (isNonAsciiComposing(fieldValue)) return@onPreviewKeyEvent false
+                    when (keyEvent.type) {
+                        KeyEventType.KeyDown -> {
+                            val native = keyEvent.nativeKeyEvent
+                            if (!native.isCanceled && native.repeatCount == 0 && !hardwareEnterPendingUp) {
+                                hardwareEnterPendingUp = true
+                                lastKeySubmitNs = System.nanoTime()
+                                submitCurrentDraft(clearFocusNow = false)
+                            }
+                            true
+                        }
+                        KeyEventType.KeyUp -> {
+                            hardwareEnterPendingUp = false
+                            focusManager.clearFocus()
+                            true
+                        }
+                        else -> true
+                    }
+                },
             placeholder = { Text("搜尋內容、文字或活動", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+            leadingIcon = {
+                IconButton(onClick = { submitCurrentDraft(clearFocusNow = true) }) {
+                    Icon(Icons.Default.Search, contentDescription = "搜尋")
+                }
+            },
             trailingIcon = {
                 if (showingResults || fieldValue.text.isNotEmpty()) {
                     IconButton(onClick = {
                         fieldValue = TextFieldValue("")
                         isFilterDrawerExpanded = false
                         isAutocompleteDismissed = true
+                        hardwareEnterPendingUp = false
                         focusManager.clearFocus()
                         onClearSearch()
                     }) {
@@ -417,10 +516,13 @@ fun SearchScreen(
             shape = RoundedCornerShape(28.dp),
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
             keyboardActions = KeyboardActions(onSearch = {
-                isFilterDrawerExpanded = false
-                isAutocompleteDismissed = true
-                focusManager.clearFocus()
-                onSubmitSearch(fieldValue.text)
+                val recentHardwareSubmit = hardwareEnterPendingUp ||
+                    (System.nanoTime() - lastKeySubmitNs) < 350_000_000L
+                if (!recentHardwareSubmit) {
+                    lastKeySubmitNs = System.nanoTime()
+                    // 延遲清除焦點，避免同次實體 Enter 的 KeyUp 落到 TopAppBar 設定鈕
+                    submitCurrentDraft(clearFocusNow = false, deferClearFocus = true)
+                }
             })
         )
 
@@ -848,7 +950,10 @@ fun SearchScreen(
                         ) {
                             recentSearches.forEach { item ->
                                 AssistChip(
-                                    onClick = { onSubmitSearch(item.query) },
+                                    onClick = {
+                                        updateDraftText(item.query)
+                                        runCatching { searchFocusRequester.requestFocus() }
+                                    },
                                     label = { Text(item.query) }
                                 )
                             }
@@ -902,7 +1007,10 @@ fun SearchScreen(
                         ) {
                             OnboardingPolicy.readyContentExamples.forEach { example ->
                                 AssistChip(
-                                    onClick = { onSubmitSearch(example) },
+                                    onClick = {
+                                        updateDraftText(example)
+                                        runCatching { searchFocusRequester.requestFocus() }
+                                    },
                                     label = { Text(example) }
                                 )
                             }

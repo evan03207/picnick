@@ -50,6 +50,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -267,7 +268,9 @@ internal fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                 },
                 onOpenAppSettings = ::openAppSystemSettings,
                 onSelectSearchDebounceMs = vm::setSearchDebounceMs,
-                onClearConceptTextCache = vm::clearConceptTextCache
+                onClearConceptTextCache = vm::clearConceptTextCache,
+                onToggleSearchResultCache = vm::setEnableSearchResultCache,
+                onClearSearchResultCache = vm::clearSearchResultCache
             )
         }
     }
@@ -332,7 +335,10 @@ internal fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                 TopAppBar(
                     title = { Text("Picnick") },
                     actions = {
-                        IconButton(onClick = { showSettings = true }) {
+                        IconButton(
+                            onClick = { showSettings = true },
+                            modifier = Modifier.focusProperties { canFocus = false }
+                        ) {
                             Icon(Icons.Default.Tune, contentDescription = "離線索引與設定")
                         }
                     }
@@ -415,13 +421,13 @@ internal fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
     BackHandler(
         enabled = selectedPhotoId != null ||
             showSettings ||
-            (selectedTab == MainTab.SEARCH && searchState.filter.hasActiveConstraints) ||
+            (selectedTab == MainTab.SEARCH && (searchState.filter.hasActiveConstraints || searchState.draftQuery.isNotEmpty())) ||
             selectedTab != MainTab.SEARCH
     ) {
         when {
             selectedPhotoId != null -> closePhotoViewer()
             showSettings -> showSettings = false
-            selectedTab == MainTab.SEARCH && searchState.filter.hasActiveConstraints -> vm.clearSearch()
+            selectedTab == MainTab.SEARCH && (searchState.filter.hasActiveConstraints || searchState.draftQuery.isNotEmpty()) -> vm.clearSearch()
             selectedTab != MainTab.SEARCH -> selectedTab = MainTab.SEARCH
         }
     }
@@ -437,7 +443,10 @@ internal fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                 TopAppBar(
                     title = { Text("Picnick") },
                     actions = {
-                        IconButton(onClick = { showSettings = true }) {
+                        IconButton(
+                            onClick = { showSettings = true },
+                            modifier = Modifier.focusProperties { canFocus = false }
+                        ) {
                             Box(contentAlignment = Alignment.Center) {
                                 if (indexStats.totalCount > 0 && indexStats.indexedCount < indexStats.totalCount) {
                                     CircularProgressIndicator(

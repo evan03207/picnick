@@ -524,21 +524,22 @@ class SearchPlanAPlusTest {
         assertEquals(listOf(1L), vm.searchState.value.results.map { it.photo.mediaId })
         val callsBeforeDog = embedder.encodeCalls.get()
 
-        // 2. Type "狗" (debounced 380ms): old results immediately wiped during DEBOUNCING!
+        // 2. S4: Type "狗" edits draft only -> old results immediately wiped, stays IDLE with 0 inferences
         vm.updateQuery("狗")
-        assertEquals(SearchPhase.DEBOUNCING, vm.searchState.value.phase)
+        assertEquals(SearchPhase.IDLE, vm.searchState.value.phase)
+        assertEquals("狗", vm.searchState.value.draftQuery)
         assertTrue(vm.searchState.value.results.isEmpty())
         assertTrue(vm.searchState.value.inferredChips.isEmpty())
         assertTrue(vm.searchState.value.highlightTerms.isEmpty())
         assertNull(vm.searchState.value.preliminaryCount)
 
-        // Advance 200ms (still debouncing) -> no model inference triggered
-        testDispatcher.scheduler.advanceTimeBy(200L)
+        // Advance 500ms -> still IDLE, no model inference triggered until explicit submit
+        testDispatcher.scheduler.advanceTimeBy(500L)
         testDispatcher.scheduler.runCurrent()
         assertEquals(callsBeforeDog, embedder.encodeCalls.get())
-        assertEquals(SearchPhase.DEBOUNCING, vm.searchState.value.phase)
+        assertEquals(SearchPhase.IDLE, vm.searchState.value.phase)
 
-        // 3. Clear input before debounce completes -> immediately IDLE, 0 extra inferences
+        // 3. Clear input -> immediately IDLE, 0 extra inferences
         vm.updateQuery("")
         testDispatcher.scheduler.advanceTimeBy(500L)
         testDispatcher.scheduler.runCurrent()

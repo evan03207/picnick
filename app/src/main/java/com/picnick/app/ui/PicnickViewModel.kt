@@ -84,6 +84,7 @@ enum class SearchPhase {
 
 data class SearchUiState(
     val filter: SearchFilter = SearchFilter(),
+    val draftQuery: String = filter.query,
     val results: List<SearchResultItem> = emptyList(),
     val inferredChips: List<InferredChip> = emptyList(),
     val highlightTerms: List<String> = emptyList(),
@@ -208,9 +209,11 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
             container.preferences.preferences.collect { prefs ->
                 val prevLexicon = lastLexiconEnabled
                 container.visualConceptLexiconEnabled = prefs.enableVisualConceptLexicon
+                container.searchResultCacheEnabled = prefs.enableSearchResultCache
                 lastLexiconEnabled = prefs.enableVisualConceptLexicon
                 if (prevLexicon != null && prevLexicon != prefs.enableVisualConceptLexicon) {
                     container.embedder.notifyWhitelistEnvironmentChanged()
+                    container.searchEngine.clearResultCache()
                 }
                 _indexingPrefs.value = prefs
                 _prefsReady.value = true
@@ -299,6 +302,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
         if (level == MediaAccessLevel.NONE) {
             lastObservedAccessLevel = MediaAccessLevel.NONE
             lastQuickStartLimitEnqueued = 0
+            container.searchEngine.clearResultCache()
             val hasActiveSearch = _searchState.value.filter.hasActiveConstraints ||
                 _searchState.value.activeHeaderTitle != null ||
                 _searchState.value.results.isNotEmpty() ||
@@ -459,6 +463,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
         container.visualConceptLexiconEnabled = enabled
         lastLexiconEnabled = enabled
         container.embedder.notifyWhitelistEnvironmentChanged()
+        container.searchEngine.clearResultCache()
         viewModelScope.launch {
             container.preferences.setEnableVisualConceptLexicon(enabled)
         }
@@ -466,6 +471,20 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
         if (_searchState.value.filter.hasActiveConstraints) {
             triggerSearch(debounceMs = 0L)
         }
+    }
+
+    fun setEnableSearchResultCache(enabled: Boolean) {
+        container.searchResultCacheEnabled = enabled
+        if (!enabled) {
+            container.searchEngine.clearResultCache()
+        }
+        viewModelScope.launch {
+            container.preferences.setEnableSearchResultCache(enabled)
+        }
+    }
+
+    fun clearSearchResultCache() {
+        container.searchEngine.clearResultCache()
     }
 
     fun getSearchTelemetrySnapshot(): SearchTelemetrySnapshot = container.searchTelemetry.snapshot()
@@ -497,45 +516,52 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     private fun normalizeFilterForDedup(filter: SearchFilter): SearchFilter =
         filter.copy(query = filter.query.trim())
 
+    /**
+     * S4：僅編輯搜尋草稿，不觸發自動搜尋、文字推論、L1/L2 快取讀寫或歷史紀錄寫入。
+     * 草稿文字實際變動時立即取消在途請求並隔離舊結果／舊張數；純游標移動（文字未變）不清空畫面。
+     */
     fun updateQuery(query: String, isComposing: Boolean = false) {
-        if (isComposing) {
-            isImeComposing = true
-            val prevPhase = _searchState.value.phase
-            if (searchJob?.isActive == true && prevPhase != SearchPhase.IDLE && prevPhase != SearchPhase.CANCELLED) {
-                container.searchTelemetry.recordCancelled()
-            }
-            val seq = ++currentQuerySeq
-            searchJob?.cancel()
-            searchJob = null
-            stageTimerJob?.cancel()
-            stageTimerJob = null
-            lastRetryAction = null
-            inFlightLexiconEnabled = null
-            _searchState.update {
-                it.copy(
-                    filter = it.filter.copy(query = query, dismissedInferenceKeys = emptySet()),
-                    activeHeaderTitle = null,
-                    querySeq = seq,
-                    phase = SearchPhase.IDLE,
-                    results = emptyList(),
-                    inferredChips = emptyList(),
-                    highlightTerms = emptyList(),
-                    preliminaryCount = null,
-                    elapsedMs = 0L,
-                    errorMessage = null,
-                    isSearching = false
-                )
+        isImeComposing = isComposing
+        val cur = _searchState.value
+        val textChanged = query != cur.draftQuery
+        if (!textChanged) {
+            if (isComposing && (searchJob?.isActive == true || cur.results.isNotEmpty())) {
+                invalidateActiveSearchForDraftEdit(query)
             }
             return
         }
-        isImeComposing = false
+        invalidateActiveSearchForDraftEdit(query)
+    }
+
+    private fun invalidateActiveSearchForDraftEdit(newDraft: String) {
+        val prevPhase = _searchState.value.phase
+        if (searchJob?.isActive == true && prevPhase != SearchPhase.IDLE && prevPhase != SearchPhase.CANCELLED) {
+            container.searchTelemetry.recordCancelled()
+        }
+        val seq = ++currentQuerySeq
+        searchJob?.cancel()
+        searchJob = null
+        stageTimerJob?.cancel()
+        stageTimerJob = null
+        lastRetryAction = null
+        inFlightLexiconEnabled = null
         _searchState.update {
             it.copy(
-                filter = it.filter.copy(query = query, dismissedInferenceKeys = emptySet()),
-                activeHeaderTitle = null
+                draftQuery = newDraft,
+                filter = it.filter.copy(query = "", dismissedInferenceKeys = emptySet()),
+                activeHeaderTitle = null,
+                querySeq = seq,
+                phase = SearchPhase.IDLE,
+                results = emptyList(),
+                inferredChips = emptyList(),
+                highlightTerms = emptyList(),
+                preliminaryCount = null,
+                isAiInferencePath = false,
+                elapsedMs = 0L,
+                errorMessage = null,
+                isSearching = false
             )
         }
-        triggerSearch(debounceMs = currentDebounceMs())
     }
 
     fun dismissInferenceChip(key: String) {
@@ -559,6 +585,34 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
             query = trimmed,
             dismissedInferenceKeys = nextDismissed
         )
+        if (!candidateFilter.hasActiveConstraints) {
+            // 空白且無其他條件：不查詢、不寫歷史，回到乾淨初始狀態
+            val seq = ++currentQuerySeq
+            searchJob?.cancel()
+            searchJob = null
+            stageTimerJob?.cancel()
+            stageTimerJob = null
+            lastRetryAction = null
+            inFlightLexiconEnabled = null
+            _searchState.update {
+                it.copy(
+                    draftQuery = "",
+                    filter = candidateFilter,
+                    activeHeaderTitle = null,
+                    querySeq = seq,
+                    phase = SearchPhase.IDLE,
+                    results = emptyList(),
+                    inferredChips = emptyList(),
+                    highlightTerms = emptyList(),
+                    preliminaryCount = null,
+                    isAiInferencePath = false,
+                    elapsedMs = 0L,
+                    errorMessage = null,
+                    isSearching = false
+                )
+            }
+            return
+        }
         val isFormalInFlight = cur.phase == SearchPhase.SEARCHING_LIGHT ||
             cur.phase == SearchPhase.SEARCHING_HINT ||
             cur.phase == SearchPhase.PRELIMINARY_MATCHED ||
@@ -573,10 +627,8 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
         }
         _searchState.update {
             it.copy(
-                filter = it.filter.copy(
-                    query = trimmed,
-                    dismissedInferenceKeys = nextDismissed
-                ),
+                draftQuery = trimmed,
+                filter = candidateFilter,
                 activeHeaderTitle = null
             )
         }
@@ -663,12 +715,10 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun appendPrefixToken(prefix: String) {
-        val current = _searchState.value.filter.query
+        val current = _searchState.value.draftQuery
         val sep = if (current.isBlank() || current.endsWith(' ')) "" else " "
-        _searchState.update {
-            it.copy(filter = it.filter.copy(query = "$current$sep$prefix"))
-        }
-        triggerSearch(debounceMs = currentDebounceMs())
+        val nextDraft = "$current$sep$prefix"
+        invalidateActiveSearchForDraftEdit(nextDraft)
     }
 
     fun setCityFilter(city: String?) {
@@ -722,6 +772,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
                 bucketName = album.bucketFilter,
                 minSimilarity = if (container.embedder.config.version >= 2 && album.minSimilarity >= 0.095f) container.embedder.config.minSimilarity else album.minSimilarity
             ),
+            draftQuery = album.queryText,
             activeHeaderTitle = "智慧相簿：${album.title}"
         )
         triggerSearch(0L)
@@ -1115,6 +1166,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun clearRecentSearches() {
+        container.searchEngine.clearResultCache()
         viewModelScope.launch { container.recentSearchDao.clearAll() }
     }
 
@@ -1123,6 +1175,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     fun toggleFavorite(photo: PhotoEntity) {
         viewModelScope.launch {
             container.photoDao.setFavorite(photo.mediaId, !photo.isFavorite)
+            container.searchEngine.bumpIndexGeneration()
         }
     }
 
@@ -1138,6 +1191,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     fun removeDeletedPhotoFromIndex(mediaId: Long, onDone: () -> Unit) {
         viewModelScope.launch {
             container.photoDao.deleteById(mediaId)
+            container.searchEngine.clearResultCache()
             onDone()
         }
     }
@@ -1198,6 +1252,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
         conceptPrewarmJob = null
         prewarmToCancel?.cancel()
         container.embedder.clearPersistentConceptCache()
+        container.searchEngine.clearResultCache()
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { prewarmToCancel?.join() }
             container.embedder.unloadAllModels()
@@ -1210,6 +1265,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
         conceptPrewarmJob?.cancel()
         conceptPrewarmJob = null
         container.embedder.clearPersistentConceptCache()
+        container.searchEngine.clearResultCache()
     }
 
     fun setAutoUpdateKnowledgePacks(enabled: Boolean) {

@@ -16,6 +16,7 @@ enum class CacheHitLevel {
     NONE,
     MEMORY_LRU,
     DISK_CACHE,
+    L2_RESULT,
     MIXED
 }
 
@@ -85,6 +86,7 @@ class SearchSpanCollector {
     private val _isColdModel = AtomicBoolean(false)
     private val memoryCacheHits = AtomicInteger(0)
     private val diskCacheHits = AtomicInteger(0)
+    private val l2ResultHits = AtomicInteger(0)
 
     val textInferenceCount: Int get() = _textInferenceCount.get()
     val modelReloadCount: Int get() = _modelReloadCount.get()
@@ -142,7 +144,12 @@ class SearchSpanCollector {
         diskCacheHits.incrementAndGet()
     }
 
+    fun recordL2ResultHit() {
+        l2ResultHits.incrementAndGet()
+    }
+
     fun resolveCacheHitLevel(): CacheHitLevel {
+        if (l2ResultHits.get() > 0) return CacheHitLevel.L2_RESULT
         val mem = memoryCacheHits.get() > 0
         val disk = diskCacheHits.get() > 0
         return when {

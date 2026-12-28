@@ -331,11 +331,9 @@ class SearchPlanAPlusCriticProbeTest {
             photo(2L, ocr = "貓", city = "台南", sourceType = PhotoSourceType.CAMERA)
         )
 
-        vm.updateQuery("貓")
-        assertEquals(SearchPhase.DEBOUNCING, vm.searchState.value.phase)
-        assertTrue(vm.searchState.value.results.isEmpty())
-
-        testDispatcher.scheduler.advanceTimeBy(100L)
+        // S4: submit "貓" first, then rapidly toggle filters/scope/date -> never leaks stale results
+        vm.submitSearch("貓")
+        testDispatcher.scheduler.advanceTimeBy(50L)
         testDispatcher.scheduler.runCurrent()
         vm.toggleScreenshotsFilter()
         vm.setScope(SearchScope.TEXT)
@@ -491,19 +489,28 @@ class SearchPlanAPlusCriticProbeTest {
         seedPhotos(photo(1L, ocr = "貓"))
         val callsBefore = embedder.encodeCalls.get()
 
+        // S4: updateQuery edits draft only (0 inferences); submitting then cancelling cleanly cancels & retries
         vm.updateQuery("貓")
-        assertEquals(SearchPhase.DEBOUNCING, vm.searchState.value.phase)
+        assertEquals(SearchPhase.IDLE, vm.searchState.value.phase)
+        testDispatcher.scheduler.advanceTimeBy(1000L)
+        testDispatcher.scheduler.runCurrent()
+        assertEquals(callsBefore, embedder.encodeCalls.get())
+
+        val encodeGate = CompletableDeferred<Unit>()
+        embedder.onEncodeText = {
+            encodeGate.await()
+            floatArrayOf(1f, 0f, 0f, 0f)
+        }
+        vm.submitSearch("貓")
+        assertEquals(SearchPhase.SEARCHING_LIGHT, vm.searchState.value.phase)
 
         vm.cancelActiveSearch()
         assertEquals(SearchPhase.CANCELLED, vm.searchState.value.phase)
         assertFalse(vm.searchState.value.isSearching)
 
-        testDispatcher.scheduler.advanceTimeBy(1000L)
-        testDispatcher.scheduler.runCurrent()
-        assertEquals(SearchPhase.CANCELLED, vm.searchState.value.phase)
-        assertEquals(callsBefore, embedder.encodeCalls.get())
-
         // User can explicitly retry after cancellation
+        embedder.onEncodeText = null
+        encodeGate.complete(Unit)
         vm.retrySearch()
         awaitCondition { vm.searchState.value.phase == SearchPhase.COMPLETED }
         assertEquals(listOf(1L), vm.searchState.value.results.map { it.photo.mediaId })
@@ -636,20 +643,20 @@ class SearchPlanAPlusCriticProbeTest {
         vm.onAccessLevelObserved(MediaAccessLevel.PARTIAL, forceResync = true)
         awaitCondition { syncEntered.isCompleted }
 
-        // User starts typing a new query while resync is running -> enters 380ms DEBOUNCING
+        // S4: User edits draft while resync is running -> stays IDLE (uncommitted draft never smuggled!)
         vm.updateQuery("狗")
-        val debouncingSeq = vm.searchState.value.querySeq
-        assertEquals(SearchPhase.DEBOUNCING, vm.searchState.value.phase)
+        val draftSeq = vm.searchState.value.querySeq
+        assertEquals(SearchPhase.IDLE, vm.searchState.value.phase)
 
-        // Release sync -> must NOT cancel "狗"'s debounce or fire immediate inference!
+        // Release sync -> must NOT smuggle uncommitted draft "狗" or fire inference!
         syncRelease.complete(Unit)
         awaitCondition { ReflectionHelpers.getField<kotlinx.coroutines.Job?>(vm, "accessSyncJob")?.isCompleted == true }
         pauseSync.set(false)
-        testDispatcher.scheduler.advanceTimeBy(100L)
+        testDispatcher.scheduler.advanceTimeBy(500L)
         testDispatcher.scheduler.runCurrent()
 
-        assertEquals(SearchPhase.DEBOUNCING, vm.searchState.value.phase)
-        assertEquals(debouncingSeq, vm.searchState.value.querySeq)
+        assertEquals(SearchPhase.IDLE, vm.searchState.value.phase)
+        assertEquals(draftSeq, vm.searchState.value.querySeq)
         assertEquals(callsBefore, embedder.encodeCalls.get())
     }
 

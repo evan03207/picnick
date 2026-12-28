@@ -63,7 +63,9 @@ fun IndexSettingsSheet(
     onRequestMediaPermission: (() -> Unit)? = null,
     onOpenAppSettings: (() -> Unit)? = null,
     onSelectSearchDebounceMs: (Long) -> Unit = {},
-    onClearConceptTextCache: () -> Unit = {}
+    onClearConceptTextCache: () -> Unit = {},
+    onToggleSearchResultCache: (Boolean) -> Unit = {},
+    onClearSearchResultCache: () -> Unit = {}
 ) {
     val progress = if (stats.totalCount > 0) {
         stats.indexedCount.toFloat() / stats.totalCount.toFloat()
@@ -313,32 +315,33 @@ fun IndexSettingsSheet(
 
             HorizontalDivider()
 
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("搜尋輸入防抖延遲", style = MaterialTheme.typography.titleSmall)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("搜尋與快取設定", style = MaterialTheme.typography.titleSmall)
                 Text(
-                    "調整停止打字後觸發自動搜尋的等待時間（可隨時切回預設 380 ms）",
+                    "搜尋採「明確送出」模式：打字編輯草稿不自動觸發推論，按下搜尋鍵或 Enter 立即查詢。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                val debouncePresets = listOf(
-                    380L to "380 ms (預設)",
-                    250L to "250 ms",
-                    220L to "220 ms",
-                    200L to "200 ms",
-                    150L to "150 ms"
-                )
-                FlowRow(
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    debouncePresets.forEach { (ms, label) ->
-                        FilterChip(
-                            selected = prefs.searchDebounceMs == ms,
-                            onClick = { onSelectSearchDebounceMs(ms) },
-                            label = { Text(label) }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("搜尋結果記憶體快取（L2）", style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            "程序內有界快取（不寫入磁碟），重複查詢可快速複核後直接呈現",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+                    Switch(
+                        checked = prefs.enableSearchResultCache,
+                        onCheckedChange = onToggleSearchResultCache
+                    )
+                }
+                OutlinedButton(onClick = onClearSearchResultCache) {
+                    Text("清除搜尋結果快取")
                 }
             }
 

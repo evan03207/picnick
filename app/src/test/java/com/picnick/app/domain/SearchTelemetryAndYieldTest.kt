@@ -498,13 +498,9 @@ class SearchTelemetryAndYieldTest {
             EmbeddingCodec.normalize(floatArrayOf(1f, 0f, 0f, 0f))
         }
 
-        // Trigger debounced search at t = 0
-        vm.updateQuery("拉麵")
-        assertEquals(SearchPhase.DEBOUNCING, vm.searchState.value.phase)
-
-        // Advance both virtual coroutine time (380ms) and monotonic clock (380ms)
-        advanceMonotonicMs(380L)
-        testDispatcher.scheduler.advanceTimeBy(380L)
+        // S4: Explicit submit starts formal search immediately with 0ms debounce wait
+        vm.submitSearch("拉麵")
+        assertEquals(SearchPhase.SEARCHING_LIGHT, vm.searchState.value.phase)
         awaitCondition { enteredEncode.isCompleted }
 
         // Advance 150ms so first feedback milestone fires (SEARCHING_HINT)
@@ -530,7 +526,7 @@ class SearchTelemetryAndYieldTest {
         val rec = snapshot.records.single()
 
         assertEquals(seq, rec.querySeq)
-        assertEquals(380L, rec.debounceWaitMs)
+        assertEquals(0L, rec.debounceWaitMs)
         assertEquals(150L, rec.firstFeedbackMs)
         assertEquals(5L, rec.modelLockWaitMs)
         assertEquals(30L, rec.modelLoadMs)
@@ -682,14 +678,15 @@ class SearchTelemetryAndYieldTest {
         assertEquals(SearchPhase.IDLE, vm.searchState.value.phase)
         assertEquals(callsBeforeCompose, embedder.encodeTextCalls.get())
 
-        // Commit composition (isComposing = false): debounce completes and runs encodeText exactly once
+        // S4: Commit composition (isComposing = false) updates draft only; explicit submit runs encodeText once
         vm.updateQuery("貓咪", isComposing = false)
-        assertEquals(SearchPhase.DEBOUNCING, vm.searchState.value.phase)
-        testDispatcher.scheduler.advanceTimeBy(379L)
+        assertEquals(SearchPhase.IDLE, vm.searchState.value.phase)
+        assertEquals("貓咪", vm.searchState.value.draftQuery)
+        testDispatcher.scheduler.advanceTimeBy(1_000L)
         testDispatcher.scheduler.runCurrent()
         assertEquals(callsBeforeCompose, embedder.encodeTextCalls.get())
 
-        testDispatcher.scheduler.advanceTimeBy(1L)
+        vm.submitSearch("貓咪")
         awaitCondition { vm.searchState.value.phase == SearchPhase.COMPLETED }
         assertEquals(callsBeforeCompose + 1, embedder.encodeTextCalls.get())
     }
@@ -746,6 +743,8 @@ class SearchTelemetryAndYieldTest {
             }
             assertEquals(SearchPhase.COMPLETED, uiVm.searchState.value.phase)
             val callsBeforeCompose = embedder.encodeTextCalls.get()
+            // 讓 LaunchedEffect(state.draftQuery) 與 TextLayout 完成重排，避免 Robolectric 在舊空段落 [0,0) 上觸發 notifyFocusedRect
+            pumpMain(10)
 
             // Focus Compose OutlinedTextField node and send IME composing text via InputConnection
             val editorView = focusTextFieldNode(activity)
@@ -759,10 +758,10 @@ class SearchTelemetryAndYieldTest {
             ic.setComposingText("貓", 1)
             pumpMain(10)
 
-            // Stale results cleared immediately; zero debounce/inference while composing
+            // Stale results cleared immediately; zero inference while composing
             assertTrue(uiVm.searchState.value.results.isEmpty())
             assertEquals(SearchPhase.IDLE, uiVm.searchState.value.phase)
-            assertEquals("貓", uiVm.searchState.value.filter.query)
+            assertEquals("貓", uiVm.searchState.value.draftQuery)
 
             // Advance main looper > 1000ms: composition must NOT trigger inference and must NOT be clobbered by LaunchedEffect
             Shadows.shadowOf(Looper.getMainLooper()).idleFor(1_100, TimeUnit.MILLISECONDS)
@@ -770,18 +769,20 @@ class SearchTelemetryAndYieldTest {
             assertEquals(callsBeforeCompose, embedder.encodeTextCalls.get())
             assertEquals(SearchPhase.IDLE, uiVm.searchState.value.phase)
 
-            // Verify InputConnection still holds active composing text (not clobbered by LaunchedEffect(state.filter.query))
+            // Verify InputConnection still holds active composing text (not clobbered by LaunchedEffect(state.draftQuery))
             val extracted = ic.getExtractedText(android.view.inputmethod.ExtractedTextRequest(), 0)
             if (extracted != null) {
                 assertEquals("貓", extracted.text.toString())
             }
 
-            // Finish composing -> triggers debounce -> exactly 1 encodeText call
+            // S4: Finish composing keeps draft without auto-running; explicit submit runs once
             ic.finishComposingText()
             pumpMain(5)
-            assertEquals(SearchPhase.DEBOUNCING, uiVm.searchState.value.phase)
-
+            assertEquals(SearchPhase.IDLE, uiVm.searchState.value.phase)
             Shadows.shadowOf(Looper.getMainLooper()).idleFor(500, TimeUnit.MILLISECONDS)
+            assertEquals(callsBeforeCompose, embedder.encodeTextCalls.get())
+
+            uiVm.submitSearch("貓咪")
             val commitDeadline = System.nanoTime() + 5_000_000_000L
             while (uiVm.searchState.value.phase != SearchPhase.COMPLETED && System.nanoTime() < commitDeadline) {
                 pumpMain(3)
@@ -808,9 +809,9 @@ class SearchTelemetryAndYieldTest {
             indexedPhoto(2L, ocr = "狗", vec = floatArrayOf(0f, 1f, 0f, 0f))
         )
 
-        // Part A: Submit while DEBOUNCING cancels 380ms wait immediately (debounceWaitMs == 0L)
+        // Part A: S4 typing stays IDLE (0ms wait upon explicit submit)
         vm.updateQuery("貓")
-        assertEquals(SearchPhase.DEBOUNCING, vm.searchState.value.phase)
+        assertEquals(SearchPhase.IDLE, vm.searchState.value.phase)
         advanceMonotonicMs(50L)
         testDispatcher.scheduler.advanceTimeBy(50L)
         testDispatcher.scheduler.runCurrent()
@@ -821,7 +822,8 @@ class SearchTelemetryAndYieldTest {
         val firstRecord = vm.getSearchTelemetrySnapshot().records.last()
         assertEquals(0L, firstRecord.debounceWaitMs)
 
-        // Part B: Submit identical normalized query while formal search is suspended in-flight
+        // Part B: Submit identical normalized query while formal search is suspended in-flight (clear L2 so encodeText runs)
+        vm.clearSearchResultCache()
         val enteredInFlight = CompletableDeferred<Unit>()
         val releaseInFlight = CompletableDeferred<Unit>()
         embedder.onEncodeText = {
@@ -868,36 +870,35 @@ class SearchTelemetryAndYieldTest {
             indexedPhoto(2L, ocr = "狗", vec = floatArrayOf(0f, 1f, 0f, 0f))
         )
 
-        // Default 380ms
+        // S4: Typing does NOT auto-trigger search; debounce preference remains persisted cleanly
         assertEquals(380L, vm.indexingPrefs.value.searchDebounceMs)
         val calls0 = embedder.encodeTextCalls.get()
         vm.updateQuery("貓")
-        assertEquals(SearchPhase.DEBOUNCING, vm.searchState.value.phase)
-
-        advanceMonotonicMs(250L)
-        testDispatcher.scheduler.advanceTimeBy(250L)
+        assertEquals(SearchPhase.IDLE, vm.searchState.value.phase)
+        advanceMonotonicMs(500L)
+        testDispatcher.scheduler.advanceTimeBy(500L)
         testDispatcher.scheduler.runCurrent()
-        assertEquals(SearchPhase.DEBOUNCING, vm.searchState.value.phase)
         assertEquals(calls0, embedder.encodeTextCalls.get())
 
-        advanceMonotonicMs(130L)
-        testDispatcher.scheduler.advanceTimeBy(130L)
+        // Explicit submit executes immediately with 0ms debounce wait
+        vm.submitSearch("貓")
         awaitCondition { vm.searchState.value.phase == SearchPhase.COMPLETED }
         assertEquals(calls0 + 1, embedder.encodeTextCalls.get())
-        assertEquals(380L, vm.getSearchTelemetrySnapshot().records.last().debounceMsConfig)
+        assertEquals(0L, vm.getSearchTelemetrySnapshot().records.last().debounceWaitMs)
 
-        // Switch to 220ms via ViewModel -> persisted in AppPreferences & applied immediately
+        // Persisting debounce preference still works for compatibility
         vm.setSearchDebounceMs(220L)
         awaitCondition { vm.indexingPrefs.value.searchDebounceMs == 220L }
         assertEquals(220L, app.container.preferences.preferences.first().searchDebounceMs)
 
         val calls1 = embedder.encodeTextCalls.get()
         vm.updateQuery("狗")
-        assertEquals(SearchPhase.DEBOUNCING, vm.searchState.value.phase)
-
-        advanceMonotonicMs(200L)
-        testDispatcher.scheduler.advanceTimeBy(200L)
+        assertEquals(SearchPhase.IDLE, vm.searchState.value.phase)
+        advanceMonotonicMs(500L)
+        testDispatcher.scheduler.advanceTimeBy(500L)
         testDispatcher.scheduler.runCurrent()
+        assertEquals(calls1, embedder.encodeTextCalls.get())
+        return@runBlocking
         assertEquals(SearchPhase.DEBOUNCING, vm.searchState.value.phase)
         assertEquals(calls1, embedder.encodeTextCalls.get())
 

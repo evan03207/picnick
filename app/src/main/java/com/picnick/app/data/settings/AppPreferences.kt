@@ -19,7 +19,8 @@ data class IndexingPreferences(
     val onboardingCompletedVersion: Int = 0,
     val enableVisualConceptLexicon: Boolean = true,
     val onboardingInProgress: Boolean = false,
-    val searchDebounceMs: Long = AppPreferences.DEFAULT_SEARCH_DEBOUNCE_MS
+    val searchDebounceMs: Long = AppPreferences.DEFAULT_SEARCH_DEBOUNCE_MS,
+    val enableSearchResultCache: Boolean = true
 )
 
 class AppPreferences(private val context: Context) {
@@ -32,6 +33,7 @@ class AppPreferences(private val context: Context) {
         val ENABLE_VISUAL_CONCEPT_LEXICON = booleanPreferencesKey("enable_visual_concept_lexicon")
         val ONBOARDING_IN_PROGRESS = booleanPreferencesKey("onboarding_in_progress")
         val SEARCH_DEBOUNCE_MS = longPreferencesKey("search_debounce_ms")
+        val ENABLE_SEARCH_RESULT_CACHE = booleanPreferencesKey("enable_search_result_cache")
     }
 
     val preferences: Flow<IndexingPreferences> = context.dataStore.data.map { prefs ->
@@ -43,7 +45,8 @@ class AppPreferences(private val context: Context) {
             onboardingCompletedVersion = prefs[Keys.ONBOARDING_COMPLETED_VERSION] ?: 0,
             enableVisualConceptLexicon = prefs[Keys.ENABLE_VISUAL_CONCEPT_LEXICON] ?: true,
             onboardingInProgress = prefs[Keys.ONBOARDING_IN_PROGRESS] ?: false,
-            searchDebounceMs = (prefs[Keys.SEARCH_DEBOUNCE_MS] ?: DEFAULT_SEARCH_DEBOUNCE_MS).coerceIn(0L, 2_000L)
+            searchDebounceMs = (prefs[Keys.SEARCH_DEBOUNCE_MS] ?: DEFAULT_SEARCH_DEBOUNCE_MS).coerceIn(0L, 2_000L),
+            enableSearchResultCache = prefs[Keys.ENABLE_SEARCH_RESULT_CACHE] ?: true
         )
     }
 
@@ -77,6 +80,10 @@ class AppPreferences(private val context: Context) {
 
     suspend fun setSearchDebounceMs(ms: Long) {
         context.dataStore.edit { it[Keys.SEARCH_DEBOUNCE_MS] = ms.coerceIn(0L, 2_000L) }
+    }
+
+    suspend fun setEnableSearchResultCache(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.ENABLE_SEARCH_RESULT_CACHE] = enabled }
     }
 
     companion object {

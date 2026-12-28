@@ -13,6 +13,8 @@ import com.picnick.app.data.local.PhotoSearchRow
 import com.picnick.app.data.local.PhotoSourceType
 import com.picnick.app.data.local.PhotoVisibilityStamp
 import com.picnick.app.data.local.SmartAlbumEntity
+import com.picnick.app.data.local.VisibleIndexFingerprint
+import com.picnick.app.data.media.MediaAccessLevel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -126,8 +128,14 @@ class HybridSearchEngine @JvmOverloads constructor(
     private val knowledgePackManager: KnowledgePackManager,
     private val eventLabelDao: EventLabelDao,
     private val isVisualConceptLexiconEnabled: () -> Boolean = { true },
-    private val nanoTimeProvider: () -> Long = { SystemClock.elapsedRealtimeNanos() }
+    private val nanoTimeProvider: () -> Long = { SystemClock.elapsedRealtimeNanos() },
+    val searchResultCache: SearchResultCache = SearchResultCache(),
+    private val isSearchResultCacheEnabled: () -> Boolean = { true },
+    private val currentAccessLevel: () -> MediaAccessLevel = { MediaAccessLevel.FULL }
 ) {
+    internal var nowMillisProvider: () -> Long = { System.currentTimeMillis() }
+    internal var timeZoneIdProvider: () -> String = { TimeZone.getDefault().id }
+    internal val vectorScanCount = AtomicLong(0L)
     private class EmbeddingMatrix(
         val version: Int,
         val dim: Int,
@@ -164,7 +172,19 @@ class HybridSearchEngine @JvmOverloads constructor(
     fun invalidateEmbeddingCache() {
         cacheInvalidationCounter.incrementAndGet()
         cachedMatrix = null
+        searchResultCache.clear()
     }
+
+    fun clearResultCache() {
+        cacheInvalidationCounter.incrementAndGet()
+        searchResultCache.clear()
+    }
+
+    fun bumpIndexGeneration() {
+        cacheInvalidationCounter.incrementAndGet()
+    }
+
+    fun resultCacheStats(): SearchResultCacheStats = searchResultCache.stats()
 
     suspend fun prewarmEmbeddingCache() = withContext(Dispatchers.IO) {
         val version = embedder.config.version
@@ -354,9 +374,60 @@ class HybridSearchEngine @JvmOverloads constructor(
         val daoCityFilter = if (requiresKotlinCityFilter) null else sqlCityFilter
 
         val (fromMillis, toMillis) = effectiveTimeRange.toMillisRange(
+            nowMillis = nowMillisProvider(),
             customStart = effectiveStart,
             customEnd = effectiveEnd
         )
+
+        val l2Enabled = isSearchResultCacheEnabled()
+        val preAccessLevel = currentAccessLevel()
+        val preIndexGen = cacheInvalidationCounter.get()
+        val preDbFingerprint = if (l2Enabled) photoDao.getVisibleIndexFingerprint() else null
+        val preEventLabelsFp = if (l2Enabled) computeEventLabelsFingerprint(eventLabelDao.getAll()) else 0L
+        val l2Key = if (l2Enabled && preAccessLevel != MediaAccessLevel.NONE && preDbFingerprint != null) {
+            buildL2CacheKey(
+                filter = filter,
+                effectiveScope = effectiveScope,
+                effectiveScreenshots = effectiveScreenshots,
+                effectiveSourceType = effectiveSourceType,
+                effectiveWithText = effectiveWithText,
+                rawCityOrVenue = rawCityOrVenue,
+                effectiveBucket = effectiveBucket,
+                effectiveTimeRange = effectiveTimeRange,
+                effectiveStart = effectiveStart,
+                effectiveEnd = effectiveEnd,
+                indexGeneration = preIndexGen,
+                dbFingerprint = preDbFingerprint,
+                eventLabelsFingerprint = preEventLabelsFp,
+                accessLevel = preAccessLevel
+            )
+        } else {
+            null
+        }
+
+        if (l2Key != null) {
+            val cached = searchResultCache.get(l2Key)
+            if (cached != null) {
+                val verifyStartNs = nanoTimeProvider()
+                val rebuilt = rebuildFromL2Cache(cached)
+                collector?.addFinalVerificationNs(nanoTimeProvider() - verifyStartNs)
+                if (rebuilt != null &&
+                    currentAccessLevel() == preAccessLevel &&
+                    cacheInvalidationCounter.get() == preIndexGen &&
+                    photoDao.getVisibleIndexFingerprint() == preDbFingerprint
+                ) {
+                    onSearchPathResolved?.invoke(cached.isAiInferencePath)
+                    collector?.recordL2ResultHit()
+                    return@withContext SearchResponse(
+                        items = rebuilt,
+                        parsedQuery = cached.parsedQuery,
+                        highlightTerms = cached.highlightTerms
+                    )
+                } else {
+                    searchResultCache.recordRebuildFallback(l2Key)
+                }
+            }
+        }
 
         val rawCandidates: List<PhotoSearchRow> = photoDao.filterPhotosLite(
             onlyScreenshots = effectiveScreenshots,
@@ -651,6 +722,7 @@ class HybridSearchEngine @JvmOverloads constructor(
                         var maxSemantic = Float.NEGATIVE_INFINITY
                         var sumSim = 0.0
                         var sumSq = 0.0
+                        vectorScanCount.incrementAndGet()
 
                         for (photo in candidates) {
                             if (photo.embeddingVersion != cfg.version) continue
@@ -718,11 +790,156 @@ class HybridSearchEngine @JvmOverloads constructor(
         val results = verifyVisibleStamps(resultsRaw)
         collector?.addFinalVerificationNs(nanoTimeProvider() - verifyStartNs)
 
-        SearchResponse(
+        val response = SearchResponse(
             items = results,
             parsedQuery = parsed,
             highlightTerms = highlightTerms
         )
+        if (l2Key != null &&
+            isSearchResultCacheEnabled() &&
+            currentAccessLevel() == preAccessLevel &&
+            preAccessLevel != MediaAccessLevel.NONE &&
+            cacheInvalidationCounter.get() == preIndexGen &&
+            photoDao.getVisibleIndexFingerprint() == preDbFingerprint
+        ) {
+            val hits = results.map { item ->
+                CachedSearchHit(
+                    mediaId = item.photo.mediaId,
+                    mediaInstanceId = item.photo.mediaInstanceId,
+                    contentVersion = item.photo.contentVersion,
+                    score = item.score,
+                    matchReason = item.matchReason
+                )
+            }
+            val entry = CachedSearchEntry(
+                hits = hits,
+                parsedQuery = parsed,
+                highlightTerms = highlightTerms,
+                isAiInferencePath = !skipSemanticForPurePlace &&
+                    (effectiveScope == SearchScope.ALL || effectiveScope == SearchScope.CONTENT) &&
+                    embedder.isReady,
+                estimatedBytes = SearchResultCache.estimateBytes(hits, highlightTerms, parsed)
+            )
+            searchResultCache.put(l2Key, entry)
+        }
+
+        response
+    }
+
+    private fun computeEventLabelsFingerprint(labels: List<com.picnick.app.data.local.EventLabelEntity>): Long {
+        var h = 17L
+        for (l in labels) {
+            h = h * 31L + l.eventKey.hashCode()
+            h = h * 31L + l.customTitle.hashCode()
+            h = h * 31L + l.startMillis
+            h = h * 31L + l.endMillis
+        }
+        return h
+    }
+
+    private fun buildL2CacheKey(
+        filter: SearchFilter,
+        effectiveScope: SearchScope,
+        effectiveScreenshots: Boolean,
+        effectiveSourceType: PhotoSourceType?,
+        effectiveWithText: Boolean,
+        rawCityOrVenue: String?,
+        effectiveBucket: String?,
+        effectiveTimeRange: TimeRangeFilter,
+        effectiveStart: Long?,
+        effectiveEnd: Long?,
+        indexGeneration: Long,
+        dbFingerprint: VisibleIndexFingerprint,
+        eventLabelsFingerprint: Long,
+        accessLevel: MediaAccessLevel
+    ): SearchResultCacheKey {
+        val tzId = timeZoneIdProvider()
+        val (resolvedFrom, resolvedTo) = when (effectiveTimeRange) {
+            TimeRangeFilter.ALL -> null to null
+            TimeRangeFilter.CUSTOM -> effectiveStart to effectiveEnd
+            else -> {
+                val cal = Calendar.getInstance(TimeZone.getTimeZone(tzId)).apply {
+                    timeInMillis = nowMillisProvider()
+                }
+                val dayStamp = cal.get(Calendar.YEAR).toLong() * 1000L + cal.get(Calendar.DAY_OF_YEAR).toLong()
+                val rangeId = effectiveTimeRange.ordinal.toLong()
+                (rangeId * 1_000_000L + dayStamp) to dayStamp
+            }
+        }
+        val snap = knowledgePackManager.snapshot.value
+        val knowledgeStamp = buildString {
+            append("vc=").append(snap.visualConceptsVersion)
+            append("|v=").append(snap.venues.size)
+            append("|e=").append(snap.events.size)
+            append("|h=").append(snap.holidays.size)
+            if (snap.installedPackVersions.isNotEmpty()) {
+                snap.installedPackVersions.entries.sortedBy { it.key }.forEach { (k, v) ->
+                    append('|').append(k).append('=').append(v)
+                }
+            }
+        }
+        return SearchResultCacheKey(
+            rawQuery = filter.query.trim(),
+            scope = effectiveScope,
+            onlyScreenshots = effectiveScreenshots,
+            sourceTypeKey = effectiveSourceType?.key,
+            onlyWithText = effectiveWithText,
+            cityName = rawCityOrVenue?.trim(),
+            bucketName = effectiveBucket,
+            categoryKey = filter.categoryKey,
+            resolvedFromMillis = resolvedFrom,
+            resolvedToMillis = resolvedTo,
+            timeZoneId = tzId,
+            minSimilarity = maxOf(filter.minSimilarity, embedder.config.minSimilarity),
+            dismissedInferenceKeys = filter.dismissedInferenceKeys,
+            sortRuleVersion = SearchResultCache.SORT_RULE_VERSION,
+            algorithmVersion = SearchResultCache.ALGORITHM_VERSION,
+            modelReady = embedder.isReady,
+            modelVersion = embedder.config.version,
+            lexiconEnabled = isVisualConceptLexiconEnabled(),
+            knowledgeVersionStamp = knowledgeStamp,
+            indexGeneration = indexGeneration,
+            dbFingerprint = dbFingerprint,
+            eventLabelsFingerprint = eventLabelsFingerprint,
+            accessLevel = accessLevel
+        )
+    }
+
+    private suspend fun rebuildFromL2Cache(entry: CachedSearchEntry): List<SearchResultItem>? {
+        if (entry.hits.isEmpty()) return emptyList()
+        val rowMap = HashMap<Long, PhotoSearchRow>(entry.hits.size)
+        entry.hits.map { it.mediaId }.distinct().chunked(500).forEach { chunk ->
+            for (row in photoDao.getPhotoSearchRowsByIds(chunk)) {
+                rowMap[row.mediaId] = row
+            }
+        }
+        val rebuilt = ArrayList<SearchResultItem>(entry.hits.size)
+        val firstHighlight = entry.highlightTerms.firstOrNull()
+        for (hit in entry.hits) {
+            val row = rowMap[hit.mediaId] ?: return null
+            if (!row.isVisible ||
+                row.mediaInstanceId != hit.mediaInstanceId ||
+                row.contentVersion != hit.contentVersion
+            ) {
+                return null
+            }
+            val snippet = if (firstHighlight != null && row.ocrText.isNotBlank() &&
+                entry.highlightTerms.all { term -> row.ocrText.contains(term, ignoreCase = true) }
+            ) {
+                extractSnippet(row.ocrText, firstHighlight)
+            } else {
+                ""
+            }
+            rebuilt.add(
+                SearchResultItem(
+                    photo = row.toLightPhotoEntity(),
+                    score = hit.score,
+                    matchReason = hit.matchReason,
+                    matchedSnippet = snippet
+                )
+            )
+        }
+        return rebuilt
     }
 
     private suspend fun countVerifiedScored(

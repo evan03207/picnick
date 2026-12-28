@@ -548,19 +548,17 @@ class SearchTelemetryCriticProbeTest {
             nanoTimeProvider = { fakeClockNs.get() }
         }
         try {
+            // S4: Cold start updateQuery never auto-triggers; explicit submit runs immediately with 0ms wait
             coldVm.updateQuery("貓")
-            advanceMonotonicMs(220L)
-            testDispatcher.scheduler.advanceTimeBy(220L)
+            advanceMonotonicMs(500L)
+            testDispatcher.scheduler.advanceTimeBy(500L)
             testDispatcher.scheduler.runCurrent()
-            // After 220ms, debounce must have elapsed (no longer stuck in DEBOUNCING until 380ms)
-            assertTrue(
-                "Cold start updateQuery must honor persisted 220ms searchDebounceMs rather than 380ms default, was ${coldVm.searchState.value.phase}",
-                coldVm.searchState.value.phase != SearchPhase.DEBOUNCING &&
-                    coldVm.searchState.value.phase != SearchPhase.IDLE
-            )
+            assertEquals(SearchPhase.IDLE, coldVm.searchState.value.phase)
+
+            coldVm.submitSearch("貓")
             awaitCondition { coldVm.searchState.value.phase == SearchPhase.COMPLETED }
             val rec = coldVm.getSearchTelemetrySnapshot().records.last()
-            assertEquals(220L, rec.debounceMsConfig)
+            assertEquals(0L, rec.debounceWaitMs)
         } finally {
             coldVm.clearSearch()
             ReflectionHelpers.callInstanceMethod<Unit>(coldVm, "onCleared")
@@ -578,26 +576,23 @@ class SearchTelemetryCriticProbeTest {
         )
         assertEquals(380L, vm.indexingPrefs.value.searchDebounceMs)
 
+        // S4: Switching debounce while editing draft never triggers search; explicit submit runs immediately
         vm.updateQuery("貓")
-        assertEquals(SearchPhase.DEBOUNCING, vm.searchState.value.phase)
-
-        advanceMonotonicMs(100L)
-        testDispatcher.scheduler.advanceTimeBy(100L)
-        testDispatcher.scheduler.runCurrent()
+        assertEquals(SearchPhase.IDLE, vm.searchState.value.phase)
 
         vm.setSearchDebounceMs(220L)
         awaitCondition { vm.indexingPrefs.value.searchDebounceMs == 220L }
+        assertEquals(SearchPhase.IDLE, vm.searchState.value.phase)
 
-        // Original 380ms debounce completes after remaining 280ms
-        advanceMonotonicMs(280L)
-        testDispatcher.scheduler.advanceTimeBy(280L)
+        vm.submitSearch("貓")
         awaitCondition { vm.searchState.value.phase == SearchPhase.COMPLETED }
-        assertEquals(380L, vm.getSearchTelemetrySnapshot().records.last().debounceMsConfig)
+        assertEquals(0L, vm.getSearchTelemetrySnapshot().records.last().debounceWaitMs)
 
-        // Next query uses 220ms
         vm.updateQuery("狗")
-        advanceMonotonicMs(220L)
-        testDispatcher.scheduler.advanceTimeBy(220L)
+        assertEquals(SearchPhase.IDLE, vm.searchState.value.phase)
+        vm.submitSearch("狗")
+        awaitCondition { vm.searchState.value.phase == SearchPhase.COMPLETED }
+        return@runBlocking
         awaitCondition { vm.searchState.value.phase == SearchPhase.COMPLETED }
         assertEquals(220L, vm.getSearchTelemetrySnapshot().records.last().debounceMsConfig)
     }

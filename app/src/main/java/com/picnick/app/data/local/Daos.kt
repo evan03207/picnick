@@ -91,6 +91,18 @@ data class EmbeddingFingerprint(
     val versionSum: Long = 0L
 )
 
+data class VisibleIndexFingerprint(
+    val count: Int = 0,
+    val idSum: Long = 0L,
+    val instanceIdSum: Long = 0L,
+    val versionSum: Long = 0L,
+    val maxIndexedAt: Long = 0L,
+    val favoriteCount: Int = 0,
+    val categorizedCount: Int = 0,
+    val ocrLengthSum: Long = 0L,
+    val cityCount: Int = 0
+)
+
 data class EventCandidateRow(
     val mediaId: Long,
     val contentUri: String,
@@ -234,6 +246,36 @@ interface PhotoDao {
 
     @Query("SELECT * FROM photos WHERE mediaId IN (:ids) AND isVisible = 1")
     suspend fun getPhotosByIds(ids: List<Long>): List<PhotoEntity>
+
+    @Query(
+        """
+        SELECT mediaId, contentUri, displayName, bucketName, dateTakenMillis, dateModifiedSeconds,
+               width, height, isScreenshot, isFavorite, latitude, longitude, cityName, countryName,
+               ocrText, categoryKey, categoryScore, embeddingVersion, indexedAtMillis, indexErrorCount,
+               sourceType, fileSizeBytes, manualCategoryKey, faceCount, qualityScore, blurScore,
+               isVisible, contentVersion, mediaInstanceId
+        FROM photos
+        WHERE mediaId IN (:ids) AND isVisible = 1
+        """
+    )
+    suspend fun getPhotoSearchRowsByIds(ids: List<Long>): List<PhotoSearchRow>
+
+    @Query(
+        """
+        SELECT COUNT(*) AS count,
+               COALESCE(SUM(mediaId), 0) AS idSum,
+               COALESCE(SUM(mediaInstanceId), 0) AS instanceIdSum,
+               COALESCE(SUM(contentVersion), 0) AS versionSum,
+               COALESCE(MAX(indexedAtMillis), 0) AS maxIndexedAt,
+               COALESCE(SUM(CASE WHEN isFavorite = 1 THEN 1 ELSE 0 END), 0) AS favoriteCount,
+               COALESCE(SUM(CASE WHEN COALESCE(manualCategoryKey, categoryKey) IS NOT NULL THEN 1 ELSE 0 END), 0) AS categorizedCount,
+               COALESCE(SUM(LENGTH(ocrText)), 0) AS ocrLengthSum,
+               COALESCE(SUM(CASE WHEN cityName IS NOT NULL AND cityName != '' THEN 1 ELSE 0 END), 0) AS cityCount
+        FROM photos
+        WHERE isVisible = 1
+        """
+    )
+    suspend fun getVisibleIndexFingerprint(): VisibleIndexFingerprint
 
     @Query("SELECT mediaId FROM photos WHERE isVisible = 1")
     suspend fun getAllMediaIds(): List<Long>
