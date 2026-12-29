@@ -12,3 +12,45 @@
 *.keystore
 *.onnx
 *.tflite
+
+# Local tooling and private project notes
+/.claude/
+/.codex/
+/.agents/
+/AI_REVIEW.md
+/QA_HANDOFF.md
+/PRODUCT_ROADMAP.md
+/docs/COMPETITOR_ANALYSIS.md
+/AndroidLab/
+
+# Local SDK, IDE and build output
+.kotlin/
+**/build/
+**/local.properties
+/app/release/
+/dist/
+*.apk
+*.aab
+*.apks
+*.hprof
+*.log
+__pycache__/
+*.pyc
+Thumbs.db
+
+# Signing, credentials and device state
+.env
+.env.*
+!.env.example
+key.properties
+keystore.properties
+signing.properties
+*.p12
+*.pfx
+*.pem
+*.key
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
