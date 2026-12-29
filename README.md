@@ -1,20 +1,54 @@
 # Picnick
 
-**Picnick** 是一款**完全離線優先**的 Android 智慧相簿 App，專注於解決「記得照片內容或畫面上的文字，但忘了哪天拍的」的找圖痛點。
+Picnick 是以本機搜尋為主的 Android 相簿。可以用截圖裡的文字、照片內容、日期或地點找圖，也能把常用條件存成智慧相簿。
 
-## v1 MVP 核心功能
-- **端側語意搜尋**：支援中英文自然語言描述找圖（以端側多模態圖文模型產生本機向量，不需上傳雲端）。
-- **圖內文字搜尋（OCR）**：離線辨識截圖、收據、白板、菜單、路牌上的中英文文字，並透過 SQLite FTS5 即時檢索。
-- **預設主題分類 ＋ 動態智慧相簿**：利用圖文向量 zero-shot 自動分類，並可儲存自訂查詢條件成為動態智慧相簿。
-- **複合篩選（內容 × 脈絡）**：支援依截圖／含文字／時間區間／離線城市地名篩選。
-- **混合背景索引排程**：首啟前景優先索引最近 500 張照片，其餘在充電與閒置時由 WorkManager 背景補齊，提供進度追蹤與暫停控制。
-- **輕量 3 分頁介面**：搜尋、相簿、時間軸，含全螢幕檢視、收藏、分享、刪除與複製 OCR 文字。
+## 開始使用
 
-## 技術架構
-- **語言與 UI**：Kotlin + Jetpack Compose + Material 3
-- **端側 AI**：ONNX Runtime Mobile（首啟下載模型，支援 NNAPI/GPU）+ ML Kit Text Recognition v2（中英離線）
-- **資料儲存**：Room + SQLite FTS5 + 本機向量檢索（float16 / cosine similarity）
-- **背景工作**：WorkManager + Foreground Service
+1. 在 Android 10 以上的裝置或模擬器安裝 App，選擇允許讀取的照片。第一次試用建議先準備一小批測試照片。
+2. 開啟設定查看索引進度。尚未完成索引的照片可能不會出現在搜尋結果中。
+3. 在搜尋頁輸入關鍵字，例如收據上的店名，按搜尋送出。可以再依日期、資料夾或截圖等條件縮小範圍。
+4. 要用「海邊的狗」這類畫面描述找圖，請在設定下載語意搜尋模型，並等待照片的語意索引建立。
 
-## 建置需求
-- Android Studio / JDK 17+ / Android SDK (compileSdk 35, minSdk 29)
+## 資料與網路
+
+文字辨識、圖文向量計算與搜尋都在裝置上執行。照片索引包含辨識出的文字及其他可能敏感的資訊，請勿將索引、私人照片或未遮蔽的記錄附在問題回報中。
+
+- 語意搜尋使用 SigLIP 2。視覺模型、文字模型和分詞資料由 App 從 Hugging Face 下載，原始碼倉庫不含模型權重。
+- 台灣活動、節日及場館的種子資料隨 App 提供。知識包更新從 GitHub 下載。
+- 此版本在背景索引或重解析地點時，可能把照片的經緯度交給 Android 系統的 Geocoder 查詢地名。服務是否連網取決於裝置。需要嚴格離線時，請先斷網並使用不含位置資訊的測試照片。
+
+## 從原始碼建置
+
+使用 JDK 17、Android SDK Platform 35 和專案內的 Gradle Wrapper。以 Android Studio 開啟專案根目錄，或將 `ANDROID_HOME` 設為本機 SDK 路徑。第一次建置需要連網取得 Gradle 和相依套件。
+
+**Windows PowerShell**
+
+```powershell
+.\gradlew.bat :app:assembleDebug
+.\gradlew.bat :app:testDebugUnitTest
+```
+
+**macOS 或 Linux**
+
+```sh
+sh ./gradlew :app:assembleDebug
+sh ./gradlew :app:testDebugUnitTest
+```
+
+測試用 APK 位於 `app/build/outputs/apk/debug/app-debug.apk`。可從 Android Studio 選擇模擬器執行。Debug APK 僅供開發測試，正式發行需另行簽署。
+
+## 參與開發
+
+| 路徑 | 用途 |
+| --- | --- |
+| [app/src/main/java/com/picnick/app](app/src/main/java/com/picnick/app) | Kotlin 原始碼。畫面在 `ui`，搜尋邏輯在 `domain`，模型與索引在 `ai`、`indexing` |
+| [app/src/main/assets/knowledge_seed](app/src/main/assets/knowledge_seed) | 隨 App 打包的初始資料 |
+| [app/src/test](app/src/test) | 單元測試與 Robolectric 介面測試 |
+| [app/schemas](app/schemas) | Room 資料庫版本與遷移測試所需結構 |
+| [knowledge_packs](knowledge_packs) | App 讀取的更新清單與來源資料 |
+
+請從最新的 `main` 開分支，每次提交集中處理一件事。修改行為時附上回歸測試，調整資料庫時保留舊版結構並測試升級。提交前執行上方兩個指令，並用 `git diff --cached` 確認只包含預期檔案。
+
+修改知識包時，用 Python 3.12 執行 `python scripts/build_knowledge_packs.py`，核對輸出的版本、檔案網址和 SHA-256 是否與 [更新清單](knowledge_packs/manifest.json) 一致。產物位於 `dist/knowledge/`，不需要提交。一般 App 建置不需要 Python。
+
+送出 Pull Request 時，請說明修改原因、測試結果和仍待確認的項目。回報問題時請附版本或提交編號、裝置型號、Android 版本、重現步驟與預期結果。
