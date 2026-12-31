@@ -1,11 +1,16 @@
 package com.picnick.app.ui.screens
 
+import android.content.Context
+import android.content.SharedPreferences
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
@@ -28,6 +33,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -46,12 +52,14 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Category
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.ImageSearch
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Screenshot
 import androidx.compose.material.icons.filled.Search
@@ -65,8 +73,6 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.InputChip
-import androidx.compose.material3.InputChipDefaults
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -75,20 +81,28 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -103,6 +117,8 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
@@ -129,16 +145,25 @@ import com.picnick.app.data.local.PhotoSourceType
 import com.picnick.app.data.local.RecentSearchEntity
 import com.picnick.app.data.local.SmartAlbumEntity
 import com.picnick.app.data.local.SourceCount
+import com.picnick.app.data.media.SourceAppClassifier
+import com.picnick.app.domain.InferredChip
 import com.picnick.app.domain.QueryIntentDetector
 import com.picnick.app.domain.SearchFilter
 import com.picnick.app.domain.SearchResultItem
 import com.picnick.app.domain.SearchScope
+import com.picnick.app.domain.SearchStage
 import com.picnick.app.domain.SuggestedTag
 import com.picnick.app.domain.TimeRangeFilter
+import com.picnick.app.ui.PlaceHintState
+import com.picnick.app.ui.PlaceResolveBatch
 import com.picnick.app.ui.SearchPhase
+import com.picnick.app.ui.SearchResultSnapshot
 import com.picnick.app.ui.SearchUiState
+import com.picnick.app.ui.toResultSnapshot
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import java.text.SimpleDateFormat
@@ -206,23 +231,47 @@ fun SearchScreen(
     onRetrySearch: () -> Unit = {},
     onQueryStateChange: ((String, Boolean) -> Unit)? = null,
     onFirstThumbVisible: ((Long) -> Unit)? = null,
-    onFirstScreenComplete: ((Long) -> Unit)? = null
+    onFirstScreenComplete: ((Long) -> Unit)? = null,
+    placeHint: PlaceHintState = PlaceHintState.Hidden,
+    onResolvePlaceBatch: (PlaceResolveBatch) -> Unit = {},
+    onSnoozePlaceHint: (PlaceResolveBatch) -> Unit = {},
+    onConfirmOldPlacesHandled: () -> Unit = {},
+    onPlaceHintDismissed: () -> Unit = {},
+    onOpenDuplicatePhotos: (() -> Unit)? = null,
+    onOpenSimilarPhotos: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val scope = rememberCoroutineScope()
     val searchFocusRequester = remember { FocusRequester() }
+    val idleFocusRequester = remember { FocusRequester() }
     var showDatePicker by remember { mutableStateOf(false) }
     var pendingRemoveToken by remember { mutableStateOf<ActivePrefixToken?>(null) }
-    var showSaveDialog by remember { mutableStateOf(false) }
+    // 條件一變（改草稿、清除、撤權）就作廢開啟中的儲存對話框，避免存到不同的條件
+    var showSaveDialog by remember(state.filter) { mutableStateOf(false) }
     var albumTitleInput by remember { mutableStateOf("") }
     var isSearchFocused by remember { mutableStateOf(false) }
     var isFilterDrawerExpanded by remember { mutableStateOf(false) }
     var isAutocompleteDismissed by remember { mutableStateOf(false) }
+    var activeScanOverlay by remember { mutableStateOf<String?>(null) }
+    var precisePlaceHintDismissed by remember(context) {
+        mutableStateOf(PlacePrecisionHintPrefs.isDismissed(context))
+    }
+    // 設定頁重新開啟提醒時，本畫面仍在底下組合中，須跟著更新
+    DisposableEffect(context) {
+        val stopObserving = PlacePrecisionHintPrefs.observe(context) { precisePlaceHintDismissed = it }
+        onDispose { stopObserving() }
+    }
+    // 使用者按下當時看到的那批；同意窗開著時新增的照片不會進入這批
+    var placeConsentBatch by remember { mutableStateOf<PlaceResolveBatch?>(null) }
+    LaunchedEffect(placeHint) {
+        if (placeHint !is PlaceHintState.Visible) placeConsentBatch = null
+    }
     // QA-40：攔截實體鍵盤 Enter / NumpadEnter（Down + Up），在 KeyUp 消費前絕不釋放焦點，避免 KeyUp 落到 TopAppBar 設定鈕
     var hardwareEnterPendingUp by remember { mutableStateOf(false) }
     var lastKeySubmitNs by remember { mutableLongStateOf(0L) }
+    var lastSubmittedText by remember { mutableStateOf<String?>(null) }
 
     // 判斷是否處於非 ASCII（例如中文注音／倉頡／日韓文）組字選字中；純英文拼字底線（Gboard composing）不阻擋 Enter 送出
     fun isNonAsciiComposing(v: TextFieldValue): Boolean {
@@ -238,7 +287,10 @@ fun SearchScreen(
     var fieldValue by remember {
         mutableStateOf(TextFieldValue(state.draftQuery, TextRange(state.draftQuery.length)))
     }
+    // 組合完成到 effect 執行之間使用者可能又輸入了字；此時這次的草稿已過期，不可蓋回輸入框
+    val draftAtCompose = fieldValue.text
     LaunchedEffect(state.draftQuery) {
+        if (fieldValue.text != draftAtCompose) return@LaunchedEffect
         if (fieldValue.composition == null && state.draftQuery != fieldValue.text) {
             fieldValue = TextFieldValue(state.draftQuery, TextRange(state.draftQuery.length))
         }
@@ -254,21 +306,34 @@ fun SearchScreen(
         }
     }
 
+    fun releaseSearchFocus() {
+        keyboardController?.hide()
+        // 將焦點轉移至無互動的靜默焦點節點，避免 Android View.clearFocus() 觸發 rootViewRequestFocus()
+        // 把焦點彈回 TopAppBar 設定鈕或重新聚焦輸入框而重啟 IME
+        val moved = runCatching { idleFocusRequester.requestFocus() }.isSuccess
+        if (!moved) {
+            runCatching { focusManager.clearFocus() }
+        }
+    }
+
     fun submitCurrentDraft(clearFocusNow: Boolean = true, deferClearFocus: Boolean = false) {
+        val trimmed = fieldValue.text.trim()
+        lastSubmittedText = trimmed
+        lastKeySubmitNs = System.nanoTime()
+        fieldValue = TextFieldValue(trimmed, TextRange(trimmed.length))
         isFilterDrawerExpanded = false
         isAutocompleteDismissed = true
         keyboardController?.hide()
         if (clearFocusNow && !deferClearFocus) {
-            focusManager.clearFocus()
+            releaseSearchFocus()
         } else if (deferClearFocus) {
             scope.launch {
                 delay(60L)
-                if (!hardwareEnterPendingUp) {
-                    focusManager.clearFocus()
-                }
+                hardwareEnterPendingUp = false
+                releaseSearchFocus()
             }
         }
-        onSubmitSearch(fieldValue.text)
+        onSubmitSearch(trimmed)
     }
 
     fun removeTokenFromField(token: ActivePrefixToken?) {
@@ -425,12 +490,55 @@ fun SearchScreen(
             state.inferredChips.isNotEmpty()
     }
 
+    val activeFilterCount = remember(state.filter, state.inferredChips) {
+        countActiveSearchFilters(state.filter, state.inferredChips)
+    }
+
     val showAutocompleteDrawer = activePrefix != null &&
         autocompleteOptions.isNotEmpty() &&
         isSearchFocused &&
         !isAutocompleteDismissed
-    val showingResults = state.filter.hasActiveConstraints || state.activeHeaderTitle != null
+    // 編輯草稿時沿用上次完成的結果；僅供瀏覽，儲存相簿與縮小結果等操作仍只看目前狀態
+    val retained = state.retained?.takeIf { state.phase == SearchPhase.IDLE }
+    val displayed = retained ?: state.toResultSnapshot()
+    val showingResults = state.filter.hasActiveConstraints || state.activeHeaderTitle != null || retained != null
+    val showSearchSpinner = shouldShowActiveSearchSpinner(state)
+    val collapseSecondaryFilters = shouldCollapseSecondaryFilterBar(
+        showingResults = showingResults,
+        showAutocompleteDrawer = showAutocompleteDrawer
+    )
+    val fontScale = LocalDensity.current.fontScale
+    val singleLineResultsControls = shouldUseSingleLineResultsControlBar(fontScale)
+    val countSummaryText = retained?.let { formatRetainedResultsLabel(it) }
+        ?: state.activeHeaderTitle?.let { "$it（${state.results.size} 張）" }
+        ?: "找到 ${state.results.size} 張照片"
+    val canSaveSmartAlbum = state.phase == SearchPhase.COMPLETED &&
+        state.filter.hasActiveConstraints &&
+        state.activeHeaderTitle == null
+    val openSaveSmartAlbum: () -> Unit = {
+        albumTitleInput = state.filter.query.ifBlank {
+            listOfNotNull(
+                state.filter.cityName?.let { PlaceNameLocalizer.toChineseLabel(it).ifBlank { it } },
+                state.filter.bucketName,
+                activeSourceType?.label,
+                if (state.filter.onlyWithText) "含文字" else null
+            ).joinToString(" ")
+        }
+        showSaveDialog = true
+    }
 
+    val refineChips = remember(state.phase, state.results, state.filter, state.inferredChips, state.activeHeaderTitle) {
+        if (state.phase == SearchPhase.COMPLETED &&
+            state.results.size > 15 &&
+            state.activeHeaderTitle == null
+        ) {
+            buildRefineSuggestions(state.results, state.filter, state.inferredChips)
+        } else {
+            emptyList()
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -440,13 +548,20 @@ fun SearchScreen(
                     val recentSubmit = (System.nanoTime() - lastKeySubmitNs) < 350_000_000L
                     if (hardwareEnterPendingUp || recentSubmit) {
                         hardwareEnterPendingUp = false
-                        focusManager.clearFocus()
+                        releaseSearchFocus()
                         return@onPreviewKeyEvent true
                     }
                 }
                 false
             }
     ) {
+        // 靜默焦點承接節點：接收送出／收鍵盤後的焦點，防止焦點回退到 TopAppBar 或反彈回輸入框
+        Box(
+            modifier = Modifier
+                .size(0.dp)
+                .focusRequester(idleFocusRequester)
+                .focusable()
+        )
         // 頂部真・膠囊化 Discord 搜尋框（S4 明確送出 ＋ QA-40 實體 Enter 焦點防護）
         OutlinedTextField(
             value = fieldValue,
@@ -454,8 +569,18 @@ fun SearchScreen(
                 val prevText = fieldValue.text
                 val prevComposing = fieldValue.composition != null
                 val nextComposing = next.composition != null
+                val postSubmitSameTextBounce = lastSubmittedText != null &&
+                    next.text.trim() == lastSubmittedText &&
+                    (System.nanoTime() - lastKeySubmitNs) < 350_000_000L
+                if (postSubmitSameTextBounce) {
+                    fieldValue = next.copy(composition = null)
+                    return@OutlinedTextField
+                }
                 fieldValue = next
                 if (next.text != prevText || nextComposing != prevComposing) {
+                    if (next.text != prevText) {
+                        lastSubmittedText = null
+                    }
                     isAutocompleteDismissed = false
                     if (onQueryStateChange != null) {
                         onQueryStateChange(next.text, nextComposing)
@@ -466,7 +591,12 @@ fun SearchScreen(
             },
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp)
+                .padding(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = if (showingResults) 0.dp else 6.dp,
+                    bottom = if (showingResults) 0.dp else 6.dp
+                )
                 .focusRequester(searchFocusRequester)
                 .onFocusChanged { isSearchFocused = it.isFocused }
                 .onPreviewKeyEvent { keyEvent ->
@@ -479,14 +609,13 @@ fun SearchScreen(
                             val native = keyEvent.nativeKeyEvent
                             if (!native.isCanceled && native.repeatCount == 0 && !hardwareEnterPendingUp) {
                                 hardwareEnterPendingUp = true
-                                lastKeySubmitNs = System.nanoTime()
-                                submitCurrentDraft(clearFocusNow = false)
+                                submitCurrentDraft(clearFocusNow = false, deferClearFocus = true)
                             }
                             true
                         }
                         KeyEventType.KeyUp -> {
                             hardwareEnterPendingUp = false
-                            focusManager.clearFocus()
+                            releaseSearchFocus()
                             true
                         }
                         else -> true
@@ -499,16 +628,30 @@ fun SearchScreen(
                 }
             },
             trailingIcon = {
-                if (showingResults || fieldValue.text.isNotEmpty()) {
-                    IconButton(onClick = {
-                        fieldValue = TextFieldValue("")
-                        isFilterDrawerExpanded = false
-                        isAutocompleteDismissed = true
-                        hardwareEnterPendingUp = false
-                        focusManager.clearFocus()
-                        onClearSearch()
-                    }) {
-                        Icon(Icons.Default.Clear, contentDescription = "清除搜尋")
+                val showClear = showingResults || fieldValue.text.isNotEmpty()
+                if (showSearchSpinner || showClear) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(end = if (showClear) 0.dp else 12.dp)
+                    ) {
+                        if (showSearchSpinner) {
+                            SearchInlineSpinner(
+                                modifier = Modifier
+                                    .padding(start = 8.dp, end = if (showClear) 2.dp else 0.dp)
+                            )
+                        }
+                        if (showClear) {
+                            IconButton(onClick = {
+                                fieldValue = TextFieldValue("")
+                                isFilterDrawerExpanded = false
+                                isAutocompleteDismissed = true
+                                hardwareEnterPendingUp = false
+                                releaseSearchFocus()
+                                onClearSearch()
+                            }) {
+                                Icon(Icons.Default.Clear, contentDescription = "清除搜尋")
+                            }
+                        }
                     }
                 }
             },
@@ -526,36 +669,104 @@ fun SearchScreen(
             })
         )
 
-        // 單一真相來源：已套用條件膠囊列（FlowRow，點 × 立即移除單一條件）
-        if (hasFilterCapsules) {
-            FlowRow(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
+        // 智慧關鍵字推薦標籤列（偵測「截圖」、地點、資料夾、年份等，已套用或已推斷的條件不重複推薦）
+        // 偵測在背景執行緒進行；結果綁定查詢與篩選，兩者都相符時才顯示或可點。
+        // 索引期間只有張數變動時，重新偵測完成前沿用仍有來源的舊標籤，不清空重現
+        val suggestionInput = remember(fieldValue.text, state.filter, cityCounts, venues, buckets, sourceCounts) {
+            SuggestionInput(
+                rawQuery = fieldValue.text,
+                filter = state.filter,
+                cityCounts = cityCounts,
+                venues = venues,
+                buckets = buckets,
+                sourceCounts = sourceCounts
+            )
+        }
+        val latestSuggestionInput by rememberUpdatedState(suggestionInput)
+        var suggestionSnapshot by remember { mutableStateOf<SuggestionSnapshot?>(null) }
+        LaunchedEffect(Unit) {
+            // 逐一收集：同時最多一個偵測，連續按鍵時略過中間輸入、直接處理最新輸入
+            snapshotFlow { latestSuggestionInput }.collect { input ->
+                suggestionSnapshot = computeSuggestionSnapshot(input)
+            }
+        }
+        val suggestedTags = remember(suggestionSnapshot, suggestionInput, state.inferredChips) {
+            filterDuplicateSuggestedTags(
+                tags = suggestionSnapshot?.tagsFor(suggestionInput).orEmpty(),
+                filter = state.filter,
+                inferredChips = state.inferredChips
+            )
+        }
+        val showSuggestedTagsRow = shouldShowSuggestedTagsRow(
+            filteredTags = suggestedTags,
+            showingResults = showingResults,
+            isSearchFocused = isSearchFocused,
+            draftQuery = fieldValue.text,
+            submittedQuery = state.filter.query
+        )
+        // 新結果未到前僅保留舊列高度（不顯示舊標籤），避免每按一鍵版面上下跳動
+        var suggestedTagsRowHeightPx by remember { mutableStateOf(0) }
+        val reserveSuggestedTagsRow = !showSuggestedTagsRow &&
+            fieldValue.text.isNotBlank() &&
+            suggestionSnapshot?.isFor(suggestionInput) == false &&
+            shouldShowSuggestedTagsRow(
+                filteredTags = filterDuplicateSuggestedTags(
+                    tags = suggestionSnapshot?.tags.orEmpty(),
+                    filter = state.filter,
+                    inferredChips = state.inferredChips
+                ),
+                showingResults = showingResults,
+                isSearchFocused = isSearchFocused,
+                draftQuery = fieldValue.text,
+                submittedQuery = state.filter.query
+            )
+
+        // 結果態合併精簡控制列：單行橫捲（大字體自動改 FlowRow 換行），合併張數、篩選數／展開、可移除條件與存智慧相簿入口
+        if (collapseSecondaryFilters) {
+            val renderResultsControls: @Composable () -> Unit = {
+                if (state.phase == SearchPhase.COMPLETED || retained != null) {
+                    Text(
+                        text = countSummaryText,
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .padding(vertical = 4.dp)
+                            .semantics { liveRegion = LiveRegionMode.Polite }
+                    )
+                }
+                CompactFilterToggleChip(
+                    label = formatFilterToggleLabel(activeFilterCount, isFilterDrawerExpanded),
+                    selected = isFilterDrawerExpanded || activeFilterCount > 0,
+                    onClick = {
+                        val nextExpanded = !isFilterDrawerExpanded
+                        isFilterDrawerExpanded = nextExpanded
+                        if (nextExpanded) {
+                            keyboardController?.hide()
+                        }
+                    }
+                )
                 state.filter.cityName?.let { city ->
                     val displayCity = PlaceNameLocalizer.toChineseLabel(city).ifBlank { city }
-                    AppliedFilterCapsule(
+                    CompactAppliedFilterCapsule(
                         label = "📍 $displayCity",
                         onRemove = { onSelectCity(null) }
                     )
                 }
                 state.filter.bucketName?.let { bucket ->
-                    AppliedFilterCapsule(
+                    CompactAppliedFilterCapsule(
                         label = "📁 $bucket",
                         onRemove = { onSelectBucket(null) }
                     )
                 }
                 if (state.filter.timeRange != TimeRangeFilter.ALL) {
-                    AppliedFilterCapsule(
+                    CompactAppliedFilterCapsule(
                         label = "📅 $timeLabel",
                         onRemove = { onSelectTimeRange(TimeRangeFilter.ALL) }
                     )
                 }
                 if (state.filter.scope != SearchScope.ALL) {
-                    AppliedFilterCapsule(
+                    CompactAppliedFilterCapsule(
                         label = "🎯 ${state.filter.scope.label}",
                         onRemove = { onSelectScope(SearchScope.ALL) }
                     )
@@ -566,68 +777,146 @@ fun SearchScreen(
                         PhotoSourceType.DOWNLOADED -> "⬇"
                         PhotoSourceType.SCREENSHOT -> "🖼"
                     }
-                    AppliedFilterCapsule(
-                        label = "$prefix ${src.label}",
+                    val appSuffix = state.filter.sourceApp?.let { raw ->
+                        val label = if (raw == SourceAppClassifier.UNKNOWN_APP_FILTER) {
+                            SourceAppClassifier.UNKNOWN_LABEL
+                        } else {
+                            raw
+                        }
+                        " · $label"
+                    }.orEmpty()
+                    CompactAppliedFilterCapsule(
+                        label = "$prefix ${src.label}$appSuffix",
                         onRemove = { onSelectSourceType(null) }
                     )
                 }
                 if (state.filter.onlyWithText) {
-                    AppliedFilterCapsule(
+                    CompactAppliedFilterCapsule(
                         label = "📝 含文字",
                         onRemove = onToggleWithText
                     )
                 }
                 state.filter.categoryKey?.let { catKey ->
-                    AppliedFilterCapsule(
+                    CompactAppliedFilterCapsule(
                         label = "🏷 ${DefaultCategories.displayNameFor(catKey)}",
                         onRemove = onClearSearch
                     )
                 }
                 state.inferredChips.forEach { chip ->
-                    InputChip(
-                        selected = true,
-                        onClick = { onDismissInference(chip.key) },
-                        label = { Text(chip.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Default.AutoAwesome,
-                                contentDescription = null,
-                                modifier = Modifier.size(14.dp)
-                            )
-                        },
-                        trailingIcon = {
-                            Icon(
-                                imageVector = Icons.Default.Clear,
-                                contentDescription = "取消推斷",
-                                modifier = Modifier.size(14.dp)
-                            )
-                        },
-                        colors = InputChipDefaults.inputChipColors(
-                            selectedContainerColor = MaterialTheme.colorScheme.tertiaryContainer,
-                            selectedLabelColor = MaterialTheme.colorScheme.onTertiaryContainer,
-                            selectedLeadingIconColor = MaterialTheme.colorScheme.onTertiaryContainer,
-                            selectedTrailingIconColor = MaterialTheme.colorScheme.onTertiaryContainer
-                        )
+                    CompactInferredChip(
+                        label = chip.label,
+                        onDismiss = { onDismissInference(chip.key) }
+                    )
+                }
+                if (canSaveSmartAlbum) {
+                    CompactSaveSmartAlbumAction(onClick = openSaveSmartAlbum)
+                }
+            }
+
+            if (singleLineResultsControls) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 12.dp, vertical = ResultsControlBarVerticalPadding),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    renderResultsControls()
+                }
+            } else {
+                FlowRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = ResultsControlBarVerticalPadding),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    renderResultsControls()
+                }
+            }
+        } else if (hasFilterCapsules) {
+            // 非結果態（例如自動補全開啟時）維持單一真相來源的已套用條件膠囊列
+            FlowRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                state.filter.cityName?.let { city ->
+                    val displayCity = PlaceNameLocalizer.toChineseLabel(city).ifBlank { city }
+                    CompactAppliedFilterCapsule(
+                        label = "📍 $displayCity",
+                        onRemove = { onSelectCity(null) }
+                    )
+                }
+                state.filter.bucketName?.let { bucket ->
+                    CompactAppliedFilterCapsule(
+                        label = "📁 $bucket",
+                        onRemove = { onSelectBucket(null) }
+                    )
+                }
+                if (state.filter.timeRange != TimeRangeFilter.ALL) {
+                    CompactAppliedFilterCapsule(
+                        label = "📅 $timeLabel",
+                        onRemove = { onSelectTimeRange(TimeRangeFilter.ALL) }
+                    )
+                }
+                if (state.filter.scope != SearchScope.ALL) {
+                    CompactAppliedFilterCapsule(
+                        label = "🎯 ${state.filter.scope.label}",
+                        onRemove = { onSelectScope(SearchScope.ALL) }
+                    )
+                }
+                activeSourceType?.let { src ->
+                    val prefix = when (src) {
+                        PhotoSourceType.CAMERA -> "📷"
+                        PhotoSourceType.DOWNLOADED -> "⬇"
+                        PhotoSourceType.SCREENSHOT -> "🖼"
+                    }
+                    val appSuffix = state.filter.sourceApp?.let { raw ->
+                        val label = if (raw == SourceAppClassifier.UNKNOWN_APP_FILTER) {
+                            SourceAppClassifier.UNKNOWN_LABEL
+                        } else {
+                            raw
+                        }
+                        " · $label"
+                    }.orEmpty()
+                    CompactAppliedFilterCapsule(
+                        label = "$prefix ${src.label}$appSuffix",
+                        onRemove = { onSelectSourceType(null) }
+                    )
+                }
+                if (state.filter.onlyWithText) {
+                    CompactAppliedFilterCapsule(
+                        label = "📝 含文字",
+                        onRemove = onToggleWithText
+                    )
+                }
+                state.filter.categoryKey?.let { catKey ->
+                    CompactAppliedFilterCapsule(
+                        label = "🏷 ${DefaultCategories.displayNameFor(catKey)}",
+                        onRemove = onClearSearch
+                    )
+                }
+                state.inferredChips.forEach { chip ->
+                    CompactInferredChip(
+                        label = chip.label,
+                        onDismiss = { onDismissInference(chip.key) }
                     )
                 }
             }
         }
 
-        // 智慧關鍵字推薦標籤列（偵測「截圖」、地點、資料夾、年份等，一鍵轉成結構化篩選）
-        val suggestedTags = remember(fieldValue.text, state.filter, cityCounts, venues, buckets, sourceCounts) {
-            QueryIntentDetector.detect(
-                rawQuery = fieldValue.text,
-                currentFilter = state.filter,
-                cityCounts = cityCounts,
-                venues = venues,
-                buckets = buckets,
-                sourceCounts = sourceCounts
-            )
+        if (reserveSuggestedTagsRow) {
+            Spacer(Modifier.height(with(LocalDensity.current) { suggestedTagsRowHeightPx.toDp() }))
         }
-        if (suggestedTags.isNotEmpty()) {
+        if (showSuggestedTagsRow) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .onSizeChanged { suggestedTagsRowHeightPx = it.height }
                     .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp, vertical = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -639,60 +928,65 @@ fun SearchScreen(
                     color = MaterialTheme.colorScheme.primary
                 )
                 suggestedTags.forEach { tag ->
-                    val tagIcon = when (tag) {
-                        is SuggestedTag.Source -> when (tag.sourceType) {
-                            PhotoSourceType.CAMERA -> Icons.Default.PhotoCamera
-                            PhotoSourceType.DOWNLOADED -> Icons.Default.Download
-                            PhotoSourceType.SCREENSHOT -> Icons.Default.Screenshot
+                    // 以條件為身分：前面的標籤被撤下時，按到一半的點擊不會落到遞補上來的另一個條件
+                    androidx.compose.runtime.key(tag.key) {
+                        val tagIcon = when (tag) {
+                            is SuggestedTag.Source -> when (tag.sourceType) {
+                                PhotoSourceType.CAMERA -> Icons.Default.PhotoCamera
+                                PhotoSourceType.DOWNLOADED -> Icons.Default.Download
+                                PhotoSourceType.SCREENSHOT -> Icons.Default.Screenshot
+                            }
+                            is SuggestedTag.WithText -> Icons.Default.TextFields
+                            is SuggestedTag.Location -> Icons.Default.LocationOn
+                            is SuggestedTag.Bucket -> Icons.Default.Folder
+                            is SuggestedTag.TimePreset, is SuggestedTag.TimeYear -> Icons.Default.DateRange
                         }
-                        is SuggestedTag.WithText -> Icons.Default.TextFields
-                        is SuggestedTag.Location -> Icons.Default.LocationOn
-                        is SuggestedTag.Bucket -> Icons.Default.Folder
-                        is SuggestedTag.TimePreset, is SuggestedTag.TimeYear -> Icons.Default.DateRange
+                        FilterChip(
+                            selected = false,
+                            onClick = {
+                                // 文字已變但畫面尚未重組時，忽略對過期標籤的點擊
+                                if (fieldValue.text != suggestionInput.rawQuery) return@FilterChip
+                                val remaining = QueryIntentDetector.stripMatchedTerm(fieldValue.text, tag.matchedTerm)
+                                fieldValue = TextFieldValue(remaining, TextRange(remaining.length))
+                                onQueryChange(remaining)
+                                when (tag) {
+                                    is SuggestedTag.Source -> onSelectSourceType(tag.sourceType)
+                                    is SuggestedTag.WithText -> if (!state.filter.onlyWithText) onToggleWithText()
+                                    is SuggestedTag.Location -> onSelectCity(tag.placeName)
+                                    is SuggestedTag.Bucket -> onSelectBucket(tag.bucketName)
+                                    is SuggestedTag.TimePreset -> onSelectTimeRange(tag.range)
+                                    is SuggestedTag.TimeYear -> onSelectCustomDateRange(tag.startMillis, tag.endMillis)
+                                }
+                                if (remaining.isBlank()) {
+                                    isFilterDrawerExpanded = false
+                                    isAutocompleteDismissed = true
+                                    releaseSearchFocus()
+                                }
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = tagIcon,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = tag.label,
+                                    maxLines = 1,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        )
                     }
-                    FilterChip(
-                        selected = false,
-                        onClick = {
-                            val remaining = QueryIntentDetector.stripMatchedTerm(fieldValue.text, tag.matchedTerm)
-                            fieldValue = TextFieldValue(remaining, TextRange(remaining.length))
-                            onQueryChange(remaining)
-                            when (tag) {
-                                is SuggestedTag.Source -> onSelectSourceType(tag.sourceType)
-                                is SuggestedTag.WithText -> if (!state.filter.onlyWithText) onToggleWithText()
-                                is SuggestedTag.Location -> onSelectCity(tag.placeName)
-                                is SuggestedTag.Bucket -> onSelectBucket(tag.bucketName)
-                                is SuggestedTag.TimePreset -> onSelectTimeRange(tag.range)
-                                is SuggestedTag.TimeYear -> onSelectCustomDateRange(tag.startMillis, tag.endMillis)
-                            }
-                            if (remaining.isBlank()) {
-                                isFilterDrawerExpanded = false
-                                isAutocompleteDismissed = true
-                                focusManager.clearFocus()
-                            }
-                        },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = tagIcon,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                                tint = MaterialTheme.colorScheme.primary
-                            )
-                        },
-                        label = {
-                            Text(
-                                text = tag.label,
-                                maxLines = 1,
-                                color = MaterialTheme.colorScheme.primary,
-                                fontWeight = FontWeight.Medium
-                            )
-                        }
-                    )
                 }
             }
         }
 
-        // 輕量「＋篩選」捷徑列（含明確「篩選清單 ▾ / 收起篩選 ▴」開關，不自動撐開佔據畫面）
-        if (!showAutocompleteDrawer) {
+        // 輕量「＋篩選」捷徑列：僅在探索／尚未套用結果態顯示，結果態已收合至上方精簡篩選控制列
+        if (!showAutocompleteDrawer && !collapseSecondaryFilters) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -707,7 +1001,13 @@ fun SearchScreen(
                     onClick = { isFilterDrawerExpanded = !isFilterDrawerExpanded },
                     label = {
                         Text(
-                            text = if (isFilterDrawerExpanded) "收起篩選 ▴" else "篩選清單 ▾",
+                            text = if (isFilterDrawerExpanded) {
+                                formatFilterToggleLabel(activeFilterCount, expanded = true)
+                            } else if (activeFilterCount > 0) {
+                                formatFilterToggleLabel(activeFilterCount, expanded = false)
+                            } else {
+                                "篩選清單 ▾"
+                            },
                             maxLines = 1
                         )
                     }
@@ -867,7 +1167,7 @@ fun SearchScreen(
             }
         }
 
-        // 僅在使用者主動點擊「篩選清單 ▾」時才展開精簡單行篩選列表
+        // 僅在使用者主動點擊展開篩選時才顯示所有篩選條件與縮小建議（支援大字捲動）
         AnimatedVisibility(visible = isFilterDrawerExpanded && !showAutocompleteDrawer) {
             Surface(
                 shape = RoundedCornerShape(16.dp),
@@ -876,8 +1176,13 @@ fun SearchScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .heightIn(max = 320.dp)
             ) {
-                Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                Column(
+                    modifier = Modifier
+                        .verticalScroll(rememberScrollState())
+                        .padding(vertical = 4.dp)
+                ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -921,6 +1226,62 @@ fun SearchScreen(
                     }
                     CompactFilterDrawerRow(Icons.AutoMirrored.Filled.Input, "類型", "實拍、下載、截圖、含文字") {
                         insertPrefixAndFocus("類型:")
+                    }
+                    HorizontalDivider(modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp))
+                    CompactFilterDrawerRow(Icons.Default.ContentCopy, "重複照片", "前往比對檔案相同或疑似重複的照片") {
+                        isFilterDrawerExpanded = false
+                        releaseSearchFocus()
+                        if (onOpenDuplicatePhotos != null) {
+                            onOpenDuplicatePhotos()
+                        } else {
+                            activeScanOverlay = "duplicates"
+                        }
+                    }
+                    CompactFilterDrawerRow(Icons.Default.PhotoLibrary, "相似照片", "前往尋找連拍或畫面相似的照片") {
+                        isFilterDrawerExpanded = false
+                        releaseSearchFocus()
+                        if (onOpenSimilarPhotos != null) {
+                            onOpenSimilarPhotos()
+                        } else {
+                            activeScanOverlay = "similar"
+                        }
+                    }
+                    if (refineChips.isNotEmpty()) {
+                        HorizontalDivider(modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp))
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "縮小目前結果",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                refineChips.forEach { suggestion ->
+                                    CompactRefineChip(
+                                        label = suggestion.label,
+                                        onClick = {
+                                            isFilterDrawerExpanded = false
+                                            when (suggestion) {
+                                                is RefineSuggestion.WithText -> onToggleWithText()
+                                                is RefineSuggestion.Screenshots -> onSelectSourceType(PhotoSourceType.SCREENSHOT)
+                                                is RefineSuggestion.City -> onSelectCity(suggestion.name)
+                                                is RefineSuggestion.YearMonth -> {
+                                                    val (s, e) = monthBounds(suggestion.year, suggestion.month)
+                                                    onSelectCustomDateRange(s, e)
+                                                }
+                                            }
+                                        }
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1044,44 +1405,39 @@ fun SearchScreen(
                 }
             }
         } else {
-            when (state.phase) {
+            // 保留的結果與剛完成的結果共用同一個網格，改草稿時捲動位置才不會重置
+            val contentPhase = if (retained != null) SearchPhase.COMPLETED else state.phase
+            when (contentPhase) {
                 SearchPhase.IDLE,
-                SearchPhase.DEBOUNCING,
+                SearchPhase.DEBOUNCING -> {
+                    // 防抖與閒置期間保持靜默，不出舊圖、不閃進度條或「找到 0 張照片」
+                }
+
                 SearchPhase.SEARCHING_LIGHT -> {
-                    // <150ms 與防抖期間保持靜默，不出舊圖、不閃進度條或「找到 0 張照片」
+                    val immediatePreliminaryText = resolveImmediatePreliminaryFeedbackText(state)
+                    if (immediatePreliminaryText != null) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 24.dp, vertical = 32.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = immediatePreliminaryText,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                            )
+                        }
+                    }
                 }
 
                 SearchPhase.SEARCHING_HINT,
                 SearchPhase.PRELIMINARY_MATCHED,
                 SearchPhase.SEARCHING_SLOW -> {
-                    val stageText = when (state.phase) {
-                        SearchPhase.SEARCHING_HINT ->
-                            if (state.isAiInferencePath) "正在比對相關畫面…" else "正在尋找照片…"
-                        SearchPhase.PRELIMINARY_MATCHED -> {
-                            val count = state.preliminaryCount ?: 0
-                            if (count > 0) {
-                                if (state.isAiInferencePath) {
-                                    "已找到 $count 張照片，正在比對更多相關畫面…"
-                                } else {
-                                    "已找到 $count 張照片，正在整理結果…"
-                                }
-                            } else {
-                                if (state.isAiInferencePath) "正在比對相關畫面…" else "正在尋找照片…"
-                            }
-                        }
-                        SearchPhase.SEARCHING_SLOW -> {
-                            val count = state.preliminaryCount ?: 0
-                            when {
-                                count > 0 && state.isAiInferencePath ->
-                                    "已找到 $count 張照片，正在比對更多相關畫面…"
-                                count > 0 ->
-                                    "已找到 $count 張照片，正在整理結果…"
-                                state.isAiInferencePath -> "正在比對相關畫面…"
-                                else -> "正在尋找照片…"
-                            }
-                        }
-                        else -> ""
-                    }
+                    val stageText = resolveSearchWaitText(state)
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -1157,83 +1513,47 @@ fun SearchScreen(
                 }
 
                 SearchPhase.COMPLETED -> {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = state.activeHeaderTitle?.let { "$it（${state.results.size} 張）" }
-                                ?: "找到 ${state.results.size} 張照片",
-                            style = MaterialTheme.typography.labelLarge,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                    if (!collapseSecondaryFilters) {
+                        Row(
                             modifier = Modifier
-                                .weight(1f)
-                                .semantics { liveRegion = LiveRegionMode.Polite }
-                        )
-                        if (state.filter.hasActiveConstraints && state.activeHeaderTitle == null) {
-                            TextButton(
-                                onClick = {
-                                    albumTitleInput = state.filter.query.ifBlank {
-                                        listOfNotNull(
-                                            state.filter.cityName?.let { PlaceNameLocalizer.toChineseLabel(it).ifBlank { it } },
-                                            state.filter.bucketName,
-                                            activeSourceType?.label,
-                                            if (state.filter.onlyWithText) "含文字" else null
-                                        ).joinToString(" ")
-                                    }
-                                    showSaveDialog = true
-                                }
-                            ) {
-                                Icon(Icons.Default.BookmarkAdd, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("存為智慧相簿")
-                            }
-                        }
-                    }
-
-                    if (state.results.size > 15 && state.activeHeaderTitle == null) {
-                        val refineChips = remember(state.results, state.filter) {
-                            buildRefineSuggestions(state.results, state.filter)
-                        }
-                        if (refineChips.isNotEmpty()) {
-                            Row(
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 2.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = countSummaryText,
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState())
-                                    .padding(horizontal = 16.dp, vertical = 2.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "縮小：",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                refineChips.forEach { suggestion ->
-                                    AssistChip(
-                                        onClick = {
-                                            when (suggestion) {
-                                                is RefineSuggestion.WithText -> onToggleWithText()
-                                                is RefineSuggestion.Screenshots -> onSelectSourceType(PhotoSourceType.SCREENSHOT)
-                                                is RefineSuggestion.City -> onSelectCity(suggestion.name)
-                                                is RefineSuggestion.YearMonth -> {
-                                                    val (s, e) = monthBounds(suggestion.year, suggestion.month)
-                                                    onSelectCustomDateRange(s, e)
-                                                }
-                                            }
-                                        },
-                                        label = { Text(suggestion.label) }
-                                    )
-                                }
+                                    .weight(1f)
+                                    .semantics { liveRegion = LiveRegionMode.Polite }
+                            )
+                            if (canSaveSmartAlbum) {
+                                CompactSaveSmartAlbumAction(onClick = openSaveSmartAlbum)
                             }
                         }
                     }
 
-                    if (state.results.isEmpty()) {
+                    if (placeHint is PlaceHintState.Visible &&
+                        shouldShowPrecisePlaceHint(state, precisePlaceHintDismissed)
+                    ) {
+                        PrecisePlaceHintBanner(
+                            hint = placeHint,
+                            onResolve = { placeConsentBatch = placeHint.batch },
+                            onSnooze = { onSnoozePlaceHint(placeHint.batch) },
+                            onConfirmOldHandled = onConfirmOldPlacesHandled,
+                            onOpenSettings = onOpenSettings,
+                            onDismissPermanently = {
+                                PlacePrecisionHintPrefs.dismissPermanently(context)
+                                precisePlaceHintDismissed = true
+                                onPlaceHintDismissed()
+                            }
+                        )
+                    }
+
+                    if (displayed.results.isEmpty()) {
                         val emptyMessage = when {
                             indexStats.totalCount == 0 -> "目前沒有可顯示的已授權照片"
                             indexStats.indexedCount < indexStats.totalCount ->
@@ -1248,12 +1568,12 @@ fun SearchScreen(
                         }
                     } else {
                         val resultGridState = rememberLazyGridState()
-                        val orderedIds = remember(state.results) { state.results.map { it.photo.mediaId } }
+                        val orderedIds = remember(displayed.results) { displayed.results.map { it.photo.mediaId } }
                         var reportedFirstThumbSeq by remember { mutableStateOf(-1L) }
                         var reportedFirstScreenSeq by remember { mutableStateOf(-1L) }
-                        val loadedThumbIdsForSeq = remember(state.querySeq) { HashSet<Long>() }
-                        LaunchedEffect(state.filter, state.activeHeaderTitle) {
-                            if (state.results.isNotEmpty()) {
+                        val loadedThumbIdsForSeq = remember(displayed.querySeq) { HashSet<Long>() }
+                        LaunchedEffect(displayed.querySeq, displayed.filter, displayed.activeHeaderTitle) {
+                            if (displayed.results.isNotEmpty()) {
                                 resultGridState.scrollToItem(0)
                             }
                         }
@@ -1267,12 +1587,12 @@ fun SearchScreen(
                         LazyVerticalGrid(
                             state = resultGridState,
                             columns = GridCells.Fixed(3),
-                            contentPadding = PaddingValues(4.dp),
+                            contentPadding = PaddingValues(start = 4.dp, end = 4.dp, top = 0.dp, bottom = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(3.dp),
                             verticalArrangement = Arrangement.spacedBy(3.dp),
                             modifier = Modifier.fillMaxSize()
                         ) {
-                            items(state.results, key = { it.photo.mediaId }) { item ->
+                            items(displayed.results, key = { it.photo.mediaId }) { item ->
                                 val thumbReq = remember(
                                     item.photo.mediaId,
                                     item.photo.mediaInstanceId,
@@ -1310,22 +1630,22 @@ fun SearchScreen(
                                         contentDescription = item.photo.displayName,
                                         contentScale = ContentScale.Crop,
                                         onSuccess = {
-                                            if (reportedFirstThumbSeq != state.querySeq) {
-                                                reportedFirstThumbSeq = state.querySeq
-                                                onFirstThumbVisible?.invoke(state.querySeq)
+                                            if (reportedFirstThumbSeq != displayed.querySeq) {
+                                                reportedFirstThumbSeq = displayed.querySeq
+                                                onFirstThumbVisible?.invoke(displayed.querySeq)
                                             }
                                             loadedThumbIdsForSeq.add(item.photo.mediaId)
-                                            if (reportedFirstScreenSeq != state.querySeq) {
+                                            if (reportedFirstScreenSeq != displayed.querySeq) {
                                                 val visibleKeys = resultGridState.layoutInfo.visibleItemsInfo
                                                     .mapNotNull { it.key as? Long }
                                                 val screenComplete = if (visibleKeys.isNotEmpty()) {
                                                     visibleKeys.all { it in loadedThumbIdsForSeq }
                                                 } else {
-                                                    loadedThumbIdsForSeq.size >= minOf(state.results.size, 9)
+                                                    loadedThumbIdsForSeq.size >= minOf(displayed.results.size, 9)
                                                 }
                                                 if (screenComplete) {
-                                                    reportedFirstScreenSeq = state.querySeq
-                                                    onFirstScreenComplete?.invoke(state.querySeq)
+                                                    reportedFirstScreenSeq = displayed.querySeq
+                                                    onFirstScreenComplete?.invoke(displayed.querySeq)
                                                 }
                                             }
                                         },
@@ -1334,7 +1654,7 @@ fun SearchScreen(
                                     // 純淨照片牆：只有 OCR 命中（matchedSnippet 非空）才在底部顯示高亮摘錄
                                     if (item.matchedSnippet.isNotBlank()) {
                                         Text(
-                                            text = buildHighlightedText(item.matchedSnippet, state.highlightTerms),
+                                            text = buildHighlightedText(item.matchedSnippet, displayed.highlightTerms),
                                             style = MaterialTheme.typography.labelSmall,
                                             color = Color.White,
                                             maxLines = 2,
@@ -1386,6 +1706,15 @@ fun SearchScreen(
             }
         }
     }
+    if (activeScanOverlay != null) {
+        Surface(modifier = Modifier.fillMaxSize()) {
+            when (activeScanOverlay) {
+                "duplicates" -> DuplicatePhotosScreen(onBack = { activeScanOverlay = null })
+                "similar" -> SimilarPhotosScreen(onBack = { activeScanOverlay = null })
+            }
+        }
+    }
+    }
 
     if (showDatePicker) {
         SketchDatePickerDialog(
@@ -1407,7 +1736,36 @@ fun SearchScreen(
         )
     }
 
-    if (showSaveDialog) {
+    val consentBatch = placeConsentBatch
+    if (consentBatch != null && placeHint is PlaceHintState.Visible) {
+        AlertDialog(
+            onDismissRequest = { placeConsentBatch = null },
+            title = { Text("確認解析這 ${consentBatch.size} 張照片的地點") },
+            text = {
+                Text(
+                    "這 ${consentBatch.size} 張照片的 GPS 經緯度會交由系統地理編碼服務查詢縣市與鄉鎮區，系統服務可能會連線網路。" +
+                        "Picnick 不會上傳照片檔案。此同意僅限這批照片，不會保存；之後新增的照片會另外詢問。",
+                    modifier = Modifier.verticalScroll(rememberScrollState())
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        // 先關窗再啟動，連點也只會送出一次
+                        if (placeConsentBatch != null) {
+                            placeConsentBatch = null
+                            onResolvePlaceBatch(consentBatch)
+                        }
+                    }
+                ) { Text("僅此次允許") }
+            },
+            dismissButton = {
+                TextButton(onClick = { placeConsentBatch = null }) { Text("取消") }
+            }
+        )
+    }
+
+    if (showSaveDialog && canSaveSmartAlbum) {
         AlertDialog(
             onDismissRequest = { showSaveDialog = false },
             title = { Text("建立動態智慧相簿") },
@@ -1436,28 +1794,572 @@ fun SearchScreen(
 }
 
 @Composable
-private fun AppliedFilterCapsule(
-    label: String,
-    onRemove: () -> Unit
+private fun SearchInlineSpinner(
+    modifier: Modifier = Modifier
 ) {
-    InputChip(
-        selected = true,
-        onClick = onRemove,
-        label = {
+    val color = MaterialTheme.colorScheme.primary
+    val angleState = remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(32L)
+            angleState.floatValue = (angleState.floatValue + 12f) % 360f
+        }
+    }
+    Canvas(
+        modifier = modifier
+            .size(18.dp)
+            .semantics { contentDescription = "搜尋中" }
+    ) {
+        val strokePx = 2.dp.toPx()
+        val inset = strokePx / 2f
+        val diameter = (size.minDimension - strokePx).coerceAtLeast(0f)
+        drawArc(
+            color = color,
+            startAngle = angleState.floatValue,
+            sweepAngle = 270f,
+            useCenter = false,
+            topLeft = Offset(inset, inset),
+            size = Size(diameter, diameter),
+            style = Stroke(width = strokePx, cap = StrokeCap.Round)
+        )
+    }
+}
+
+@Composable
+private fun CompactFilterToggleChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val shape = RoundedCornerShape(8.dp)
+    val containerColor = if (selected) {
+        MaterialTheme.colorScheme.secondaryContainer
+    } else {
+        MaterialTheme.colorScheme.surface
+    }
+    val contentColor = if (selected) {
+        MaterialTheme.colorScheme.onSecondaryContainer
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val border = if (selected) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    Surface(
+        shape = shape,
+        color = containerColor,
+        contentColor = contentColor,
+        border = border,
+        modifier = Modifier
+            .clip(shape)
+            .clickable(role = Role.Button, onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier
+                .heightIn(min = 38.dp)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             Text(
                 text = label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-        },
-        trailingIcon = {
+        }
+    }
+}
+
+@Composable
+private fun CompactAppliedFilterCapsule(
+    label: String,
+    onRemove: () -> Unit
+) {
+    val shape = RoundedCornerShape(8.dp)
+    Surface(
+        shape = shape,
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+        modifier = Modifier
+            .clip(shape)
+            .clickable(role = Role.Button, onClick = onRemove)
+    ) {
+        Row(
+            modifier = Modifier
+                .heightIn(min = 38.dp)
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 220.dp)
+            )
             Icon(
                 imageVector = Icons.Default.Clear,
                 contentDescription = "移除條件",
                 modifier = Modifier.size(14.dp)
             )
         }
-    )
+    }
+}
+
+@Composable
+private fun CompactInferredChip(
+    label: String,
+    onDismiss: () -> Unit
+) {
+    val shape = RoundedCornerShape(8.dp)
+    Surface(
+        shape = shape,
+        color = MaterialTheme.colorScheme.tertiaryContainer,
+        contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+        modifier = Modifier
+            .clip(shape)
+            .clickable(role = Role.Button, onClick = onDismiss)
+    ) {
+        Row(
+            modifier = Modifier
+                .heightIn(min = 38.dp)
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Default.AutoAwesome,
+                contentDescription = null,
+                modifier = Modifier.size(14.dp)
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 220.dp)
+            )
+            Icon(
+                imageVector = Icons.Default.Clear,
+                contentDescription = "取消推斷",
+                modifier = Modifier.size(14.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun CompactRefineChip(
+    label: String,
+    onClick: () -> Unit
+) {
+    val shape = RoundedCornerShape(8.dp)
+    Surface(
+        shape = shape,
+        color = MaterialTheme.colorScheme.surface,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .clip(shape)
+            .clickable(role = Role.Button, onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier
+                .heightIn(min = 38.dp)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun CompactSaveSmartAlbumAction(
+    onClick: () -> Unit
+) {
+    val shape = RoundedCornerShape(8.dp)
+    Row(
+        modifier = Modifier
+            .clip(shape)
+            .clickable(role = Role.Button, onClick = onClick)
+            .heightIn(min = 38.dp)
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = Icons.Default.BookmarkAdd,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(16.dp)
+        )
+        Text(
+            text = "存為智慧相簿",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.primary,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+internal fun countActiveSearchFilters(
+    filter: SearchFilter,
+    inferredChips: List<InferredChip>
+): Int {
+    val activeSourceType = filter.sourceType
+        ?: if (filter.onlyScreenshots) PhotoSourceType.SCREENSHOT else null
+    var count = 0
+    if (filter.cityName != null) count++
+    if (filter.bucketName != null) count++
+    if (filter.timeRange != TimeRangeFilter.ALL) count++
+    if (filter.scope != SearchScope.ALL) count++
+    if (activeSourceType != null) count++
+    if (filter.onlyWithText) count++
+    if (filter.categoryKey != null) count++
+    count += inferredChips.size
+    return count
+}
+
+internal fun formatFilterToggleLabel(
+    activeFilterCount: Int,
+    expanded: Boolean
+): String = when {
+    expanded && activeFilterCount > 0 -> "收起篩選 ($activeFilterCount) ▴"
+    expanded -> "收起篩選 ▴"
+    activeFilterCount > 0 -> "篩選 ($activeFilterCount) ▾"
+    else -> "篩選 ▾"
+}
+
+internal fun shouldCollapseSecondaryFilterBar(
+    showingResults: Boolean,
+    showAutocompleteDrawer: Boolean
+): Boolean = showingResults && !showAutocompleteDrawer
+
+/** 結果態篩選控制列的上下留白（QA-47） */
+internal val ResultsControlBarVerticalPadding = 5.dp
+
+/** 一次推薦偵測的完整輸入；刻意不用 data class，以物件身分判斷是否需要重新偵測。 */
+internal class SuggestionInput(
+    val rawQuery: String,
+    val filter: SearchFilter,
+    val cityCounts: List<CityCount> = emptyList(),
+    val venues: List<String> = emptyList(),
+    val buckets: List<BucketCount> = emptyList(),
+    val sourceCounts: List<SourceCount> = emptyList()
+)
+
+internal class SuggestionSnapshot(
+    private val input: SuggestionInput,
+    val tags: List<SuggestedTag>
+) {
+    /** 是否就是針對這份輸入（含目前張數）算出的結果。 */
+    fun isFor(current: SuggestionInput): Boolean = input === current
+
+    /**
+     * 對 [current] 仍可顯示與點擊的標籤。查詢或篩選不同時一律不給；
+     * 只有張數等來源資料更新時，在新結果算出前沿用舊標籤，但來源已消失的立即撤下。
+     */
+    fun tagsFor(current: SuggestionInput): List<SuggestedTag> = when {
+        isFor(current) -> tags
+        input.rawQuery != current.rawQuery || input.filter != current.filter -> emptyList()
+        else -> tags.filter { hasSourceIn(it, current) }
+    }
+
+    private fun hasSourceIn(tag: SuggestedTag, current: SuggestionInput): Boolean = when (tag) {
+        // 張數為 0 的來源與地點本來就不是依相簿內容推薦的
+        is SuggestedTag.Source ->
+            tag.count == 0 || current.sourceCounts.any { it.sourceType == tag.sourceType.key && it.count > 0 }
+        is SuggestedTag.Bucket ->
+            current.buckets.any { it.bucketName == tag.bucketName && (tag.count == 0 || it.count > 0) }
+        is SuggestedTag.Location -> when {
+            tag.count > 0 -> current.cityCounts.any { it.count > 0 && cityLevelLabel(it.cityName) == tag.placeName }
+            tag.placeName in input.venues -> tag.placeName in current.venues
+            else -> true
+        }
+        is SuggestedTag.WithText, is SuggestedTag.TimePreset, is SuggestedTag.TimeYear -> true
+    }
+
+    /** 與 [QueryIntentDetector] 彙整城市時使用相同的名稱。 */
+    private fun cityLevelLabel(cityName: String): String =
+        PlaceNameLocalizer.toChineseLabel(cityName).ifBlank { cityName.trim() }.substringBefore('·').trim()
+}
+
+internal suspend fun computeSuggestionSnapshot(
+    input: SuggestionInput,
+    detect: (SuggestionInput) -> List<SuggestedTag> = {
+        QueryIntentDetector.detect(
+            rawQuery = it.rawQuery,
+            currentFilter = it.filter,
+            cityCounts = it.cityCounts,
+            venues = it.venues,
+            buckets = it.buckets,
+            sourceCounts = it.sourceCounts
+        )
+    }
+): SuggestionSnapshot = withContext(Dispatchers.Default) {
+    SuggestionSnapshot(input, detect(input))
+}
+
+internal fun shouldUseSingleLineResultsControlBar(fontScale: Float): Boolean =
+    fontScale < 1.25f
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PrecisePlaceHintBanner(
+    hint: PlaceHintState.Visible,
+    onResolve: () -> Unit,
+    onSnooze: () -> Unit,
+    onConfirmOldHandled: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onDismissPermanently: () -> Unit
+) {
+    val count = hint.batch.size
+    val title = when (hint) {
+        is PlaceHintState.Intro -> "想找更精確的地點？"
+        is PlaceHintState.Pending -> "有 $count 張照片尚未精準解析，要立即解析嗎？"
+        is PlaceHintState.OldPhotosQuestion -> "有 $count 張舊照片沒有精準解析紀錄"
+    }
+    val body = when (hint) {
+        is PlaceHintState.Intro ->
+            "背景索引僅用本機城市表離線比對；可將 $count 張含 GPS 照片升級為精準縣市·鄉鎮區（需當次允許，可能連網）。"
+        is PlaceHintState.Pending ->
+            "包含新增、內容已更換、先前失敗或取消後剩餘的照片（需當次允許，可能連網）。"
+        is PlaceHintState.OldPhotosQuestion ->
+            "舊版本沒有逐張記錄，無法判斷是否解析過。標為已處理只會停止提醒這些照片；重新核對需當次允許，可能連網。"
+    }
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        tonalElevation = 2.dp,
+        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp)
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSecondaryContainer
+            )
+            Text(
+                text = body,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSecondaryContainer
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                if (hint is PlaceHintState.OldPhotosQuestion) {
+                    FilledTonalButton(onClick = onConfirmOldHandled) {
+                        Text("已處理舊照片")
+                    }
+                    TextButton(onClick = onResolve) {
+                        Text("重新核對")
+                    }
+                } else {
+                    FilledTonalButton(onClick = onResolve) {
+                        Text("立即解析")
+                    }
+                    TextButton(onClick = onSnooze) {
+                        Text("稍後")
+                    }
+                }
+                if (hint is PlaceHintState.Intro) {
+                    TextButton(onClick = onOpenSettings) {
+                        Text("前往設定")
+                    }
+                }
+                TextButton(onClick = onDismissPermanently) {
+                    Text("不要，不再提醒")
+                }
+            }
+        }
+    }
+}
+
+internal object PlacePrecisionHintPrefs {
+    const val PREFS_NAME = "picnick_place_precision_hint"
+    const val KEY_DISMISSED = "dismissed_permanently"
+
+    fun isDismissed(context: Context): Boolean =
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_DISMISSED, false)
+
+    fun dismissPermanently(context: Context) {
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_DISMISSED, true)
+            .apply()
+    }
+
+    /** 只恢復提示，不影響任何解析同意。 */
+    fun reenable(context: Context) {
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_DISMISSED)
+            .apply()
+    }
+
+    /** 監看是否已關閉提醒，回傳停止監看的函式；系統只弱參考監聽器，呼叫端須持有回傳值。 */
+    fun observe(context: Context, onChange: (Boolean) -> Unit): () -> Unit {
+        val appContext = context.applicationContext
+        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> onChange(isDismissed(appContext)) }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        return { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+}
+
+internal fun shouldShowPrecisePlaceHint(
+    state: SearchUiState,
+    permanentlyDismissed: Boolean
+): Boolean {
+    if (permanentlyDismissed) return false
+    if (state.phase != SearchPhase.COMPLETED) return false
+    val hasExplicitPlaceFilter = !state.filter.cityName.isNullOrBlank()
+    val hasConfirmedPlaceInference = state.inferredChips.any { chip ->
+        // 只認使用者直接查詢的地點；由活動名稱帶出的 event_*_venue_* 不算
+        chip.key.startsWith("auto_loc_") || chip.key.startsWith("direct_venue_")
+    }
+    return hasExplicitPlaceFilter || hasConfirmedPlaceInference
+}
+
+internal fun shouldShowActiveSearchSpinner(state: SearchUiState): Boolean =
+    state.phase == SearchPhase.SEARCHING_LIGHT ||
+        state.phase == SearchPhase.SEARCHING_HINT ||
+        state.phase == SearchPhase.PRELIMINARY_MATCHED ||
+        state.phase == SearchPhase.SEARCHING_SLOW
+
+internal fun resolveImmediatePreliminaryFeedbackText(state: SearchUiState): String? {
+    val count = state.preliminaryCount ?: return null
+    if (count <= 0) return null
+    return when (state.phase) {
+        SearchPhase.SEARCHING_LIGHT,
+        SearchPhase.SEARCHING_HINT -> "已找到 $count 張相關照片，仍在搜尋…"
+        else -> null
+    }
+}
+
+private fun searchStageLabel(stage: SearchStage): String = when (stage) {
+    SearchStage.PREPARING -> "正在整理條件"
+    SearchStage.MATCHING_TEXT_AND_PLACE -> "正在比對文字與地點"
+    SearchStage.UNDERSTANDING_QUERY -> "正在理解搜尋詞"
+    SearchStage.COMPARING_PHOTOS -> "正在比對照片"
+    SearchStage.VERIFYING -> "正在核對結果"
+}
+
+/** 等待文字：有可靠張數時張數優先；其後接引擎實際回報的階段，尚無階段時用一般說明。 */
+internal fun resolveSearchWaitText(state: SearchUiState): String {
+    resolveImmediatePreliminaryFeedbackText(state)?.let { return it }
+    val stageLabel = state.searchStage?.let(::searchStageLabel)
+    val count = state.preliminaryCount ?: 0
+    if (count > 0) {
+        val activity = stageLabel ?: if (state.isAiInferencePath) "正在比對更多相關畫面" else "正在整理結果"
+        return "已找到 $count 張照片，$activity…"
+    }
+    val activity = stageLabel ?: if (state.isAiInferencePath) "正在比對相關畫面" else "正在尋找照片"
+    return "$activity…"
+}
+
+/** 標明畫面上仍是哪一次搜尋的結果；過長的搜尋詞截短，避免把篩選鈕推出畫面。 */
+internal fun formatRetainedResultsLabel(retained: SearchResultSnapshot): String {
+    val submitted = retained.activeHeaderTitle ?: retained.filter.query.trim().ifBlank { "上次篩選" }
+    val shortened = if (submitted.length > 12) submitted.take(12) + "…" else submitted
+    return "仍顯示「$shortened」的 ${retained.results.size} 張結果，按搜尋才更新"
+}
+
+internal fun filterDuplicateSuggestedTags(
+    tags: List<SuggestedTag>,
+    filter: SearchFilter,
+    inferredChips: List<InferredChip>
+): List<SuggestedTag> {
+    if (tags.isEmpty()) return emptyList()
+    val activeSourceType = filter.sourceType
+        ?: if (filter.onlyScreenshots) PhotoSourceType.SCREENSHOT else null
+    return tags.filterNot { tag ->
+        when (tag) {
+            is SuggestedTag.Source -> {
+                activeSourceType == tag.sourceType ||
+                    inferredChips.any { it.key == "auto_source_${tag.sourceType.key}" }
+            }
+            is SuggestedTag.WithText -> filter.onlyWithText
+            is SuggestedTag.Location -> {
+                filter.cityName != null ||
+                    inferredChips.any { chip -> isLocationInferenceCovering(chip, tag) }
+            }
+            is SuggestedTag.Bucket -> filter.bucketName != null
+            is SuggestedTag.TimePreset -> {
+                filter.timeRange != TimeRangeFilter.ALL ||
+                    inferredChips.any {
+                        it.key.startsWith("event_date_") ||
+                            it.key.startsWith("holiday_") ||
+                            it.key.startsWith("event_months_")
+                    }
+            }
+            is SuggestedTag.TimeYear -> {
+                filter.timeRange != TimeRangeFilter.ALL ||
+                    inferredChips.any { chip ->
+                        chip.key.startsWith("event_date_") ||
+                            (chip.key.startsWith("holiday_") && chip.key.endsWith("_${tag.year}")) ||
+                            chip.label.contains(tag.year.toString())
+                    }
+            }
+        }
+    }
+}
+
+private fun isLocationInferenceCovering(
+    chip: InferredChip,
+    tag: SuggestedTag.Location
+): Boolean {
+    if (chip.key.startsWith("auto_loc_")) {
+        val inferredLoc = chip.key.removePrefix("auto_loc_").trim()
+        if (inferredLoc.isBlank()) return false
+        return locationTermsEquivalent(inferredLoc, tag.placeName) ||
+            locationTermsEquivalent(inferredLoc, tag.matchedTerm) ||
+            PlaceNameLocalizer.matchesLocation(inferredLoc, tag.placeName) ||
+            PlaceNameLocalizer.matchesLocation(tag.placeName, inferredLoc)
+    }
+    if (chip.key.contains("_venue_")) {
+        return chip.label.contains(tag.placeName, ignoreCase = true) ||
+            chip.label.contains(tag.matchedTerm, ignoreCase = true) ||
+            PlaceNameLocalizer.matchesLocation(chip.label, tag.placeName)
+    }
+    return false
+}
+
+private fun locationTermsEquivalent(a: String, b: String): Boolean {
+    val normA = a.trim().replace('臺', '台').removeSuffix("市").removeSuffix("縣").removeSuffix("區")
+    val normB = b.trim().replace('臺', '台').removeSuffix("市").removeSuffix("縣").removeSuffix("區")
+    if (normA.isBlank() || normB.isBlank()) return false
+    return normA.equals(normB, ignoreCase = true)
+}
+
+internal fun shouldShowSuggestedTagsRow(
+    filteredTags: List<SuggestedTag>,
+    showingResults: Boolean,
+    isSearchFocused: Boolean,
+    draftQuery: String,
+    submittedQuery: String
+): Boolean {
+    if (filteredTags.isEmpty()) return false
+    if (!showingResults) return true
+    return isSearchFocused || draftQuery.trim() != submittedQuery.trim()
 }
 
 private val knownPrefixKeys = setOf(
@@ -2353,19 +3255,24 @@ private sealed class RefineSuggestion(val label: String) {
 
 private fun buildRefineSuggestions(
     results: List<SearchResultItem>,
-    filter: SearchFilter
+    filter: SearchFilter,
+    inferredChips: List<InferredChip> = emptyList()
 ): List<RefineSuggestion> {
     val suggestions = mutableListOf<RefineSuggestion>()
     if (!filter.onlyWithText) {
         val cnt = results.count { it.photo.ocrText.isNotBlank() }
         if (cnt in 1 until results.size) suggestions += RefineSuggestion.WithText(cnt)
     }
-    val hasSourceFilter = filter.sourceType != null || filter.onlyScreenshots
+    val hasSourceFilter = filter.sourceType != null ||
+        filter.onlyScreenshots ||
+        inferredChips.any { it.key.startsWith("auto_source_") }
     if (!hasSourceFilter) {
         val cnt = results.count { it.photo.isScreenshot }
         if (cnt in 1 until results.size) suggestions += RefineSuggestion.Screenshots(cnt)
     }
-    if (filter.cityName == null) {
+    val hasLocationFilter = filter.cityName != null ||
+        inferredChips.any { it.key.startsWith("auto_loc_") || it.key.contains("_venue_") }
+    if (!hasLocationFilter) {
         results.mapNotNull { item ->
             item.photo.cityName?.let { raw ->
                 PlaceNameLocalizer.toChineseLabel(raw).ifBlank { raw }
@@ -2380,7 +3287,9 @@ private fun buildRefineSuggestions(
                 if (cnt in 2 until results.size) suggestions += RefineSuggestion.City(city, cnt)
             }
     }
-    if (filter.timeRange == TimeRangeFilter.ALL) {
+    val hasTimeFilter = filter.timeRange != TimeRangeFilter.ALL ||
+        inferredChips.any { it.key.startsWith("event_date_") || it.key.startsWith("holiday_") }
+    if (!hasTimeFilter) {
         val cal = Calendar.getInstance()
         val topYm = results.map { item ->
             cal.timeInMillis = item.photo.dateTakenMillis

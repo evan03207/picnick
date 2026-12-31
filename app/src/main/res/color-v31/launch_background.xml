@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 系統沒有現成的對應色，故取 neutral2 並調整明度；Theme.kt 在 Android 12–13 也用此資源作為 background 與 surface -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:color="@android:color/system_neutral2_600" android:lStar="98" />
+</selector>

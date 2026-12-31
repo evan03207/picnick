@@ -15,6 +15,7 @@ import com.picnick.app.data.local.PhotoVisibilityStamp
 import com.picnick.app.data.local.SmartAlbumEntity
 import com.picnick.app.data.local.VisibleIndexFingerprint
 import com.picnick.app.data.media.MediaAccessLevel
+import com.picnick.app.data.media.SourceAppClassifier
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -81,6 +82,7 @@ data class SearchFilter(
     val scope: SearchScope = SearchScope.ALL,
     val onlyScreenshots: Boolean = false,
     val sourceType: PhotoSourceType? = null,
+    val sourceApp: String? = null,
     val onlyWithText: Boolean = false,
     val cityName: String? = null,
     val bucketName: String? = null,
@@ -96,6 +98,7 @@ data class SearchFilter(
             scope != SearchScope.ALL ||
             onlyScreenshots ||
             sourceType != null ||
+            sourceApp != null ||
             onlyWithText ||
             cityName != null ||
             bucketName != null ||
@@ -115,6 +118,15 @@ data class SearchResultItem(
     val matchReason: String,
     val matchedSnippet: String = ""
 )
+
+/** 一次搜尋實際執行到的階段；不含查詢內容，沒有執行的階段不會回報。 */
+enum class SearchStage {
+    PREPARING,
+    MATCHING_TEXT_AND_PLACE,
+    UNDERSTANDING_QUERY,
+    COMPARING_PHOTOS,
+    VERIFYING
+}
 
 /**
  * 混合檢索引擎：
@@ -136,6 +148,8 @@ class HybridSearchEngine @JvmOverloads constructor(
     internal var nowMillisProvider: () -> Long = { System.currentTimeMillis() }
     internal var timeZoneIdProvider: () -> String = { TimeZone.getDefault().id }
     internal val vectorScanCount = AtomicLong(0L)
+    internal val fingerprintQueryCount = AtomicLong(0L)
+    internal val l2CachedHitAllocations = AtomicLong(0L)
     private class EmbeddingMatrix(
         val version: Int,
         val dim: Int,
@@ -335,7 +349,8 @@ class HybridSearchEngine @JvmOverloads constructor(
     suspend fun search(
         filter: SearchFilter,
         onPreliminaryCount: (suspend (Int) -> Unit)? = null,
-        onSearchPathResolved: (suspend (Boolean) -> Unit)? = null
+        onSearchPathResolved: (suspend (Boolean) -> Unit)? = null,
+        onStage: (suspend (SearchStage) -> Unit)? = null
     ): SearchResponse = withContext(Dispatchers.Default) {
         val collector = coroutineContext[SearchTelemetryContext]?.collector
         val nonSemanticStartNs = nanoTimeProvider()
@@ -382,8 +397,15 @@ class HybridSearchEngine @JvmOverloads constructor(
         val l2Enabled = isSearchResultCacheEnabled()
         val preAccessLevel = currentAccessLevel()
         val preIndexGen = cacheInvalidationCounter.get()
-        val preDbFingerprint = if (l2Enabled) photoDao.getVisibleIndexFingerprint() else null
-        val preEventLabelsFp = if (l2Enabled) computeEventLabelsFingerprint(eventLabelDao.getAll()) else 0L
+        val needsEventLabels = effectiveScope == SearchScope.ALL || effectiveScope == SearchScope.EVENT_PLACE
+        val preEventLabels = if (l2Enabled && needsEventLabels) eventLabelDao.getAll() else null
+        val preDbFingerprint = if (l2Enabled && preAccessLevel != MediaAccessLevel.NONE) {
+            fingerprintQueryCount.incrementAndGet()
+            photoDao.getVisibleIndexFingerprint()
+        } else {
+            null
+        }
+        val preEventLabelsFp = if (preEventLabels != null) computeEventLabelsFingerprint(preEventLabels) else 0L
         val l2Key = if (l2Enabled && preAccessLevel != MediaAccessLevel.NONE && preDbFingerprint != null) {
             buildL2CacheKey(
                 filter = filter,
@@ -414,7 +436,10 @@ class HybridSearchEngine @JvmOverloads constructor(
                 if (rebuilt != null &&
                     currentAccessLevel() == preAccessLevel &&
                     cacheInvalidationCounter.get() == preIndexGen &&
-                    photoDao.getVisibleIndexFingerprint() == preDbFingerprint
+                    run {
+                        fingerprintQueryCount.incrementAndGet()
+                        photoDao.getVisibleIndexFingerprint() == preDbFingerprint
+                    }
                 ) {
                     onSearchPathResolved?.invoke(cached.isAiInferencePath)
                     collector?.recordL2ResultHit()
@@ -429,6 +454,7 @@ class HybridSearchEngine @JvmOverloads constructor(
             }
         }
 
+        onStage?.invoke(SearchStage.PREPARING)
         val rawCandidates: List<PhotoSearchRow> = photoDao.filterPhotosLite(
             onlyScreenshots = effectiveScreenshots,
             onlyWithText = effectiveWithText,
@@ -439,7 +465,7 @@ class HybridSearchEngine @JvmOverloads constructor(
             toMillis = toMillis,
             sourceType = effectiveSourceType?.key
         )
-        val candidates = when {
+        val baseCandidates = when {
             matchedVenue != null -> rawCandidates.filter { photo ->
                 val lat = photo.latitude
                 val lon = photo.longitude
@@ -453,13 +479,35 @@ class HybridSearchEngine @JvmOverloads constructor(
             }
             else -> rawCandidates
         }
+        val sourceAppFilter = filter.sourceApp
+        val candidates = if (sourceAppFilter == null) {
+            baseCandidates
+        } else {
+            baseCandidates.filter { photo ->
+                val rowSourceType = PhotoSourceType.fromKey(photo.sourceType)
+                    ?: effectiveSourceType
+                    ?: PhotoSourceType.CAMERA
+                val resolvedApp = SourceAppClassifier.resolveStoredOrFallback(
+                    sourceType = rowSourceType,
+                    storedSourceApp = photo.sourceApp,
+                    bucketName = photo.bucketName,
+                    displayName = photo.displayName
+                )
+                if (sourceAppFilter == SourceAppClassifier.UNKNOWN_APP_FILTER) {
+                    resolvedApp == null
+                } else {
+                    resolvedApp == sourceAppFilter
+                }
+            }
+        }
 
         val residualText = syntax.residualQuery.trim()
         val parsedBase = if (effectiveScope == SearchScope.ALL || effectiveScope == SearchScope.EVENT_PLACE) {
             OfflineQueryParser.parse(
                 rawQuery = residualText,
                 snapshot = knowledgePackManager.snapshot.value,
-                dismissedKeys = filter.dismissedInferenceKeys
+                dismissedKeys = filter.dismissedInferenceKeys,
+                foodAliasesAsHolidays = effectiveScope == SearchScope.EVENT_PLACE
             )
         } else {
             ParsedQuery(rawQuery = residualText, residualQuery = residualText)
@@ -471,6 +519,7 @@ class HybridSearchEngine @JvmOverloads constructor(
                 SearchResultItem(photo = it.toLightPhotoEntity(), score = 1f, matchReason = "")
             }
             collector?.addDbAndNonSemanticNs(nanoTimeProvider() - nonSemanticStartNs)
+            onStage?.invoke(SearchStage.VERIFYING)
             val verifyStartNs = nanoTimeProvider()
             val verified = verifyVisibleStamps(rawItems)
             collector?.addFinalVerificationNs(nanoTimeProvider() - verifyStartNs)
@@ -503,6 +552,7 @@ class HybridSearchEngine @JvmOverloads constructor(
                         )
                     }
                     collector?.addDbAndNonSemanticNs(nanoTimeProvider() - nonSemanticStartNs)
+                    onStage?.invoke(SearchStage.VERIFYING)
                     val verifyStartNs = nanoTimeProvider()
                     val verified = verifyVisibleStamps(rawItems)
                     collector?.addFinalVerificationNs(nanoTimeProvider() - verifyStartNs)
@@ -515,6 +565,10 @@ class HybridSearchEngine @JvmOverloads constructor(
             }
         }
 
+        // 「僅內容」範圍不比對文字、活動與地點，故不回報此階段
+        if (effectiveScope != SearchScope.CONTENT) {
+            onStage?.invoke(SearchStage.MATCHING_TEXT_AND_PLACE)
+        }
         val queryTerms = splitExactTerms(
             if (parsedBase.hasInferences && parsedBase.residualQuery.isNotBlank()) parsedBase.residualQuery else residualText
         )
@@ -581,8 +635,8 @@ class HybridSearchEngine @JvmOverloads constructor(
         val candidateMap = candidates.associateBy { it.mediaId }
 
         // 0. 使用者自訂命名的「事件膠囊」直接比對（例：搜「FF48外拍」「燒肉局」直接整場叫出）
-        if (effectiveScope == SearchScope.ALL || effectiveScope == SearchScope.EVENT_PLACE) {
-            val labels = eventLabelDao.getAll()
+        if (needsEventLabels) {
+            val labels = preEventLabels ?: eventLabelDao.getAll()
             val matchedEvents = labels.filter { lbl ->
                 lbl.customTitle.contains(residualText, ignoreCase = true) ||
                     queryTerms.all { term -> lbl.customTitle.contains(term, ignoreCase = true) }
@@ -684,6 +738,7 @@ class HybridSearchEngine @JvmOverloads constructor(
         val willRunSemantic = semanticTarget.isNotBlank() && embedder.isReady
         onSearchPathResolved?.invoke(willRunSemantic)
 
+        var reportedCount = 0
         var nonSemanticRecorded = false
         var vectorStartNs = 0L
         if (!skipSemanticForPurePlace && (effectiveScope == SearchScope.ALL || effectiveScope == SearchScope.CONTENT)) {
@@ -703,15 +758,18 @@ class HybridSearchEngine @JvmOverloads constructor(
                 if (willRunSemantic && scored.isNotEmpty() && onPreliminaryCount != null) {
                     val verifiedCount = countVerifiedScored(scored.keys, candidateMap)
                     if (verifiedCount > 0) {
+                        reportedCount = verifiedCount
                         onPreliminaryCount.invoke(verifiedCount)
                     }
                 }
 
                 collector?.addDbAndNonSemanticNs(nanoTimeProvider() - nonSemanticStartNs)
                 nonSemanticRecorded = true
+                if (willRunSemantic) onStage?.invoke(SearchStage.UNDERSTANDING_QUERY)
                 val queryVector = encodeSemanticQuery(semanticTarget)
                 vectorStartNs = nanoTimeProvider()
                 if (queryVector != null) {
+                    onStage?.invoke(SearchStage.COMPARING_PHOTOS)
                     val cfg = embedder.config
                     val matrix = ensureEmbeddingMatrix(cfg.version)
                     if (matrix != null) {
@@ -739,22 +797,40 @@ class HybridSearchEngine @JvmOverloads constructor(
                             val mean = (sumSim / simCount).toFloat()
                             val variance = (sumSq / simCount - (mean * mean)).coerceAtLeast(0.0)
                             val std = sqrt(variance).toFloat()
-                            val relativeCutoff = maxSemantic * cfg.relativeScoreRatio
-                            val statisticalCutoff = if (simCount >= 25) {
-                                mean + 1.30f * std
-                            } else {
-                                0f
-                            }
-                            val cutoff = maxOf(threshold, relativeCutoff, statisticalCutoff)
-                            val highCutoff = maxOf(cutoff, maxSemantic * 0.85f)
+                            val peakLift = maxSemantic - mean
+                            // QA-42：低信心平坦雜訊（無意義亂碼）防護：
+                            // 當全庫最高分低於 0.115 且與背景平均拉不開差距（< 0.020），代表向量呈現平坦雜訊而非真實命中
+                            val isFlatLowConfidenceNoise = simCount >= 4 &&
+                                maxSemantic < LOW_CONFIDENCE_NOISE_CEILING &&
+                                peakLift < FLAT_NOISE_MIN_LIFT
+                            if (!isFlatLowConfidenceNoise) {
+                                val relativeCutoff = maxSemantic * cfg.relativeScoreRatio
+                                val statisticalCutoff = when {
+                                    simCount >= 25 -> mean + 1.30f * std
+                                    simCount >= 4 && maxSemantic < LOW_CONFIDENCE_NOISE_CEILING -> mean + 0.85f * std
+                                    else -> 0f
+                                }
+                                val cutoff = maxOf(threshold, relativeCutoff, statisticalCutoff)
+                                val highStatFloor = if (simCount >= 4 && maxSemantic < 0.18f) {
+                                    mean + 1.20f * std
+                                } else {
+                                    0f
+                                }
+                                val highCutoff = maxOf(
+                                    cutoff,
+                                    HIGH_SEMANTIC_ABS_FLOOR,
+                                    maxSemantic * 0.88f,
+                                    highStatFloor
+                                )
 
-                            for (i in 0 until simCount) {
-                                val sim = simVals[i]
-                                if (sim >= cutoff) {
-                                    val entry = scored.getOrPut(simIds[i]) { MutableScore() }
-                                    entry.semanticScore = maxOf(entry.semanticScore, sim)
-                                    if (sim >= highCutoff) {
-                                        entry.isHighSemantic = true
+                                for (i in 0 until simCount) {
+                                    val sim = simVals[i]
+                                    if (sim >= cutoff) {
+                                        val entry = scored.getOrPut(simIds[i]) { MutableScore() }
+                                        entry.semanticScore = maxOf(entry.semanticScore, sim)
+                                        if (sim >= highCutoff) {
+                                            entry.isHighSemantic = true
+                                        }
                                     }
                                 }
                             }
@@ -786,8 +862,25 @@ class HybridSearchEngine @JvmOverloads constructor(
         collector?.addVectorScanAndRankNs(nanoTimeProvider() - vectorStartNs)
 
         // QA-35：回傳前核對最新可見性、媒體實例身分與內容版本，擋掉撤權、同秒編輯或同 ID 換圖的舊結果
+        onStage?.invoke(SearchStage.VERIFYING)
         val verifyStartNs = nanoTimeProvider()
-        val results = verifyVisibleStamps(resultsRaw)
+        // 語意路徑沿用同一輪批次驗證回報真實命中數；驗證期間授權或索引有變動時不回報，避免顯示已失效的數字
+        val verifyGen = cacheInvalidationCounter.get()
+        val onVerifiedCount: (suspend (Int) -> Unit)? = if (willRunSemantic && onPreliminaryCount != null) {
+            { count ->
+                if (count > reportedCount &&
+                    preAccessLevel != MediaAccessLevel.NONE &&
+                    currentAccessLevel() == preAccessLevel &&
+                    cacheInvalidationCounter.get() == verifyGen
+                ) {
+                    reportedCount = count
+                    onPreliminaryCount.invoke(count)
+                }
+            }
+        } else {
+            null
+        }
+        val results = verifyVisibleStamps(resultsRaw, onVerifiedCount)
         collector?.addFinalVerificationNs(nanoTimeProvider() - verifyStartNs)
 
         val response = SearchResponse(
@@ -795,32 +888,57 @@ class HybridSearchEngine @JvmOverloads constructor(
             parsedQuery = parsed,
             highlightTerms = highlightTerms
         )
-        if (l2Key != null &&
-            isSearchResultCacheEnabled() &&
-            currentAccessLevel() == preAccessLevel &&
-            preAccessLevel != MediaAccessLevel.NONE &&
-            cacheInvalidationCounter.get() == preIndexGen &&
-            photoDao.getVisibleIndexFingerprint() == preDbFingerprint
-        ) {
-            val hits = results.map { item ->
-                CachedSearchHit(
-                    mediaId = item.photo.mediaId,
-                    mediaInstanceId = item.photo.mediaInstanceId,
-                    contentVersion = item.photo.contentVersion,
-                    score = item.score,
-                    matchReason = item.matchReason
-                )
+        if (l2Key != null && isSearchResultCacheEnabled()) {
+            // L2 超限短路：超過單筆上限時直接略過，不執行第二次全庫指紋掃描，也不配置任何 CachedSearchHit（絕不截斷結果）
+            if (results.size > searchResultCache.maxItemsPerEntry) {
+                searchResultCache.recordOversizedSkip()
+            } else if (
+                currentAccessLevel() == preAccessLevel &&
+                preAccessLevel != MediaAccessLevel.NONE &&
+                cacheInvalidationCounter.get() == preIndexGen &&
+                run {
+                    fingerprintQueryCount.incrementAndGet()
+                    photoDao.getVisibleIndexFingerprint() == preDbFingerprint
+                }
+            ) {
+                val hits = ArrayList<CachedSearchHit>(results.size)
+                var estimatedBytes = 256L + parsed.chips.size * 64L
+                for (t in highlightTerms) {
+                    estimatedBytes += 24L + t.length * 2L
+                }
+                var exceededBytes = false
+                for (item in results) {
+                    estimatedBytes += 48L + item.matchReason.length * 2L
+                    if (estimatedBytes > searchResultCache.maxBytes) {
+                        exceededBytes = true
+                        break
+                    }
+                    hits.add(
+                        CachedSearchHit(
+                            mediaId = item.photo.mediaId,
+                            mediaInstanceId = item.photo.mediaInstanceId,
+                            contentVersion = item.photo.contentVersion,
+                            score = item.score,
+                            matchReason = item.matchReason
+                        )
+                    )
+                }
+                if (exceededBytes) {
+                    searchResultCache.recordOversizedSkip()
+                } else {
+                    l2CachedHitAllocations.addAndGet(hits.size.toLong())
+                    val entry = CachedSearchEntry(
+                        hits = hits,
+                        parsedQuery = parsed,
+                        highlightTerms = highlightTerms,
+                        isAiInferencePath = !skipSemanticForPurePlace &&
+                            (effectiveScope == SearchScope.ALL || effectiveScope == SearchScope.CONTENT) &&
+                            embedder.isReady,
+                        estimatedBytes = estimatedBytes
+                    )
+                    searchResultCache.put(l2Key, entry)
+                }
             }
-            val entry = CachedSearchEntry(
-                hits = hits,
-                parsedQuery = parsed,
-                highlightTerms = highlightTerms,
-                isAiInferencePath = !skipSemanticForPurePlace &&
-                    (effectiveScope == SearchScope.ALL || effectiveScope == SearchScope.CONTENT) &&
-                    embedder.isReady,
-                estimatedBytes = SearchResultCache.estimateBytes(hits, highlightTerms, parsed)
-            )
-            searchResultCache.put(l2Key, entry)
         }
 
         response
@@ -883,6 +1001,7 @@ class HybridSearchEngine @JvmOverloads constructor(
             scope = effectiveScope,
             onlyScreenshots = effectiveScreenshots,
             sourceTypeKey = effectiveSourceType?.key,
+            sourceApp = filter.sourceApp,
             onlyWithText = effectiveWithText,
             cityName = rawCityOrVenue?.trim(),
             bucketName = effectiveBucket,
@@ -968,20 +1087,31 @@ class HybridSearchEngine @JvmOverloads constructor(
         return verified
     }
 
-    private suspend fun verifyVisibleStamps(items: List<SearchResultItem>): List<SearchResultItem> {
+    /** [onVerifiedCount] 於每批查詢後收到累計通過驗證的張數；不會增加任何查詢。 */
+    private suspend fun verifyVisibleStamps(
+        items: List<SearchResultItem>,
+        onVerifiedCount: (suspend (Int) -> Unit)? = null
+    ): List<SearchResultItem> {
         if (items.isEmpty()) return items
         val stampMap = HashMap<Long, PhotoVisibilityStamp>(items.size)
+        fun isVerified(photo: PhotoEntity): Boolean {
+            val stamp = stampMap[photo.mediaId] ?: return false
+            return stamp.isVisible &&
+                stamp.mediaInstanceId == photo.mediaInstanceId &&
+                stamp.contentVersion == photo.contentVersion
+        }
+        val photosById = if (onVerifiedCount != null) items.associate { it.photo.mediaId to it.photo } else emptyMap()
+        var verifiedCount = 0
         items.map { it.photo.mediaId }.distinct().chunked(500).forEach { chunk ->
             for (stamp in photoDao.getVisibleStamps(chunk)) {
                 stampMap[stamp.mediaId] = stamp
             }
+            if (onVerifiedCount != null) {
+                verifiedCount += chunk.count { id -> photosById[id]?.let(::isVerified) == true }
+                if (verifiedCount > 0) onVerifiedCount(verifiedCount)
+            }
         }
-        return items.filter { item ->
-            val stamp = stampMap[item.photo.mediaId] ?: return@filter false
-            stamp.isVisible &&
-                stamp.mediaInstanceId == item.photo.mediaInstanceId &&
-                stamp.contentVersion == item.photo.contentVersion
-        }
+        return items.filter { isVerified(it.photo) }
     }
 
     private fun rememberKnownPlaces(candidates: List<PhotoSearchRow>): Set<String> {
@@ -1319,5 +1449,8 @@ class HybridSearchEngine @JvmOverloads constructor(
 
     companion object {
         private const val INV_INT16_SCALE = 1f / 32767f
+        private const val LOW_CONFIDENCE_NOISE_CEILING = 0.115f
+        private const val FLAT_NOISE_MIN_LIFT = 0.020f
+        private const val HIGH_SEMANTIC_ABS_FLOOR = 0.115f
     }
 }

@@ -10,7 +10,9 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.provider.MediaStore
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
@@ -25,6 +27,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.Data
@@ -41,6 +44,8 @@ import com.picnick.app.PicnickApp
 import com.picnick.app.ai.ModelConfig
 import com.picnick.app.ai.ModelDownloadState
 import com.picnick.app.ai.MultimodalEmbedder
+import com.picnick.app.ai.smallModelSpecs
+import com.picnick.app.ai.useSpecs
 import com.picnick.app.data.local.EmbeddingCodec
 import com.picnick.app.data.local.IndexProgressStats
 import com.picnick.app.data.local.PhotoDao
@@ -50,6 +55,7 @@ import com.picnick.app.data.local.PicnickDatabase
 import com.picnick.app.indexing.PhotoIndexWorker
 import com.picnick.app.ui.PicnickViewModel
 import com.picnick.app.ui.SearchPhase
+import com.picnick.app.ui.cancelAndJoinAll
 import com.picnick.app.ui.screens.SearchScreen
 import com.picnick.app.ui.theme.PicnickTheme
 import kotlinx.coroutines.CompletableDeferred
@@ -273,7 +279,7 @@ class SearchTelemetryAndYieldTest {
     @After
     fun tearDown() {
         vm.clearSearch()
-        ReflectionHelpers.callInstanceMethod<Unit>(vm, "onCleared")
+        vm.cancelAndJoinAll { testDispatcher.scheduler.runCurrent() }
         runCatching { app.container.database.close() }
         ReflectionHelpers.setStaticField(PicnickDatabase::class.java, "instance", null)
         resetAndroidViewModelFactory()
@@ -431,6 +437,70 @@ class SearchTelemetryAndYieldTest {
             ForegroundUpdater { _, _, _ -> SettableFuture.create<Void>().apply { set(null) } }
         )
         return PhotoIndexWorker(app, params)
+    }
+
+    private fun driveComposeFrame(activity: ComponentActivity) {
+        Snapshot.sendApplyNotifications()
+        val decorView = activity.window.decorView
+        val dm = activity.resources.displayMetrics
+        val width = if (decorView.width > 0) decorView.width else dm.widthPixels.coerceAtLeast(720)
+        val height = if (decorView.height > 0) decorView.height else dm.heightPixels.coerceAtLeast(1280)
+        decorView.measure(
+            View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY)
+        )
+        decorView.layout(0, 0, width, height)
+        val now = SystemClock.uptimeMillis()
+        val down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, 0f, 0f, 0)
+        val cancel = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
+        try {
+            decorView.dispatchTouchEvent(down)
+            decorView.dispatchTouchEvent(cancel)
+        } finally {
+            down.recycle()
+            cancel.recycle()
+        }
+    }
+
+    private fun awaitTextFieldLayoutReady(
+        activity: ComponentActivity,
+        expectedText: String,
+        timeoutMs: Long = 5_000L
+    ) {
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+        var lastEditableText: String? = null
+        var lastLayoutTexts: List<String> = emptyList()
+        while (System.nanoTime() < deadline) {
+            driveComposeFrame(activity)
+            val textFieldNode = allNodes(activity).firstOrNull { node ->
+                node.config.getOrNull(SemanticsProperties.EditableText) != null ||
+                    node.config.getOrNull(SemanticsActions.SetText) != null
+            }
+            if (textFieldNode != null) {
+                val editableText = textFieldNode.config.getOrNull(SemanticsProperties.EditableText)?.text
+                lastEditableText = editableText
+                val layouts = mutableListOf<TextLayoutResult>()
+                val gotLayout = textFieldNode.config
+                    .getOrNull(SemanticsActions.GetTextLayoutResult)
+                    ?.action
+                    ?.invoke(layouts) == true
+                lastLayoutTexts = layouts.map { "${it.layoutInput.text.text}(${it.size.width}x${it.size.height})" }
+                val layoutReady = gotLayout && layouts.any { layout ->
+                    layout.layoutInput.text.text == expectedText &&
+                        layout.size.width > 0 &&
+                        layout.size.height > 0
+                }
+                if (editableText == expectedText && layoutReady) {
+                    pumpMain(2)
+                    return
+                }
+            }
+            pumpMain(2)
+        }
+        throw AssertionError(
+            "Timed out waiting for TextField EditableText='$expectedText' and TextLayoutResult. " +
+                "lastEditableText=$lastEditableText, lastLayoutTexts=$lastLayoutTexts"
+        )
     }
 
     private fun focusTextFieldNode(activity: ComponentActivity): View {
@@ -743,8 +813,8 @@ class SearchTelemetryAndYieldTest {
             }
             assertEquals(SearchPhase.COMPLETED, uiVm.searchState.value.phase)
             val callsBeforeCompose = embedder.encodeTextCalls.get()
-            // 讓 LaunchedEffect(state.draftQuery) 與 TextLayout 完成重排，避免 Robolectric 在舊空段落 [0,0) 上觸發 notifyFocusedRect
-            pumpMain(10)
+            // 確認真實文字與 TextLayout 已完成重排，再觸發焦點，避免在舊空段落 [0,0) 上觸發 MultiParagraph 越界
+            awaitTextFieldLayoutReady(activity, expectedText = "貓")
 
             // Focus Compose OutlinedTextField node and send IME composing text via InputConnection
             val editorView = focusTextFieldNode(activity)
@@ -791,7 +861,7 @@ class SearchTelemetryAndYieldTest {
             assertEquals(callsBeforeCompose + 1, embedder.encodeTextCalls.get())
         } finally {
             uiVm.clearSearch()
-            ReflectionHelpers.callInstanceMethod<Unit>(uiVm, "onCleared")
+            uiVm.cancelAndJoinAll()
             controller.pause().stop().destroy()
             Shadows.shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
             Dispatchers.setMain(testDispatcher)
@@ -963,6 +1033,7 @@ class SearchTelemetryAndYieldTest {
         File(modelDir, "vision_model.onnx").writeBytes(byteArrayOf(1, 2, 3))
         File(modelDir, "text_model_int8.onnx").writeBytes(byteArrayOf(1, 2, 3))
         File(modelDir, "tokenizer.json").writeBytes(byteArrayOf(1, 2, 3))
+        app.container.modelManager.useSpecs(smallModelSpecs(vision = 3, text = 3, tokenizer = 3))
 
         val coordinator = app.container.foregroundSearchCoordinator
         val baseDao = app.container.photoDao
@@ -1086,6 +1157,7 @@ class SearchTelemetryAndYieldTest {
         File(modelDir, "vision_model.onnx").writeBytes(byteArrayOf(1, 2, 3))
         File(modelDir, "text_model_int8.onnx").writeBytes(byteArrayOf(1, 2, 3))
         File(modelDir, "tokenizer.json").writeBytes(byteArrayOf(1, 2, 3))
+        app.container.modelManager.useSpecs(smallModelSpecs(vision = 3, text = 3, tokenizer = 3))
 
         val coordinator = app.container.foregroundSearchCoordinator
         val baseDao = app.container.photoDao

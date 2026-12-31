@@ -1,0 +1,6 @@
+<resources>
+    <!-- 淺色的 Android 12+ 啟動畫面；深色由 values-night-v31 完整取代，底色設定須兩邊都有 -->
+    <style name="Theme.Picnick" parent="Base.Theme.Picnick">
+        <item name="android:windowSplashScreenBackground">@color/launch_background</item>
+    </style>
+</resources>

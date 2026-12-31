@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.Picnick" parent="Base.Theme.Picnick">
+        <item name="android:windowSplashScreenBackground">@color/launch_background</item>
+        <!-- 系統預設會顯示整個圖示，其淺藍到米白的底板在深色畫面上像一塊白光；深色只顯示前景圖案 -->
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_launcher_foreground</item>
+    </style>
+</resources>

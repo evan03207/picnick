@@ -16,7 +16,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ClutterDismissalEntity::class,
         SyncMetadataEntity::class
     ],
-    version = 11,
+    version = 12,
     exportSchema = true
 )
 abstract class PicnickDatabase : RoomDatabase() {
@@ -146,6 +146,14 @@ abstract class PicnickDatabase : RoomDatabase() {
             }
         }
 
+        /** F-078：新增可靠的本機來源 App 欄位，供螢幕截圖與下載／存圖虛擬相簿分組 */
+        val MIGRATION_11_12 = object : Migration(11, 12) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE photos ADD COLUMN sourceApp TEXT")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_photos_sourceApp ON photos (sourceApp)")
+            }
+        }
+
         fun getInstance(context: Context): PicnickDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -161,7 +169,8 @@ abstract class PicnickDatabase : RoomDatabase() {
                         MIGRATION_7_8,
                         MIGRATION_8_9,
                         MIGRATION_9_10,
-                        MIGRATION_10_11
+                        MIGRATION_10_11,
+                        MIGRATION_11_12
                     )
                     .build()
                     .also { instance = it }

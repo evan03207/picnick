@@ -222,13 +222,13 @@ private fun PrivacyStepContent(
 
         OnboardingInfoCard(
             icon = Icons.Default.Security,
-            title = "100% 本機索引，照片絕不上傳",
-            description = "文字辨識（OCR）與語意索引都在你的裝置上完成，不會上傳照片、位置或搜尋紀錄。"
+            title = "本機離線索引，照片絕不上傳",
+            description = "文字辨識（OCR）、語意索引與背景城市地點比對都在本機離線完成，不會上傳照片檔案或搜尋紀錄；僅在你手動執行「精準重解析地點」並當次允許時，才會將經緯度交由系統地理編碼服務查詢。"
         )
         OnboardingInfoCard(
             icon = Icons.Default.CloudOff,
-            title = "僅首次下載語意模型需要網路",
-            description = "不下載模型也可以直接離線使用文字、日期、資料夾與來源篩選；可隨時在設定中下載或移除。"
+            title = "核心搜尋可離線，連網項目皆可控",
+            description = "不下載語意模型也可離線使用文字、日期、資料夾與來源篩選；除模型下載外，僅每週 Wi-Fi 知識包自動檢查更新與手動「精準重解析地點」可能連網，皆可在設定中控管。"
         )
 
         Button(
@@ -384,7 +384,7 @@ private fun PermissionStepContent(
                 OptionalPermissionRow(
                     icon = Icons.Default.LocationOn,
                     title = "照片位置資訊（EXIF）",
-                    description = "用於地點篩選與公開場館推斷，資料僅留存本機。",
+                    description = "背景索引僅以本機城市表離線比對並留存於裝置；僅在你手動執行「精準重解析地點」並當次允許時，才會將經緯度交由系統地理編碼服務查詢。",
                     granted = locationGranted,
                     buttonLabel = "允許讀取位置",
                     onRequest = onRequestLocationPermission

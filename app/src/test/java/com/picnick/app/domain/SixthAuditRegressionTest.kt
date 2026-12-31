@@ -41,6 +41,7 @@ import com.picnick.app.data.media.MediaStoreScanner
 import com.picnick.app.data.media.MediaSyncResult
 import com.picnick.app.ui.MediaStoreThumbFetcher
 import com.picnick.app.ui.PicnickViewModel
+import com.picnick.app.ui.cancelAndJoinAll
 import com.picnick.app.ui.screens.TimelineGroupCache
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -498,6 +499,7 @@ class SixthAuditRegressionTest {
             assertEquals(listOf(1L, 3L), container.photoDao.observeTimelinePhotos().first().map { it.mediaId }.sorted())
             assertNull(container.photoDao.getPhoto(2L))
         } finally {
+            vm.cancelAndJoinAll()
             WorkManager.getInstance(app).cancelAllWork()
             container.database.close()
             ReflectionHelpers.setStaticField(PicnickDatabase::class.java, "instance", null)

@@ -59,11 +59,21 @@ object OfflineQueryParser {
     private val yearRegex = Regex("""(20\d{2})""")
     private const val ONE_DAY_MS = 24L * 60L * 60L * 1000L
 
+    /**
+     * 節日包把這些食物列為節日別名，但搜尋時通常是在找照片內容。
+     * 規則放在程式而非只改內建資料，裝置上已下載的舊節日包才會有相同結果。
+     */
+    private val FOOD_HOLIDAY_ALIASES = setOf("烤肉", "燒烤")
+
+    internal fun isFoodHolidayAlias(alias: String): Boolean = alias.trim() in FOOD_HOLIDAY_ALIASES
+
+    /** [foodAliasesAsHolidays] 用於使用者手動指定「活動／地點」範圍，此時食物別名仍代表節日。 */
     fun parse(
         rawQuery: String,
         snapshot: KnowledgeSnapshot,
         dismissedKeys: Set<String> = emptySet(),
-        nowMillis: Long = System.currentTimeMillis()
+        nowMillis: Long = System.currentTimeMillis(),
+        foodAliasesAsHolidays: Boolean = false
     ): ParsedQuery {
         val trimmed = rawQuery.trim()
         if (trimmed.isBlank() || snapshot.totalEntries == 0) {
@@ -140,7 +150,8 @@ object OfflineQueryParser {
 
         // 2. 匹配節日
         for (holiday in snapshot.holidays) {
-            val terms = (listOf(holiday.name) + holiday.aliases)
+            val aliases = holiday.aliases.filter { foodAliasesAsHolidays || !isFoodHolidayAlias(it) }
+            val terms = (listOf(holiday.name) + aliases)
                 .filter { it.isNotBlank() }
                 .sortedByDescending { it.length }
             val matched = terms.firstOrNull { trimmed.contains(it, ignoreCase = true) } ?: continue

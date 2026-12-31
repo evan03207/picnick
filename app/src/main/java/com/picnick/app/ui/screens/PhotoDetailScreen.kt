@@ -2,7 +2,10 @@ package com.picnick.app.ui.screens
 
 import android.app.Activity
 import android.app.RecoverableSecurityException
+import android.content.ComponentCallbacks2
 import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.Paint
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
@@ -13,6 +16,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -21,8 +25,11 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.ScrollScope
+import androidx.compose.foundation.gestures.TargetedFlingBehavior
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -40,8 +47,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -67,14 +76,17 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -82,11 +94,14 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.input.pointer.util.addPointerInputChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -95,9 +110,14 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import coil.compose.AsyncImage
+import coil.compose.AsyncImagePainter
 import coil.request.ImageRequest
 import coil.request.Parameters
 import com.picnick.app.ai.DefaultCategories
@@ -105,17 +125,95 @@ import com.picnick.app.ui.MediaStoreThumbFetcher
 import com.picnick.app.ai.OcrEngine
 import com.picnick.app.data.geo.PlaceNameLocalizer
 import com.picnick.app.data.local.PhotoEntity
+import com.picnick.app.data.local.PhotoVisibilityStamp
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
 
-private const val MAX_ZOOM_SCALE = 5f
-private const val DOUBLE_TAP_SCALE = 2.5f
-private const val PAGER_UNLOCK_SCALE_THRESHOLD = 1.05f
+private const val DETAIL_SETTLE_MS = 100L
+private const val PARAM_RETRY = "picnick_detail_retry"
+
+/** 分頁元件以此速度區分甩動與慢速放手 */
+private val PAGER_MIN_FLING = 400.dp
+
+/**
+ * 每次手勢最多切換一頁，直接依目前頁碼、偏移比例與放手速度歸位到目標頁。
+ * 內建 `PagerDefaults.flingBehavior` 會參考 `HorizontalPager` 內部以未消耗抬起事件記錄的
+ * `upDownDifference`；一旦前一次手勢被系統 `ACTION_CANCEL` 中斷，該起點會停在舊的落指位置，
+ * 使後續慢速切圖誤判距離而彈回原頁。這裡改以畫面實際偏移與放手速度直接歸位，完全不受
+ * `upDownDifference` 污染，並以臨界阻尼彈簧避免高速甩動過衝至隔鄰頁。
+ */
+private class CancelSafePagerFling(
+    private val pagerState: PagerState,
+    private val minFlingPx: Float
+) : TargetedFlingBehavior {
+    override suspend fun ScrollScope.performFling(
+        initialVelocity: Float,
+        onRemainingDistanceUpdated: (Float) -> Unit
+    ): Float {
+        val pageStep = (pagerState.layoutInfo.pageSize + pagerState.layoutInfo.pageSpacing).toFloat()
+        if (pageStep <= 0f || pagerState.pageCount <= 0) {
+            onRemainingDistanceUpdated(0f)
+            return 0f
+        }
+
+        val currentPage = pagerState.currentPage
+        val fraction = pagerState.currentPageOffsetFraction
+        val lastPage = (pagerState.pageCount - 1).coerceAtLeast(0)
+        val targetPage = when {
+            initialVelocity >= minFlingPx ->
+                if (fraction < 0f) currentPage else (currentPage + 1).coerceAtMost(lastPage)
+            initialVelocity <= -minFlingPx ->
+                if (fraction > 0f) currentPage else (currentPage - 1).coerceAtLeast(0)
+            else -> currentPage
+        }
+        val remainingPx = (targetPage - currentPage - fraction) * pageStep
+        if (abs(remainingPx) <= 0.01f) {
+            onRemainingDistanceUpdated(0f)
+            return 0f
+        }
+
+        onRemainingDistanceUpdated(remainingPx)
+        // 臨界阻尼彈簧（StiffnessMediumLow = 400, ω = 20 rad/s）在 |v0| <= ω * |remainingPx|
+        // 且與剩餘位移同向時不會過衝至隔鄰頁；反向放手回彈時以 0 速啟動避免先往前衝再彈回
+        val maxNoOvershootVelocity = abs(remainingPx) * 20f
+        val animVelocity = if (initialVelocity * remainingPx > 0f) {
+            initialVelocity.coerceIn(-maxNoOvershootVelocity, maxNoOvershootVelocity)
+        } else {
+            0f
+        }
+
+        var consumedTotal = 0f
+        animate(
+            initialValue = 0f,
+            targetValue = remainingPx,
+            initialVelocity = animVelocity,
+            animationSpec = spring(
+                stiffness = Spring.StiffnessMediumLow,
+                visibilityThreshold = 0.5f
+            )
+        ) { value, _ ->
+            val delta = value - consumedTotal
+            if (delta != 0f) {
+                val consumed = scrollBy(delta)
+                consumedTotal += consumed
+                onRemainingDistanceUpdated(remainingPx - consumedTotal)
+            }
+        }
+        val actualRemaining = (targetPage - pagerState.currentPage - pagerState.currentPageOffsetFraction) * pageStep
+        if (abs(actualRemaining) > 0.01f) {
+            scrollBy(actualRemaining)
+        }
+        onRemainingDistanceUpdated(0f)
+        return 0f
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -130,7 +228,9 @@ fun PhotoDetailScreen(
     onFindSameSession: (PhotoEntity) -> Unit = {},
     onFindSimilar: (PhotoEntity) -> Unit = {},
     onJumpToTimeline: (Long) -> Unit = {},
-    onShowMessage: (String) -> Unit = {}
+    onShowMessage: (String) -> Unit = {},
+    /** 供原檔細節解碼驗證授權與版本；為 null 時只顯示底圖，不讀取原檔細節 */
+    loadStamp: (suspend (Long) -> PhotoVisibilityStamp?)? = null
 ) {
     val effectiveIds = remember(photoIds, initialPhotoId) {
         when {
@@ -154,13 +254,24 @@ fun PhotoDetailScreen(
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
 
+    val pagerFling = remember(pagerState, density) {
+        with(density) {
+            CancelSafePagerFling(
+                pagerState = pagerState,
+                minFlingPx = PAGER_MIN_FLING.toPx()
+            )
+        }
+    }
+
     val dismissThresholdPx = remember(density) { with(density) { 120.dp.toPx() } }
     val openInfoThresholdPx = remember(density) { with(density) { 90.dp.toPx() } }
 
     var showChrome by remember { mutableStateOf(true) }
     var showInfoSheet by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
-    var currentPageScale by remember { mutableFloatStateOf(1f) }
+    // 每頁各自保有縮放狀態；此處只追蹤是否放大，避免縮放逐幀重組整個畫面
+    var currentPageZoomed by remember { mutableStateOf(false) }
+    var multiTouchActive by remember { mutableStateOf(false) }
     var isVerticalDragging by remember { mutableStateOf(false) }
     var isDismissing by remember { mutableStateOf(false) }
     var liveVerticalDragY by remember { mutableFloatStateOf(0f) }
@@ -169,7 +280,8 @@ fun PhotoDetailScreen(
 
     // 切換頁面時重置當前縮放比例，避免鎖死 HorizontalPager
     LaunchedEffect(pagerState.currentPage) {
-        currentPageScale = 1f
+        currentPageZoomed = false
+        multiTouchActive = false
         isVerticalDragging = false
         liveVerticalDragY = 0f
         if (!isDismissing && settleVerticalDragY.value != 0f) {
@@ -248,19 +360,16 @@ fun PhotoDetailScreen(
             .fillMaxSize()
             .background(Color.Black.copy(alpha = backgroundAlpha))
             .onSizeChanged { containerHeightPx = it.height.toFloat().coerceAtLeast(1f) }
-            .pointerInput(Unit) {
-                awaitPointerEventScope {
-                    while (true) {
-                        val event = awaitPointerEvent(PointerEventPass.Final)
-                        event.changes.forEach { it.consume() }
-                    }
-                }
-            }
+            // QA-46：只要此層有 pointerInput，觸控就不會落到底下的時間軸或搜尋頁。
+            // 不可在此消耗事件：Final pass 由外往內，HorizontalPager 與點擊在達到觸控門檻前
+            // 會檢查該 pass，事件一被消耗就放棄，使一般速度的切圖與稍有晃動的點擊全部失效
+            .pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } }
     ) {
         HorizontalPager(
             state = pagerState,
-            userScrollEnabled = currentPageScale <= PAGER_UNLOCK_SCALE_THRESHOLD && !isVerticalDragging,
+            userScrollEnabled = !currentPageZoomed && !multiTouchActive && !isVerticalDragging,
             beyondViewportPageCount = 1,
+            flingBehavior = pagerFling,
             key = { page -> effectiveIds[page] },
             modifier = Modifier
                 .fillMaxSize()
@@ -279,16 +388,22 @@ fun PhotoDetailScreen(
                 photo = pagePhoto,
                 isCurrentPage = isCurrentPage,
                 highlightTerms = highlightTerms,
-                onTap = { showChrome = !showChrome },
-                onScaleChanged = { newScale ->
-                    if (isCurrentPage) {
-                        currentPageScale = newScale
-                    }
+                loadStamp = loadStamp,
+                // 切圖途中第二指可能落在相鄰頁，不得當成點擊
+                onTap = { if (isCurrentPage) showChrome = !showChrome },
+                onZoomedChanged = { zoomed ->
+                    if (isCurrentPage) currentPageZoomed = zoomed
+                },
+                onMultiTouchChanged = { active ->
+                    if (isCurrentPage) multiTouchActive = active
                 },
                 onVerticalDragStart = {
                     if (isCurrentPage && !isDismissing) {
                         liveVerticalDragY = settleVerticalDragY.value
                         isVerticalDragging = true
+                        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                            settleVerticalDragY.stop()
+                        }
                     }
                 },
                 onVerticalDragDelta = { deltaY ->
@@ -300,7 +415,8 @@ fun PhotoDetailScreen(
                 onVerticalDragCancel = {
                     if (!isCurrentPage || isDismissing) return@ZoomablePhotoPage
                     val startY = liveVerticalDragY
-                    scope.launch {
+                    liveVerticalDragY = 0f
+                    scope.launch(start = CoroutineStart.UNDISPATCHED) {
                         settleVerticalDragY.snapTo(startY)
                         isVerticalDragging = false
                         settleVerticalDragY.animateTo(
@@ -312,10 +428,11 @@ fun PhotoDetailScreen(
                 onVerticalDragEnd = {
                     if (!isCurrentPage || isDismissing) return@ZoomablePhotoPage
                     val releasedY = liveVerticalDragY
+                    liveVerticalDragY = 0f
                     when {
                         releasedY > dismissThresholdPx -> {
                             isDismissing = true
-                            scope.launch {
+                            scope.launch(start = CoroutineStart.UNDISPATCHED) {
                                 settleVerticalDragY.snapTo(releasedY)
                                 isVerticalDragging = false
                                 settleVerticalDragY.animateTo(
@@ -326,7 +443,7 @@ fun PhotoDetailScreen(
                             }
                         }
                         -releasedY > openInfoThresholdPx -> {
-                            scope.launch {
+                            scope.launch(start = CoroutineStart.UNDISPATCHED) {
                                 settleVerticalDragY.snapTo(releasedY)
                                 isVerticalDragging = false
                                 settleVerticalDragY.animateTo(
@@ -337,7 +454,7 @@ fun PhotoDetailScreen(
                             showInfoSheet = true
                         }
                         else -> {
-                            scope.launch {
+                            scope.launch(start = CoroutineStart.UNDISPATCHED) {
                                 settleVerticalDragY.snapTo(releasedY)
                                 isVerticalDragging = false
                                 settleVerticalDragY.animateTo(
@@ -396,6 +513,10 @@ fun PhotoDetailScreen(
         ) {
             val photo = currentPhoto
             if (photo != null) {
+                // 翻頁後到新照片讀出前，這裡仍是上一張的資料；保留工具列不閃動，但不得對上一張動作
+                fun ifCurrent(action: () -> Unit) {
+                    if (photo.mediaId == currentMediaId) action()
+                }
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -410,7 +531,7 @@ fun PhotoDetailScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         AssistChip(
-                            onClick = { onFindSameSession(photo) },
+                            onClick = { ifCurrent { onFindSameSession(photo) } },
                             leadingIcon = { Icon(Icons.Default.Schedule, contentDescription = null, modifier = Modifier.size(16.dp)) },
                             label = { Text("同場拍攝") },
                             colors = AssistChipDefaults.assistChipColors(
@@ -421,7 +542,7 @@ fun PhotoDetailScreen(
                         )
                         if (photo.embedding != null) {
                             AssistChip(
-                                onClick = { onFindSimilar(photo) },
+                                onClick = { ifCurrent { onFindSimilar(photo) } },
                                 leadingIcon = { Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp)) },
                                 label = { Text("找類似畫面") },
                                 colors = AssistChipDefaults.assistChipColors(
@@ -432,7 +553,7 @@ fun PhotoDetailScreen(
                             )
                         }
                         AssistChip(
-                            onClick = { onJumpToTimeline(photo.mediaId) },
+                            onClick = { ifCurrent { onJumpToTimeline(photo.mediaId) } },
                             leadingIcon = { Icon(Icons.Default.History, contentDescription = null, modifier = Modifier.size(16.dp)) },
                             label = { Text("定位時間軸") },
                             colors = AssistChipDefaults.assistChipColors(
@@ -448,7 +569,7 @@ fun PhotoDetailScreen(
                             .padding(vertical = 6.dp),
                         horizontalArrangement = Arrangement.SpaceEvenly
                     ) {
-                        IconButton(onClick = { onToggleFavorite(photo) }) {
+                        IconButton(onClick = { ifCurrent { onToggleFavorite(photo) } }) {
                             Icon(
                                 imageVector = if (photo.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
                                 contentDescription = "收藏",
@@ -456,12 +577,14 @@ fun PhotoDetailScreen(
                             )
                         }
                         IconButton(onClick = {
-                            val intent = Intent(Intent.ACTION_SEND).apply {
-                                type = "image/*"
-                                putExtra(Intent.EXTRA_STREAM, Uri.parse(photo.contentUri))
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            ifCurrent {
+                                val intent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "image/*"
+                                    putExtra(Intent.EXTRA_STREAM, Uri.parse(photo.contentUri))
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                context.startActivity(Intent.createChooser(intent, "分享照片"))
                             }
-                            context.startActivity(Intent.createChooser(intent, "分享照片"))
                         }) {
                             Icon(Icons.Default.Share, contentDescription = "分享", tint = Color.White)
                         }
@@ -477,7 +600,8 @@ fun PhotoDetailScreen(
         }
     }
 
-    val sheetPhoto = currentPhoto
+    // 資訊頁與刪除確認只認目前頁的照片；剛翻頁時等新照片讀出後才顯示，不得刪到上一張
+    val sheetPhoto = currentPhoto?.takeIf { it.mediaId == currentMediaId }
     if (showInfoSheet && sheetPhoto != null) {
         val dateText = remember(sheetPhoto.dateTakenMillis) {
             SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.getDefault()).format(Date(sheetPhoto.dateTakenMillis))
@@ -567,8 +691,10 @@ private fun ZoomablePhotoPage(
     photo: PhotoEntity?,
     isCurrentPage: Boolean,
     highlightTerms: List<String>,
+    loadStamp: (suspend (Long) -> PhotoVisibilityStamp?)?,
     onTap: () -> Unit,
-    onScaleChanged: (Float) -> Unit,
+    onZoomedChanged: (Boolean) -> Unit,
+    onMultiTouchChanged: (Boolean) -> Unit,
     onVerticalDragStart: () -> Unit,
     onVerticalDragDelta: (Float) -> Unit,
     onVerticalDragCancel: () -> Unit,
@@ -581,40 +707,32 @@ private fun ZoomablePhotoPage(
         return
     }
 
-    var scale by remember(photo.mediaId) { mutableFloatStateOf(1f) }
-    var offset by remember(photo.mediaId) { mutableStateOf(Offset.Zero) }
+    val zoom = remember(photo.mediaId) { ZoomState() }
+    val gestureScope = rememberCoroutineScope()
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
+    LaunchedEffect(zoom, viewportSize, photo.width, photo.height) {
+        zoom.updateLayout(viewportSize, photo.width, photo.height)
+    }
 
-    val latestScale by rememberUpdatedState(scale)
-    val latestOffset by rememberUpdatedState(offset)
-    val latestViewportSize by rememberUpdatedState(viewportSize)
+    val latestPhoto by rememberUpdatedState(photo)
+    val latestIsCurrentPage by rememberUpdatedState(isCurrentPage)
     val latestOnTap by rememberUpdatedState(onTap)
-    val latestOnScaleChanged by rememberUpdatedState(onScaleChanged)
+    val latestOnZoomedChanged by rememberUpdatedState(onZoomedChanged)
+    val latestOnMultiTouchChanged by rememberUpdatedState(onMultiTouchChanged)
     val latestOnVerticalDragStart by rememberUpdatedState(onVerticalDragStart)
     val latestOnVerticalDragDelta by rememberUpdatedState(onVerticalDragDelta)
     val latestOnVerticalDragCancel by rememberUpdatedState(onVerticalDragCancel)
     val latestOnVerticalDragEnd by rememberUpdatedState(onVerticalDragEnd)
 
-    fun clampOffset(raw: Offset, currentScale: Float): Offset {
-        val sz = latestViewportSize
-        if (currentScale <= 1f || sz.width == 0 || sz.height == 0) {
-            return Offset.Zero
+    LaunchedEffect(zoom, isCurrentPage) {
+        if (isCurrentPage) {
+            snapshotFlow { zoom.isZoomed }.collect { latestOnZoomedChanged(it) }
+        } else {
+            // 離開的頁面還原，翻回來時從完整照片開始
+            zoom.reset()
         }
-        val maxX = (sz.width * (currentScale - 1f)) / 2f
-        val maxY = (sz.height * (currentScale - 1f)) / 2f
-        return Offset(
-            x = raw.x.coerceIn(-maxX, maxX),
-            y = raw.y.coerceIn(-maxY, maxY)
-        )
     }
 
-    // 離頁時自動還原至 1x，避免滑回來仍停留在放大狀態
-    LaunchedEffect(isCurrentPage, photo.mediaId) {
-        if (!isCurrentPage && scale != 1f) {
-            scale = 1f
-            offset = Offset.Zero
-        }
-    }
 
     // 解析命中關鍵字的 OCR 行座標，並播放由左向右劃過的螢光筆動畫
     val matchedBoxes = remember(photo.ocrBoxesJson, highlightTerms) {
@@ -651,136 +769,266 @@ private fun ZoomablePhotoPage(
             .pointerInput(photo.mediaId) {
                 detectTapGestures(
                     onTap = { latestOnTap() },
-                    onDoubleTap = { tapOffset ->
-                        if (latestScale > 1.2f) {
-                            scale = 1f
-                            offset = Offset.Zero
-                            latestOnScaleChanged(1f)
-                        } else {
-                            val sz = latestViewportSize
-                            val targetScale = DOUBLE_TAP_SCALE
-                            val center = Offset(sz.width / 2f, sz.height / 2f)
-                            val rawOffset = (center - tapOffset) * (targetScale - 1f)
-                            scale = targetScale
-                            offset = clampOffset(rawOffset, targetScale)
-                            latestOnScaleChanged(targetScale)
-                        }
+                    onDoubleTap = { position ->
+                        if (latestIsCurrentPage) gestureScope.launch { zoom.toggle(position) }
                     }
                 )
             }
-            .pointerInput(photo.mediaId) {
+            .pointerInput(zoom) {
                 val touchSlop = viewConfiguration.touchSlop
+                val maxFling = viewConfiguration.maximumFlingVelocity
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
-                    var gestureLockedVertical = false
-                    var gestureLockedHorizontal = false
-                    var accumulatedX = 0f
-                    var accumulatedY = 0f
+                    gestureScope.launch { zoom.stop() }
+                    val velocityTracker = VelocityTracker()
+                    var hadMultiTouch = false
+                    var lockedVertical = false
+                    var lockedHorizontal = false
+                    var panning = false
+                    var cancelled = false
+                    var accumulated = Offset.Zero
 
-                    do {
-                        val event = awaitPointerEvent()
-                        val pressed = event.changes.filter { it.pressed }
-                        val pointerCount = pressed.size
+                    try {
+                        do {
+                            val event = awaitPointerEvent()
+                            val pressed = event.changes.filter { it.pressed }
 
-                        if (pointerCount >= 2) {
-                            // 雙指縮放與平移：若原本有垂直拖曳先取消歸位，不誤觸返回或開資訊頁
-                            if (gestureLockedVertical) {
-                                gestureLockedVertical = false
-                                latestOnVerticalDragCancel()
-                            }
-                            val zoomChange = event.calculateZoom()
-                            val panChange = event.calculatePan()
-                            val nextScale = (latestScale * zoomChange).coerceIn(1f, MAX_ZOOM_SCALE)
-                            val nextOffset = if (nextScale > 1f) {
-                                clampOffset(latestOffset + panChange, nextScale)
-                            } else {
-                                Offset.Zero
-                            }
-                            scale = nextScale
-                            offset = nextOffset
-                            latestOnScaleChanged(nextScale)
-                            event.changes.forEach { if (it.positionChanged()) it.consume() }
-                        } else if (pointerCount == 1) {
-                            val change = pressed.first()
-                            val delta = change.positionChange()
-                            if (latestScale > PAGER_UNLOCK_SCALE_THRESHOLD) {
-                                // 放大狀態下單指平移，完全不讓 HorizontalPager 搶事件
-                                val nextOffset = clampOffset(latestOffset + delta, latestScale)
-                                offset = nextOffset
-                                if (change.positionChanged()) change.consume()
-                            } else {
-                                // 未放大狀態：依滑動方向決定交給 HorizontalPager（水平）或垂直拖曳（關閉/開資訊）
-                                if (!gestureLockedVertical && !gestureLockedHorizontal) {
-                                    accumulatedX += delta.x
-                                    accumulatedY += delta.y
-                                    if (abs(accumulatedY) > touchSlop && abs(accumulatedY) > abs(accumulatedX) * 1.15f) {
-                                        gestureLockedVertical = true
-                                        latestOnVerticalDragStart()
-                                        latestOnVerticalDragDelta(accumulatedY)
-                                        change.consume()
-                                    } else if (abs(accumulatedX) > touchSlop && abs(accumulatedX) > abs(accumulatedY)) {
-                                        gestureLockedHorizontal = true
+                            if (pressed.size >= 2) {
+                                if (!hadMultiTouch) {
+                                    hadMultiTouch = true
+                                    latestOnMultiTouchChanged(true)
+                                }
+                                // 原本有垂直拖曳先取消歸位，不誤觸返回或開資訊頁
+                                if (lockedVertical) {
+                                    lockedVertical = false
+                                    latestOnVerticalDragCancel()
+                                }
+                                velocityTracker.resetTracking()
+                                val centroid = event.calculateCentroid(useCurrent = false)
+                                if (centroid != Offset.Unspecified) {
+                                    zoom.transformBy(centroid, event.calculatePan(), event.calculateZoom())
+                                }
+                                event.changes.forEach { it.consume() }
+                            } else if (pressed.size == 1) {
+                                val change = pressed.first()
+                                val delta = change.positionChange()
+                                if (hadMultiTouch || (zoom.isZoomed && !lockedVertical && !lockedHorizontal)) {
+                                    // 放大中，或雙指放開一指後：只平移，直到全部手指離開前不翻頁、不關閉
+                                    if (!panning) {
+                                        accumulated += delta
+                                        panning = hadMultiTouch || accumulated.getDistance() > touchSlop
                                     }
-                                } else if (gestureLockedVertical) {
+                                    if (panning) {
+                                        velocityTracker.addPointerInputChange(change)
+                                        zoom.panBy(delta)
+                                        change.consume()
+                                    }
+                                } else if (!lockedVertical && !lockedHorizontal) {
+                                    // 未放大：依滑動方向交給 HorizontalPager（水平）或垂直拖曳（關閉／開資訊）
+                                    // 任一軸先達門檻即決定方向，之後不再改變，避免切圖途中又啟動下滑關閉
+                                    accumulated += delta
+                                    val x = abs(accumulated.x)
+                                    val y = abs(accumulated.y)
+                                    if (y > touchSlop && y > x * 1.15f) {
+                                        lockedVertical = true
+                                        latestOnVerticalDragStart()
+                                        latestOnVerticalDragDelta(accumulated.y)
+                                        change.consume()
+                                    } else if (x > touchSlop || y > touchSlop) {
+                                        lockedHorizontal = true
+                                    }
+                                } else if (lockedVertical) {
                                     latestOnVerticalDragDelta(delta.y)
                                     if (change.positionChanged()) change.consume()
                                 }
+                            } else {
+                                // 系統取消手勢（例如被系統導覽手勢接手）時，Compose 送出的抬起事件已先被消耗
+                                cancelled = event.changes.all { it.isConsumed }
+                                // 停住後才放手不算甩動；追蹤器須收到抬起事件才知道中間停過
+                                if (panning) event.changes.singleOrNull()?.let(velocityTracker::addPointerInputChange)
+                                // 雙指同時放開不得被當成點擊
+                                if (hadMultiTouch) event.changes.forEach { it.consume() }
                             }
-                        }
-                    } while (event.changes.any { it.pressed })
+                        } while (event.changes.any { it.pressed })
 
-                    if (gestureLockedVertical) {
-                        latestOnVerticalDragEnd()
-                    }
-                    if (latestScale <= 1.01f) {
-                        scale = 1f
-                        offset = Offset.Zero
-                        latestOnScaleChanged(1f)
+                        // 被取消的拖曳不是使用者放手：交由 finally 歸位，不得關閉或開資訊頁
+                        if (lockedVertical && !cancelled) {
+                            lockedVertical = false
+                            latestOnVerticalDragEnd()
+                        }
+                        if (!zoom.isZoomed) {
+                            if (zoom.scale > 1f) gestureScope.launch { zoom.reset() }
+                        } else if (panning && !cancelled) {
+                            val velocity = velocityTracker.calculateVelocity(Velocity(maxFling, maxFling))
+                            gestureScope.launch { zoom.fling(velocity) }
+                        }
+                    } finally {
+                        if (lockedVertical) latestOnVerticalDragCancel()
+                        if (hadMultiTouch) latestOnMultiTouchChanged(false)
                     }
                 }
             },
         contentAlignment = Alignment.Center
     ) {
         val context = LocalContext.current
-        val detailRequest = remember(
-            photo.mediaId,
-            photo.mediaInstanceId,
-            photo.contentVersion,
-            photo.contentUri
-        ) {
+        val identity = remember(photo.mediaId, photo.mediaInstanceId, photo.contentVersion, photo.contentUri) {
+            DetailPhotoIdentity(photo.mediaId, photo.mediaInstanceId, photo.contentVersion, photo.contentUri)
+        }
+        var retryToken by remember(identity) { mutableIntStateOf(0) }
+        var baseLoaded by remember(identity) { mutableStateOf(false) }
+        var baseFailed by remember(identity) { mutableStateOf(false) }
+        var detailFailed by remember(identity) { mutableStateOf(false) }
+        var detailPatch by remember(identity) { mutableStateOf<DetailPatch?>(null) }
+
+        // QA-45：手勢停穩後才以原檔補足可視範圍；移動中沿用已解碼影像
+        val lifecycleOwner = LocalLifecycleOwner.current
+        LaunchedEffect(identity, isCurrentPage, loadStamp, retryToken, lifecycleOwner) {
+            detailPatch = null
+            detailFailed = false
+            if (!isCurrentPage || loadStamp == null) return@LaunchedEffect
+            lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                val loader = DetailRegionLoader(context.applicationContext, identity, loadStamp)
+                try {
+                    snapshotFlow { zoom.transform to zoom.viewport }.collectLatest { (t, viewport) ->
+                        val (s, o) = t
+                        if (s <= ZoomState.ZOOMED_THRESHOLD) {
+                            detailPatch = null
+                            return@collectLatest
+                        }
+                        val w = latestPhoto.width
+                        val h = latestPhoto.height
+                        val sizeKnown = w > 0 && h > 0
+                        if (viewport == IntSize.Zero ||
+                            (sizeKnown && !DetailRegionMath.needsDetail(viewport, w, h, s))
+                        ) return@collectLatest
+                        delay(DETAIL_SETTLE_MS)
+                        // 有位移時狀態改變會重新進入本區塊，對齊後才解碼
+                        zoom.alignToPixels()
+                        when (val result = loader.load(viewport, s, o, w, h, detailPatch)) {
+                            is DetailResult.Ready -> {
+                                detailPatch = result.patch
+                                detailFailed = false
+                            }
+                            DetailResult.Rejected -> detailPatch = null
+                            DetailResult.Failed -> detailFailed = true
+                            DetailResult.NotNeeded -> Unit
+                        }
+                    }
+                } finally {
+                    // 離頁、撤權、換圖或退到背景時釋放高解析影像與檔案
+                    detailPatch = null
+                    loader.close()
+                }
+            }
+        }
+        DisposableEffect(context, identity) {
+            val callbacks = object : ComponentCallbacks2 {
+                override fun onConfigurationChanged(newConfig: Configuration) = Unit
+                @Deprecated("Deprecated in Java")
+                override fun onLowMemory() {
+                    detailPatch = null
+                }
+                override fun onTrimMemory(level: Int) {
+                    @Suppress("DEPRECATION")
+                    if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) detailPatch = null
+                }
+            }
+            context.applicationContext.registerComponentCallbacks(callbacks)
+            onDispose { context.applicationContext.unregisterComponentCallbacks(callbacks) }
+        }
+
+        fun stampParams(memoryOnly: Boolean) = Parameters.Builder()
+            .set(MediaStoreThumbFetcher.PARAM_INSTANCE_ID, identity.mediaInstanceId)
+            .set(MediaStoreThumbFetcher.PARAM_CONTENT_VERSION, identity.contentVersion)
+            .apply {
+                if (memoryOnly) set(MediaStoreThumbFetcher.PARAM_MEMORY_ONLY, true)
+                // 讓重試成為不同的請求；不影響記憶體快取鍵
+                if (!memoryOnly) set(PARAM_RETRY, retryToken, memoryCacheKey = null)
+            }
+            .build()
+
+        val detailRequest = remember(identity, retryToken) {
             ImageRequest.Builder(context)
-                .data(photo.contentUri)
+                .data(identity.contentUri)
                 .memoryCacheKey(
                     MediaStoreThumbFetcher.detailMemoryKey(
-                        photo.mediaId,
-                        photo.mediaInstanceId,
-                        photo.contentVersion
+                        identity.mediaId,
+                        identity.mediaInstanceId,
+                        identity.contentVersion
                     )
                 )
-                .parameters(
-                    Parameters.Builder()
-                        .set(MediaStoreThumbFetcher.PARAM_INSTANCE_ID, photo.mediaInstanceId)
-                        .set(MediaStoreThumbFetcher.PARAM_CONTENT_VERSION, photo.contentVersion)
-                        .build()
-                )
+                // 全域允許 RGB_565 是為了縮圖；檢視照片固定全彩避免色帶
+                .allowRgb565(false)
+                .parameters(stampParams(memoryOnly = false))
                 .build()
         }
+        val previewRequests = remember(identity) {
+            listOf(UNIFIED_THUMB_PX, DETAIL_THUMB_PX).map { px ->
+                ImageRequest.Builder(context)
+                    .data(identity.contentUri)
+                    .size(px)
+                    .memoryCacheKey(
+                        MediaStoreThumbFetcher.memoryKey(
+                            px,
+                            identity.mediaId,
+                            identity.mediaInstanceId,
+                            identity.contentVersion
+                        )
+                    )
+                    .parameters(stampParams(memoryOnly = true))
+                    .build()
+            }
+        }
+        val patchPaint = remember { Paint(Paint.FILTER_BITMAP_FLAG) }
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .graphicsLayer(
-                    scaleX = scale,
-                    scaleY = scale,
-                    translationX = offset.x,
-                    translationY = offset.y
-                )
+                .graphicsLayer {
+                    // 只在圖層階段讀取，手勢期間不重組、不重新解碼
+                    val t = zoom.transform
+                    scaleX = t.scale
+                    scaleY = t.scale
+                    translationX = t.offset.x
+                    translationY = t.offset.y
+                }
         ) {
+            if (!baseLoaded) {
+                // 只取記憶體中已有的縮圖先行顯示，仍經過 VisibilityGuardInterceptor 驗證
+                previewRequests.forEach { preview ->
+                    AsyncImage(
+                        model = preview,
+                        contentDescription = null,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            }
             AsyncImage(
                 model = detailRequest,
                 contentDescription = photo.displayName,
                 contentScale = ContentScale.Fit,
+                onState = { state ->
+                    when (state) {
+                        is AsyncImagePainter.State.Success -> {
+                            baseLoaded = true
+                            baseFailed = false
+                        }
+                        is AsyncImagePainter.State.Error -> {
+                            baseLoaded = false
+                            baseFailed = true
+                        }
+                        else -> Unit
+                    }
+                },
                 modifier = Modifier.fillMaxSize()
             )
+
+            detailPatch?.let { patch ->
+                val matrix = remember(patch, viewportSize) { patch.matrixFor(viewportSize) }
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    drawIntoCanvas { it.nativeCanvas.drawBitmap(patch.bitmap, matrix, patchPaint) }
+                }
+            }
 
             if (matchedBoxes.isNotEmpty()) {
                 val imgRatio = if (photo.width > 0 && photo.height > 0) {
@@ -834,6 +1082,27 @@ private fun ZoomablePhotoPage(
                         )
                     }
                 }
+            }
+        }
+
+        if (baseFailed || detailFailed) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .background(Color(0xCC1E1E1E), RoundedCornerShape(20.dp))
+                    .padding(start = 16.dp, end = 4.dp)
+            ) {
+                Text(
+                    text = if (baseFailed) "無法載入照片" else "無法載入原始畫質",
+                    color = Color.White,
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                TextButton(onClick = {
+                    baseFailed = false
+                    detailFailed = false
+                    retryToken++
+                }) { Text("重試") }
             }
         }
     }

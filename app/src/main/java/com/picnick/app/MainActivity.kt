@@ -52,6 +52,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -60,17 +61,24 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.picnick.app.data.local.PhotoSourceType
 import com.picnick.app.data.media.MediaAccessLevel
 import com.picnick.app.data.media.MediaStoreScanner
 import com.picnick.app.ui.PicnickViewModel
+import com.picnick.app.ui.displayedHighlightTerms
+import com.picnick.app.ui.hasContentToClear
 import com.picnick.app.ui.screens.AlbumsScreen
+import com.picnick.app.ui.screens.DuplicatePhotosScreen
 import com.picnick.app.ui.screens.IndexSettingsSheet
 import com.picnick.app.ui.screens.OnboardingPolicy
 import com.picnick.app.ui.screens.OnboardingScreen
 import com.picnick.app.ui.screens.OnboardingStep
+import com.picnick.app.data.local.PhotoVisibilityStamp
 import com.picnick.app.ui.screens.PhotoDetailScreen
 import com.picnick.app.ui.screens.SearchScreen
+import com.picnick.app.ui.screens.SimilarPhotosScreen
 import com.picnick.app.ui.screens.TimelineScreen
+import com.picnick.app.ui.screens.prepareTimelineGrouping
 import com.picnick.app.ui.theme.PicnickTheme
 import kotlinx.coroutines.launch
 
@@ -78,6 +86,25 @@ private enum class MainTab(val label: String, val icon: ImageVector) {
     SEARCH("搜尋", Icons.Default.Search),
     ALBUMS("相簿", Icons.Default.PhotoAlbum),
     TIMELINE("時間軸", Icons.Default.PhotoLibrary)
+}
+
+/**
+ * 由時間軸大圖查看類似畫面時的返回目標。只記照片身分，不記整份清單；
+ * [mediaInstanceId] 用來辨識同一個編號是否已換成另一張照片。
+ */
+private data class TimelineOrigin(val mediaId: Long, val mediaInstanceId: Long) : java.io.Serializable
+
+/**
+ * [visible] 為 false 時仍保留內容與狀態（捲動位置、欄數），但不放置：不繪製、不接收觸控，也不會被朗讀。
+ */
+@Composable
+private fun RetainedPage(visible: Boolean, content: @Composable () -> Unit) {
+    Layout(content = content, modifier = Modifier.fillMaxSize()) { measurables, constraints ->
+        val placeables = measurables.map { it.measure(constraints) }
+        layout(constraints.maxWidth, constraints.maxHeight) {
+            if (visible) placeables.forEach { it.place(0, 0) }
+        }
+    }
 }
 
 class MainActivity : ComponentActivity() {
@@ -96,6 +123,13 @@ class MainActivity : ComponentActivity() {
 @Composable
 internal fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
     val context = LocalContext.current
+    // QA-45：詳情頁讀取原檔細節前後，沿用既有的可見性與內容版本查詢
+    val loadPhotoStamp = remember(context) {
+        val app = context.applicationContext as? PicnickApp
+        val loader: (suspend (Long) -> PhotoVisibilityStamp?)? =
+            app?.let { a -> { mediaId -> a.container.photoDao.getPhotoVisibilityStamp(mediaId) } }
+        loader
+    }
     val photoPermissions = remember { OnboardingPolicy.photoPermissionsForSdk() }
     val notificationPermission = remember { OnboardingPolicy.optionalNotificationPermission() }
     val locationPermission = remember { OnboardingPolicy.optionalLocationPermission() }
@@ -132,6 +166,8 @@ internal fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
     val knowledgeSnapshot by vm.knowledgeSnapshot.collectAsStateWithLifecycle()
     val knowledgeSyncState by vm.knowledgeSyncState.collectAsStateWithLifecycle()
     val placeResolveState by vm.placeResolveState.collectAsStateWithLifecycle()
+    val placeHint by vm.placeHint.collectAsStateWithLifecycle()
+    val placeReminderSuppressed by vm.placeReminderSuppressed.collectAsStateWithLifecycle()
     val failedIndexCount by vm.failedIndexCount.collectAsStateWithLifecycle()
     val embedderError by vm.embedderError.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -231,6 +267,11 @@ internal fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
             vm.refreshSettingsDiagnostics()
         }
     }
+    LaunchedEffect(showSettings) {
+        if (showSettings) {
+            vm.refreshPlaceHint()
+        }
+    }
 
     val settingsSheet: @Composable () -> Unit = {
         if (showSettings) {
@@ -270,7 +311,9 @@ internal fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                 onSelectSearchDebounceMs = vm::setSearchDebounceMs,
                 onClearConceptTextCache = vm::clearConceptTextCache,
                 onToggleSearchResultCache = vm::setEnableSearchResultCache,
-                onClearSearchResultCache = vm::clearSearchResultCache
+                onClearSearchResultCache = vm::clearSearchResultCache,
+                placeReminderSuppressed = placeReminderSuppressed,
+                onReenablePlaceReminder = vm::reenablePlaceReminder
             )
         }
     }
@@ -380,9 +423,15 @@ internal fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
     var selectedTab by remember { mutableStateOf(MainTab.SEARCH) }
     var selectedPhotoId by remember { mutableStateOf<Long?>(null) }
     var selectedPhotoIds by remember { mutableStateOf<List<Long>>(emptyList()) }
+    var albumsSubSourceType by remember { mutableStateOf<PhotoSourceType?>(null) }
+    var returnToSourceSubAlbumType by remember { mutableStateOf<PhotoSourceType?>(null) }
+    var activeSearchScanOverlay by remember { mutableStateOf<String?>(null) }
+    // QA27：只有一格，在類似結果中再找類似也不疊加，返回時一律回到最初那張
+    var timelineOrigin by rememberSaveable { mutableStateOf<TimelineOrigin?>(null) }
 
     LaunchedEffect(pendingExampleQuery) {
         val example = pendingExampleQuery ?: return@LaunchedEffect
+        timelineOrigin = null
         selectedTab = MainTab.SEARCH
         vm.submitSearch(example)
         pendingExampleQuery = null
@@ -400,10 +449,20 @@ internal fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
 
     val searchState by vm.searchState.collectAsStateWithLifecycle()
     val timelinePhotos by vm.timelinePhotos.collectAsStateWithLifecycle()
+    val onTimeline = selectedTab == MainTab.TIMELINE
+    // 查看類似畫面期間時間軸只是隱藏，返回時欄數與捲動位置才會與離開時相同
+    val keepTimeline = onTimeline || timelineOrigin != null
+    LaunchedEffect(timelinePhotos, keepTimeline) { if (!keepTimeline) prepareTimelineGrouping(timelinePhotos) }
+    // 類似結果被清除，或改了文字、篩選而成為另一次搜尋時，返回目標即失效；重試與權限重新同步會保留標題，不受影響
+    val showsDirectResults = searchState.activeHeaderTitle != null &&
+        !searchState.filter.hasActiveConstraints && searchState.draftQuery.isEmpty()
+    LaunchedEffect(showsDirectResults) { if (!showsDirectResults) timelineOrigin = null }
     val categories by vm.categories.collectAsStateWithLifecycle()
     val buckets by vm.buckets.collectAsStateWithLifecycle()
     val cities by vm.cities.collectAsStateWithLifecycle()
     val sourceCounts by vm.sourceCounts.collectAsStateWithLifecycle()
+    val screenshotSourceAppSummary by vm.screenshotSourceAppSummary.collectAsStateWithLifecycle()
+    val downloadedSourceAppSummary by vm.downloadedSourceAppSummary.collectAsStateWithLifecycle()
     val cityCounts by vm.cityCounts.collectAsStateWithLifecycle()
     val smartAlbums by vm.smartAlbums.collectAsStateWithLifecycle()
     val recentSearches by vm.recentSearches.collectAsStateWithLifecycle()
@@ -417,17 +476,48 @@ internal fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
         snackbarScope.launch { snackbarHostState.showSnackbar(msg) }
     }
 
+    /** 由類似結果回到時間軸並重新開啟 [origin]；照片已刪除、撤權或換成另一張時只回時間軸 */
+    fun returnToTimeline(origin: TimelineOrigin) {
+        timelineOrigin = null
+        vm.clearSearch()
+        selectedTab = MainTab.TIMELINE
+        if (timelinePhotos.none { it.mediaId == origin.mediaId && it.mediaInstanceId == origin.mediaInstanceId }) {
+            showToast("原本的照片已無法查看")
+            return
+        }
+        openPhotoViewer(origin.mediaId, timelinePhotos.map { it.mediaId })
+        // 清單可能晚於資料庫一步更新：再核對一次，否則從未讀到照片的詳情頁不會自行關閉
+        val loadStamp = loadPhotoStamp ?: return
+        snackbarScope.launch {
+            val stamp = loadStamp(origin.mediaId)
+            val isSamePhoto = stamp != null && stamp.isVisible && stamp.mediaInstanceId == origin.mediaInstanceId
+            if (!isSamePhoto && selectedPhotoId == origin.mediaId) closePhotoViewer()
+        }
+    }
+
     // 多層系統返回鍵邏輯，避免直接退出 App
     BackHandler(
         enabled = selectedPhotoId != null ||
+            activeSearchScanOverlay != null ||
             showSettings ||
-            (selectedTab == MainTab.SEARCH && (searchState.filter.hasActiveConstraints || searchState.draftQuery.isNotEmpty())) ||
+            (selectedTab == MainTab.SEARCH && (returnToSourceSubAlbumType != null || searchState.hasContentToClear())) ||
+            timelineOrigin != null ||
             selectedTab != MainTab.SEARCH
     ) {
+        val origin = timelineOrigin
         when {
             selectedPhotoId != null -> closePhotoViewer()
+            activeSearchScanOverlay != null -> activeSearchScanOverlay = null
             showSettings -> showSettings = false
-            selectedTab == MainTab.SEARCH && (searchState.filter.hasActiveConstraints || searchState.draftQuery.isNotEmpty()) -> vm.clearSearch()
+            origin != null -> returnToTimeline(origin)
+            selectedTab == MainTab.SEARCH && returnToSourceSubAlbumType != null -> {
+                val targetSource = returnToSourceSubAlbumType
+                returnToSourceSubAlbumType = null
+                vm.clearSearch()
+                albumsSubSourceType = targetSource
+                selectedTab = MainTab.ALBUMS
+            }
+            selectedTab == MainTab.SEARCH && searchState.hasContentToClear() -> vm.clearSearch()
             selectedTab != MainTab.SEARCH -> selectedTab = MainTab.SEARCH
         }
     }
@@ -467,7 +557,8 @@ internal fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                         NavigationBarItem(
                             selected = selectedTab == tab,
                             onClick = {
-                                if (tab == MainTab.SEARCH && selectedTab == MainTab.SEARCH) {
+                                timelineOrigin = null
+                                if (tab == MainTab.SEARCH &&selectedTab == MainTab.SEARCH) {
                                     vm.clearSearch()
                                 } else {
                                     selectedTab = tab
@@ -481,6 +572,16 @@ internal fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
             }
         ) { innerPadding ->
             Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+                if (keepTimeline) {
+                    RetainedPage(visible = onTimeline) {
+                        TimelineScreen(
+                            photos = timelinePhotos,
+                            jumpToMediaId = pendingTimelineJumpId,
+                            onJumpConsumed = vm::consumeTimelineJump,
+                            onPhotoClick = ::openPhotoViewer
+                        )
+                    }
+                }
                 when (selectedTab) {
                     MainTab.SEARCH -> SearchScreen(
                         state = searchState,
@@ -528,18 +629,35 @@ internal fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                         onRetrySearch = vm::retrySearch,
                         onQueryStateChange = vm::updateQuery,
                         onFirstThumbVisible = vm::reportFirstThumbVisible,
-                        onFirstScreenComplete = vm::reportFirstScreenComplete
+                        onFirstScreenComplete = vm::reportFirstScreenComplete,
+                        placeHint = placeHint,
+                        onResolvePlaceBatch = { batch ->
+                            vm.resolvePlaceBatch(batch)
+                            showToast("開始解析 ${batch.size} 張照片的地點，可到設定查看進度或停止")
+                        },
+                        onSnoozePlaceHint = vm::snoozePlaceHint,
+                        onConfirmOldPlacesHandled = vm::confirmOldPlacesHandled,
+                        onPlaceHintDismissed = vm::refreshPlaceHint,
+                        onOpenDuplicatePhotos = { activeSearchScanOverlay = "duplicates" },
+                        onOpenSimilarPhotos = { activeSearchScanOverlay = "similar" }
                     )
 
                     MainTab.ALBUMS -> AlbumsScreen(
                         eventCapsules = eventCapsules,
                         sourceCounts = sourceCounts,
+                        sourceAppSummaries = mapOf(
+                            PhotoSourceType.SCREENSHOT to screenshotSourceAppSummary,
+                            PhotoSourceType.DOWNLOADED to downloadedSourceAppSummary
+                        ),
+                        selectedSourceSubAlbumType = albumsSubSourceType,
+                        onSelectedSourceSubAlbumTypeChange = { albumsSubSourceType = it },
                         categories = categories,
                         smartAlbums = smartAlbums,
                         buckets = buckets,
                         cities = cities,
                         venues = venues,
                         onEventCapsuleClick = { capsule ->
+                            returnToSourceSubAlbumType = null
                             vm.openEventCapsule(capsule)
                             selectedTab = MainTab.SEARCH
                         },
@@ -548,14 +666,22 @@ internal fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                             showToast(if (newTitle.isBlank()) "已恢復自動活動名稱" else "已命名活動「${newTitle.trim()}」")
                         },
                         onSourceTypeClick = { src ->
+                            returnToSourceSubAlbumType = null
                             vm.openSourceTypeInSearch(src)
                             selectedTab = MainTab.SEARCH
                         },
+                        onSourceAppClick = { src, selection ->
+                            returnToSourceSubAlbumType = src
+                            vm.openSourceAppInSearch(src, selection)
+                            selectedTab = MainTab.SEARCH
+                        },
                         onCategoryClick = { key, title ->
+                            returnToSourceSubAlbumType = null
                             vm.openCategoryInSearch(key, title)
                             selectedTab = MainTab.SEARCH
                         },
                         onSmartAlbumClick = { album ->
+                            returnToSourceSubAlbumType = null
                             vm.openSmartAlbumInSearch(album)
                             selectedTab = MainTab.SEARCH
                         },
@@ -575,17 +701,25 @@ internal fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                         },
                         onDeleteSmartAlbum = vm::deleteSmartAlbum,
                         onBucketClick = { bucket ->
+                            returnToSourceSubAlbumType = null
                             vm.openBucketInSearch(bucket)
                             selectedTab = MainTab.SEARCH
-                        }
+                        },
+                        onOpenDuplicatePhotos = { activeSearchScanOverlay = "duplicates" },
+                        onOpenSimilarPhotos = { activeSearchScanOverlay = "similar" }
                     )
 
-                    MainTab.TIMELINE -> TimelineScreen(
-                        photos = timelinePhotos,
-                        jumpToMediaId = pendingTimelineJumpId,
-                        onJumpConsumed = vm::consumeTimelineJump,
-                        onPhotoClick = ::openPhotoViewer
-                    )
+                    // 由上方的 RetainedPage 顯示
+                    MainTab.TIMELINE -> Unit
+                }
+            }
+        }
+
+        if (activeSearchScanOverlay != null) {
+            Surface(modifier = Modifier.fillMaxSize()) {
+                when (activeSearchScanOverlay) {
+                    "duplicates" -> DuplicatePhotosScreen(onBack = { activeSearchScanOverlay = null })
+                    "similar" -> SimilarPhotosScreen(onBack = { activeSearchScanOverlay = null })
                 }
             }
         }
@@ -595,7 +729,8 @@ internal fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                 photoIds = selectedPhotoIds,
                 initialPhotoId = selectedPhotoId!!,
                 loadPhoto = vm::observePhoto,
-                highlightTerms = searchState.highlightTerms,
+                loadStamp = loadPhotoStamp,
+                highlightTerms = searchState.displayedHighlightTerms(),
                 onBack = ::closePhotoViewer,
                 onToggleFavorite = vm::toggleFavorite,
                 onDeletedConfirmed = { deletedId ->
@@ -612,16 +747,22 @@ internal fun PicnickRoot(vm: PicnickViewModel = viewModel()) {
                     }
                 },
                 onFindSameSession = { target ->
+                    timelineOrigin = null
                     vm.openSameSession(target)
                     closePhotoViewer()
                     selectedTab = MainTab.SEARCH
                 },
                 onFindSimilar = { target ->
+                    // 目前檢視的這張，不一定是當初點開的那張；由類似結果再找類似時保留原目標
+                    if (selectedTab == MainTab.TIMELINE) {
+                        timelineOrigin = TimelineOrigin(target.mediaId, target.mediaInstanceId)
+                    }
                     vm.openSimilarPhotos(target)
                     closePhotoViewer()
                     selectedTab = MainTab.SEARCH
                 },
                 onJumpToTimeline = { mediaId ->
+                    timelineOrigin = null
                     vm.requestJumpToTimeline(mediaId)
                     closePhotoViewer()
                     selectedTab = MainTab.TIMELINE

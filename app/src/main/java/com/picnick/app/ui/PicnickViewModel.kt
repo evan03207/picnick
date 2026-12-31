@@ -1,6 +1,7 @@
 package com.picnick.app.ui
 
 import android.app.Application
+import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -9,28 +10,43 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.MediaStore
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.picnick.app.PicnickApp
 import com.picnick.app.ai.ModelDownloadState
 import com.picnick.app.data.geo.OfflineGeoResolver
+import com.picnick.app.data.geo.OfflinePlace
+import com.picnick.app.data.geo.PhotoIdentity
 import com.picnick.app.data.geo.PlaceNameLocalizer
+import com.picnick.app.data.geo.PlaceResolutionStore
+import com.picnick.app.data.geo.RecentPlaceFailures
+import com.picnick.app.data.geo.getVisibleValidGpsIdentities
+import com.picnick.app.data.geo.hasValidGps
+import com.picnick.app.data.geo.identity
 import com.picnick.app.data.knowledge.KnowledgeSnapshot
 import com.picnick.app.data.knowledge.KnowledgeSyncState
 import com.picnick.app.data.knowledge.KnowledgeSyncWorker
 import com.picnick.app.data.local.BucketCount
 import com.picnick.app.data.local.CategoryCount
 import com.picnick.app.data.local.CityCount
+import com.picnick.app.data.local.EmbeddingFingerprint
 import com.picnick.app.data.local.EventLabelEntity
 import com.picnick.app.data.local.IndexProgressStats
 import com.picnick.app.data.local.PhotoEntity
+import com.picnick.app.data.local.PhotoGpsRow
 import com.picnick.app.data.local.PhotoSourceType
 import com.picnick.app.data.local.RecentSearchEntity
 import com.picnick.app.data.local.SmartAlbumEntity
 import com.picnick.app.data.local.SourceCount
 import com.picnick.app.data.local.TimelinePhotoRow
+import com.picnick.app.data.local.VisibleIndexFingerprint
 import com.picnick.app.data.media.MediaAccessLevel
+import com.picnick.app.data.media.MediaStoreScanner
 import com.picnick.app.data.media.MediaSyncResult
+import com.picnick.app.data.media.SourceAppAlbumSummary
+import com.picnick.app.data.media.SourceAppClassifier
+import com.picnick.app.data.media.SourceAppSelection
 import com.picnick.app.data.settings.AppPreferences
 import com.picnick.app.data.settings.IndexingPreferences
 import com.picnick.app.domain.EventCapsule
@@ -40,16 +56,21 @@ import com.picnick.app.domain.SearchFilter
 import com.picnick.app.domain.SearchResultItem
 import com.picnick.app.domain.SearchScope
 import com.picnick.app.domain.SearchSpanCollector
+import com.picnick.app.domain.SearchStage
 import com.picnick.app.domain.SearchTelemetryContext
 import com.picnick.app.domain.SearchTelemetrySnapshot
 import com.picnick.app.domain.SearchTimingRecord
 import com.picnick.app.domain.TimeRangeFilter
 import com.picnick.app.domain.VisualConceptResolver
 import com.picnick.app.indexing.IndexCoordinator
+import com.picnick.app.ui.screens.PlacePrecisionHintPrefs
+import com.picnick.app.ui.screens.shouldShowPrecisePlaceHint
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -63,6 +84,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicLong
 
 sealed interface PlaceResolveState {
     data object Idle : PlaceResolveState
@@ -95,8 +117,44 @@ data class SearchUiState(
     val preliminaryCount: Int? = null,
     val isAiInferencePath: Boolean = false,
     val elapsedMs: Long = 0L,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    /** 引擎目前實際執行到的階段；尚未回報時為 null。 */
+    val searchStage: SearchStage? = null,
+    /** 編輯草稿期間仍顯示的上次完成結果；與草稿、目前條件及相簿儲存完全分離。 */
+    val retained: SearchResultSnapshot? = null
 )
+
+/** 一次已完成搜尋的結果及其送出時的條件。 */
+data class SearchResultSnapshot(
+    val filter: SearchFilter,
+    val activeHeaderTitle: String?,
+    val results: List<SearchResultItem>,
+    val highlightTerms: List<String>,
+    val querySeq: Long
+)
+
+internal fun SearchUiState.toResultSnapshot() = SearchResultSnapshot(
+    filter = filter,
+    activeHeaderTitle = activeHeaderTitle,
+    results = results,
+    highlightTerms = highlightTerms,
+    querySeq = querySeq
+)
+
+/** 搜尋分頁按返回鍵時是否還有內容可清；草稿已清空但仍保留上次結果時也算。 */
+internal fun SearchUiState.hasContentToClear(): Boolean =
+    filter.hasActiveConstraints || draftQuery.isNotEmpty() || retained != null
+
+/** 目前畫面上那批結果的高亮詞；保留結果期間沿用當次送出的詞。 */
+internal fun SearchUiState.displayedHighlightTerms(): List<String> =
+    retained?.highlightTerms ?: highlightTerms
+
+/** 只保留已完成且非空的結果；進行中、取消或失敗的搜尋不留下任何畫面。 */
+private fun SearchUiState.snapshotForDraftEdit(): SearchResultSnapshot? = when (phase) {
+    SearchPhase.COMPLETED -> if (results.isNotEmpty()) toResultSnapshot() else null
+    SearchPhase.IDLE -> retained
+    else -> null
+}
 
 class PicnickViewModel(application: Application) : AndroidViewModel(application) {
     private val container = (application as PicnickApp).container
@@ -117,6 +175,26 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
 
     val sourceCounts: StateFlow<List<SourceCount>> = container.photoDao.observeSourceCounts()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val screenshotSourceAppSummary: StateFlow<SourceAppAlbumSummary> = container.photoDao
+        .observeVisiblePhotosBySourceType(PhotoSourceType.SCREENSHOT.key)
+        .map { rows -> SourceAppClassifier.buildSummary(PhotoSourceType.SCREENSHOT, rows) }
+        .flowOn(Dispatchers.Default)
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5_000),
+            SourceAppAlbumSummary(PhotoSourceType.SCREENSHOT)
+        )
+
+    val downloadedSourceAppSummary: StateFlow<SourceAppAlbumSummary> = container.photoDao
+        .observeVisiblePhotosBySourceType(PhotoSourceType.DOWNLOADED.key)
+        .map { rows -> SourceAppClassifier.buildSummary(PhotoSourceType.DOWNLOADED, rows) }
+        .flowOn(Dispatchers.Default)
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5_000),
+            SourceAppAlbumSummary(PhotoSourceType.DOWNLOADED)
+        )
 
     val cityCounts: StateFlow<List<CityCount>> = container.photoDao.observeCityCounts()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -172,6 +250,15 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     private val _placeResolveState = MutableStateFlow<PlaceResolveState>(PlaceResolveState.Idle)
     val placeResolveState: StateFlow<PlaceResolveState> = _placeResolveState.asStateFlow()
 
+    private val _placeHint = MutableStateFlow<PlaceHintState>(PlaceHintState.Hidden)
+    val placeHint: StateFlow<PlaceHintState> = _placeHint.asStateFlow()
+
+    /** 使用者按過「稍後」或「不再提醒」，設定頁據此提供重新開啟。 */
+    private val _placeReminderSuppressed = MutableStateFlow(false)
+    val placeReminderSuppressed: StateFlow<Boolean> = _placeReminderSuppressed.asStateFlow()
+
+    private val placeResolution = PlaceResolutionStore(appContext, container.photoDao)
+
     private val _failedIndexCount = MutableStateFlow(0)
     val failedIndexCount: StateFlow<Int> = _failedIndexCount.asStateFlow()
 
@@ -182,11 +269,31 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
 
     internal var elapsedMsProvider: () -> Long = { SystemClock.elapsedRealtime() }
     internal var nanoTimeProvider: () -> Long = { SystemClock.elapsedRealtimeNanos() }
+    internal var syncClockMsProvider: () -> Long = { System.currentTimeMillis() }
     internal var prewarmResourceConstrainedProvider: (() -> Boolean)? = null
+
+    private data class SearchDataSnapshot(
+        val visibleIndex: VisibleIndexFingerprint,
+        val embedding: EmbeddingFingerprint,
+        val placeUpdateCount: Long
+    )
+
+    private val placeUpdateCounter = AtomicLong(0L)
+    private val searchDataSnapshotLock = Any()
+    private val searchDataSnapshotBySeq = object : LinkedHashMap<Long, SearchDataSnapshot>(32, 0.75f, false) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, SearchDataSnapshot>?): Boolean = size > 32
+    }
 
     private var searchJob: Job? = null
     private var stageTimerJob: Job? = null
     private var placeResolveJob: Job? = null
+    private val placeResolveLock = Any()
+    private var placeResolveGeneration: Long = 0L
+
+    /** 從使用者同意到批次收尾為止；以下三項皆由 placeResolveLock 保護。 */
+    private var placeBatchInFlight = false
+    private var placeHintGeneration: Long = 0L
+    private var placeHintJob: Job? = null
     private var accessSyncJob: Job? = null
     private var conceptPrewarmJob: Job? = null
     private var currentQuerySeq: Long = 0L
@@ -297,8 +404,16 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
         quickStartLimit: Int = 30,
         forceResync: Boolean = false
     ) {
-        val now = System.currentTimeMillis()
+        val now = syncClockMsProvider()
         val prevLevel = lastObservedAccessLevel
+        // 撤權、授權層級變動或 PARTIAL 重新改選時，須在任何早退之前停止送出座標，並收起先前保留的結果
+        if (level == MediaAccessLevel.NONE || level != prevLevel ||
+            (level == MediaAccessLevel.PARTIAL && forceResync)
+        ) {
+            stopPlaceBatch()
+            hidePlaceHint()
+            _searchState.update { it.copy(retained = null) }
+        }
         if (level == MediaAccessLevel.NONE) {
             lastObservedAccessLevel = MediaAccessLevel.NONE
             lastQuickStartLimitEnqueued = 0
@@ -369,12 +484,15 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
                     preliminaryCount = null,
                     elapsedMs = 0L,
                     errorMessage = null,
-                    isSearching = true
+                    isSearching = true,
+                    searchStage = null
                 )
             }
         }
         val expectedSeq = pendingSyncSeq ?: syncObservedSeq
         accessSyncJob = viewModelScope.launch {
+            // 必須在同步加入新照片之前記下升級前的舊集合
+            placeResolution.ensureInitialized()
             val syncResult = container.mediaStoreScanner.syncMediaStoreWithResult()
             val curState = _searchState.value
             val stillHasActiveSearch = curState.filter.hasActiveConstraints ||
@@ -384,12 +502,39 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
                 curState.phase != SearchPhase.CANCELLED &&
                 curState.phase != SearchPhase.IDLE
             if (syncResult is MediaSyncResult.Success && hadActiveSearch && notSupersededByUser && stillHasActiveSearch) {
-                if (curState.filter.hasActiveConstraints) {
-                    triggerSearch(debounceMs = 0L)
-                } else if (savedRetryAction != null) {
-                    savedRetryAction.invoke()
+                val shouldRerun = if (forceResync || levelChanged || syncResult.hasChanges || curState.phase == SearchPhase.FAILED) {
+                    true
+                } else {
+                    val baselineSnapshot = synchronized(searchDataSnapshotLock) {
+                        searchDataSnapshotBySeq[expectedSeq]
+                    }
+                    if (baselineSnapshot == null) {
+                        !curState.isSearching
+                    } else {
+                        captureSearchDataSnapshot() != baselineSnapshot
+                    }
+                }
+                if (shouldRerun) {
+                    val latestState = _searchState.value
+                    val stillNotSuperseded = currentQuerySeq == expectedSeq &&
+                        latestState.phase != SearchPhase.CANCELLED &&
+                        latestState.phase != SearchPhase.IDLE
+                    val stillActive = latestState.filter.hasActiveConstraints ||
+                        latestState.activeHeaderTitle != null ||
+                        lastRetryAction != null
+                    if (stillNotSuperseded && stillActive) {
+                        if (latestState.filter.hasActiveConstraints) {
+                            triggerSearch(debounceMs = 0L)
+                        } else if (savedRetryAction != null) {
+                            savedRetryAction.invoke()
+                        }
+                    }
                 }
             } else if (syncResult !is MediaSyncResult.Success && hadActiveSearch && notSupersededByUser && stillHasActiveSearch) {
+                searchJob?.cancel()
+                searchJob = null
+                stageTimerJob?.cancel()
+                stageTimerJob = null
                 _searchState.update {
                     it.copy(
                         results = emptyList(),
@@ -398,15 +543,22 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
                         preliminaryCount = null,
                         phase = SearchPhase.FAILED,
                         isSearching = false,
+                        searchStage = null,
                         errorMessage = "權限或相片同步未完成，請重試"
                     )
                 }
+            }
+            if (syncResult is MediaSyncResult.Success) {
+                pruneDisplayedResults()
+                refreshPlaceHint()
             }
             val prefs = container.preferences.preferences.first()
             if (prefs.autoUpdateKnowledgePacks && (levelChanged || prevLevel == null)) {
                 KnowledgeSyncWorker.scheduleWeekly(appContext, wifiOnly = true)
             }
             if (!prefs.isIndexingPaused && syncResult is MediaSyncResult.Success) {
+                // 先接續鎖屏時讓出的索引，它的剩餘張數可能多於以下的即時索引
+                IndexCoordinator.resumeDeferred(appContext, container.preferences)
                 val effectiveLimit = if (levelChanged || needsWiderEnqueue) quickStartLimit else 30
                 if (effectiveLimit > lastQuickStartLimitEnqueued || (levelChanged && lastQuickStartLimitEnqueued == 0)) {
                     lastQuickStartLimitEnqueued = maxOf(lastQuickStartLimitEnqueued, effectiveLimit)
@@ -517,19 +669,17 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
         filter.copy(query = filter.query.trim())
 
     /**
-     * S4：僅編輯搜尋草稿，不觸發自動搜尋、文字推論、L1/L2 快取讀寫或歷史紀錄寫入。
-     * 草稿文字實際變動時立即取消在途請求並隔離舊結果／舊張數；純游標移動（文字未變）不清空畫面。
+     * S4 / QA-40：僅編輯搜尋草稿，不觸發自動搜尋、文字推論、L1/L2 快取讀寫或歷史紀錄寫入。
+     * 草稿文字實際變動時立即取消在途請求並清空舊結果／舊張數；上次已完成的結果另存於 [SearchUiState.retained] 供唯讀顯示；
+     * 純游標移動或送出後 IME 對相同文字回傳組字狀態變化（文字未變）不得清空剛送出的搜尋結果。
      */
     fun updateQuery(query: String, isComposing: Boolean = false) {
-        isImeComposing = isComposing
         val cur = _searchState.value
         val textChanged = query != cur.draftQuery
         if (!textChanged) {
-            if (isComposing && (searchJob?.isActive == true || cur.results.isNotEmpty())) {
-                invalidateActiveSearchForDraftEdit(query)
-            }
             return
         }
+        isImeComposing = isComposing
         invalidateActiveSearchForDraftEdit(query)
     }
 
@@ -559,7 +709,9 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
                 isAiInferencePath = false,
                 elapsedMs = 0L,
                 errorMessage = null,
-                isSearching = false
+                isSearching = false,
+                searchStage = null,
+                retained = it.snapshotForDraftEdit()
             )
         }
     }
@@ -608,7 +760,9 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
                     isAiInferencePath = false,
                     elapsedMs = 0L,
                     errorMessage = null,
-                    isSearching = false
+                    isSearching = false,
+                    searchStage = null,
+                    retained = null
                 )
             }
             return
@@ -644,6 +798,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
         _searchState.update {
             val nextOnlyScreenshots = !it.filter.onlyScreenshots
             it.copy(
+                activeHeaderTitle = null,
                 filter = it.filter.copy(
                     onlyScreenshots = nextOnlyScreenshots,
                     sourceType = if (nextOnlyScreenshots) {
@@ -652,7 +807,8 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
                         null
                     } else {
                         it.filter.sourceType
-                    }
+                    },
+                    sourceApp = null
                 )
             )
         }
@@ -662,8 +818,10 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     fun setSourceTypeFilter(sourceType: PhotoSourceType?) {
         _searchState.update {
             it.copy(
+                activeHeaderTitle = null,
                 filter = it.filter.copy(
                     sourceType = sourceType,
+                    sourceApp = null,
                     onlyScreenshots = (sourceType == PhotoSourceType.SCREENSHOT)
                 )
             )
@@ -752,6 +910,24 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
                 onlyScreenshots = (sourceType == PhotoSourceType.SCREENSHOT)
             ),
             activeHeaderTitle = "來源：${sourceType.label}"
+        )
+        triggerSearch(0L)
+    }
+
+    fun openSourceAppInSearch(sourceType: PhotoSourceType, selection: SourceAppSelection) {
+        isImeComposing = false
+        val (sourceAppFilter, labelSuffix) = when (selection) {
+            SourceAppSelection.All -> null to "全部"
+            is SourceAppSelection.App -> selection.appName to selection.appName
+            SourceAppSelection.Unknown -> SourceAppClassifier.UNKNOWN_APP_FILTER to SourceAppClassifier.UNKNOWN_LABEL
+        }
+        _searchState.value = SearchUiState(
+            filter = SearchFilter(
+                sourceType = sourceType,
+                sourceApp = sourceAppFilter,
+                onlyScreenshots = (sourceType == PhotoSourceType.SCREENSHOT)
+            ),
+            activeHeaderTitle = "來源：${sourceType.label} · $labelSuffix"
         )
         triggerSearch(0L)
     }
@@ -874,6 +1050,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
                 }
                 stageTimerJob = localTimer
                 try {
+                    recordSearchDataSnapshot(seq)
                     val items = withContext(SearchTelemetryContext(spanCollector)) { block() }
                     localTimer.cancel()
                     if (stageTimerJob === localTimer) stageTimerJob = null
@@ -997,58 +1174,251 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun reResolveAllPlaces() {
-        if (_placeResolveState.value is PlaceResolveState.Running) return
+    /** 僅允許目前批次更新狀態，避免已取消的舊批次覆寫新批次。 */
+    private fun publishPlaceResolveState(generation: Long, state: PlaceResolveState) {
+        synchronized(placeResolveLock) {
+            if (generation == placeResolveGeneration) {
+                _placeResolveState.value = state
+            }
+        }
+    }
+
+    /** 直接向 MediaStore 確認該照片仍在授權範圍內，且內容與取得座標時相同。 */
+    private fun isMediaStillReadable(mediaId: Long, expectedDateModifiedSeconds: Long): Boolean =
+        try {
+            appContext.contentResolver.query(
+                ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, mediaId),
+                arrayOf(MediaStore.Images.Media._ID, MediaStore.Images.Media.DATE_MODIFIED),
+                null,
+                null,
+                null
+            )?.use { c ->
+                val idCol = c.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+                val modifiedCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_MODIFIED)
+                var readable = false
+                while (!readable && c.moveToNext()) {
+                    readable = c.getLong(idCol) == mediaId &&
+                        c.getLong(modifiedCol) == expectedDateModifiedSeconds
+                }
+                readable
+            } ?: false
+        } catch (_: Exception) {
+            false
+        }
+
+    /** 設定頁的手動全量重解析；呼叫前必須已取得本次同意。 */
+    fun reResolveAllPlaces() = startPlaceBatch(batch = null)
+
+    /** 只解析使用者看到並同意的那批照片；呼叫前必須已取得本次同意。 */
+    fun resolvePlaceBatch(batch: PlaceResolveBatch) {
+        if (batch.photos.isNotEmpty()) startPlaceBatch(batch)
+    }
+
+    /** [batch] 為 null 時處理全部可見且具有效 GPS 的照片；無效座標一律不送出。 */
+    private fun startPlaceBatch(batch: PlaceResolveBatch?) {
+        val startLevel = MediaStoreScanner.resolveMediaAccessLevel(appContext)
+        if (startLevel == MediaAccessLevel.NONE) {
+            stopPlaceBatch()
+            hidePlaceHint()
+            return
+        }
+        val generation = synchronized(placeResolveLock) {
+            if (placeBatchInFlight) return
+            placeBatchInFlight = true
+            ++placeResolveGeneration
+        }
+        hidePlaceHint()
         placeResolveJob?.cancel()
         placeResolveJob = viewModelScope.launch(Dispatchers.IO) {
+            var updated = 0
             try {
-                OfflineGeoResolver.clearCache()
+                placeResolution.ensureInitialized()
+                if (batch == null) OfflineGeoResolver.clearCache()
                 val photos = container.photoDao.getPhotosWithGpsLite()
+                    .filter { it.hasValidGps() && (batch == null || it.identity() in batch.photos) }
                 val total = photos.size
                 if (total == 0) {
-                    _placeResolveState.value = PlaceResolveState.Done(updated = 0, total = 0)
+                    publishPlaceResolveState(generation, PlaceResolveState.Done(updated = 0, total = 0))
                     return@launch
                 }
-                _placeResolveState.value = PlaceResolveState.Running(done = 0, total = total)
-                var updated = 0
+                publishPlaceResolveState(generation, PlaceResolveState.Running(done = 0, total = total))
+                placeResolution.beginBatch(
+                    photos = photos.map { it.identity() },
+                    includesOldPhotos = batch == null || batch.answersOldPhotosQuestion
+                )
+                val recentFailures = RecentPlaceFailures { elapsedMsProvider() }
                 photos.forEachIndexed { idx, p ->
+                    val readable = isMediaStillReadable(p.mediaId, p.dateModifiedSeconds)
+                    // 權限與取消檢查放在最後，緊鄰送出座標之前
+                    if (MediaStoreScanner.resolveMediaAccessLevel(appContext) != startLevel) {
+                        publishPlaceResolveState(generation, PlaceResolveState.Idle)
+                        return@launch
+                    }
+                    ensureActive()
+                    if (!readable) {
+                        publishPlaceResolveState(
+                            generation,
+                            PlaceResolveState.Running(done = idx + 1, total = total)
+                        )
+                        return@forEachIndexed
+                    }
                     val place = OfflineGeoResolver.resolvePrecise(
                         context = appContext,
                         lat = p.latitude,
                         lon = p.longitude,
                         forceRefresh = false,
-                        allowOfflineFallback = false
+                        allowOfflineFallback = false,
+                        recentFailures = recentFailures
                     )
-                    if (place != null && (place.cityName != p.cityName || place.countryName != p.countryName)) {
-                        val rows = container.photoDao.updatePlaceGuarded(
-                            mediaId = p.mediaId,
-                            expectedDateModifiedSeconds = p.dateModifiedSeconds,
-                            expectedContentVersion = p.contentVersion,
-                            expectedLatitude = p.latitude,
-                            expectedLongitude = p.longitude,
-                            cityName = place.cityName,
-                            countryName = place.countryName,
-                            expectedMediaInstanceId = p.mediaInstanceId
-                        )
-                        if (rows > 0) updated++
+                    // 已取得答案後，地點與成功紀錄要一起寫完，避免取消時只留下一半
+                    if (place != null && withContext(NonCancellable) { applyResolvedPlace(p, place) }) {
+                        updated++
                     }
                     val done = idx + 1
                     if (done % 5 == 0 || done == total) {
-                        _placeResolveState.value = PlaceResolveState.Running(done = done, total = total)
+                        publishPlaceResolveState(generation, PlaceResolveState.Running(done = done, total = total))
                     }
                 }
-                _placeResolveState.value = PlaceResolveState.Done(updated = updated, total = total)
+                publishPlaceResolveState(generation, PlaceResolveState.Done(updated = updated, total = total))
             } catch (e: CancellationException) {
-                _placeResolveState.value = PlaceResolveState.Idle
+                publishPlaceResolveState(generation, PlaceResolveState.Idle)
                 throw e
+            } finally {
+                // 地點改變後，相同搜尋不可再取回解析前的快取結果
+                if (updated > 0) container.searchEngine.bumpIndexGeneration()
+                synchronized(placeResolveLock) {
+                    if (generation == placeResolveGeneration) placeBatchInFlight = false
+                }
+                refreshPlaceHint()
             }
         }
     }
 
+    /** 寫回地點並記錄成功，地點沒變也算成功；照片已換或不可見時兩者皆不寫。回傳地點是否有變動。 */
+    private suspend fun applyResolvedPlace(photo: PhotoGpsRow, place: OfflinePlace): Boolean {
+        val changed = place.cityName != photo.cityName || place.countryName != photo.countryName
+        val stillCurrent = if (changed) {
+            container.photoDao.updatePlaceGuarded(
+                mediaId = photo.mediaId,
+                expectedDateModifiedSeconds = photo.dateModifiedSeconds,
+                expectedContentVersion = photo.contentVersion,
+                expectedLatitude = photo.latitude,
+                expectedLongitude = photo.longitude,
+                cityName = place.cityName,
+                countryName = place.countryName,
+                expectedMediaInstanceId = photo.mediaInstanceId
+            ) > 0
+        } else {
+            val stamp = container.photoDao.getPhotoVisibilityStamp(photo.mediaId)
+            stamp != null && stamp.isVisible &&
+                stamp.mediaInstanceId == photo.mediaInstanceId &&
+                stamp.contentVersion == photo.contentVersion
+        }
+        if (stillCurrent) {
+            placeResolution.recordSuccess(photo.identity())
+            if (changed) placeUpdateCounter.incrementAndGet()
+        }
+        return changed && stillCurrent
+    }
+
+    private suspend fun captureSearchDataSnapshot(): SearchDataSnapshot {
+        val version = container.embedder.config.version
+        return SearchDataSnapshot(
+            visibleIndex = container.photoDao.getVisibleIndexFingerprint(),
+            embedding = container.photoDao.getEmbeddingFingerprint(version),
+            placeUpdateCount = placeUpdateCounter.get()
+        )
+    }
+
+    private suspend fun recordSearchDataSnapshot(seq: Long) {
+        val snapshot = captureSearchDataSnapshot()
+        synchronized(searchDataSnapshotLock) {
+            searchDataSnapshotBySeq[seq] = snapshot
+        }
+    }
+
     fun cancelReResolvePlaces() {
+        if (stopPlaceBatch()) refreshPlaceHint()
+    }
+
+    /** 停止送出座標但不更新提示，供緊接著要收起提示的權限變更使用。回傳當時是否有批次進行中。 */
+    private fun stopPlaceBatch(): Boolean {
         placeResolveJob?.cancel()
         placeResolveJob = null
-        _placeResolveState.value = PlaceResolveState.Idle
+        return synchronized(placeResolveLock) {
+            placeResolveGeneration++
+            _placeResolveState.value = PlaceResolveState.Idle
+            placeBatchInFlight.also { placeBatchInFlight = false }
+        }
+    }
+
+    private fun hidePlaceHint() {
+        synchronized(placeResolveLock) {
+            placeHintGeneration++
+            placeHintJob?.cancel()
+            _placeHint.value = PlaceHintState.Hidden
+        }
+    }
+
+    /** 在背景執行緒重新核對待處理照片；只讀本機資料，不會送出座標。 */
+    fun refreshPlaceHint() {
+        synchronized(placeResolveLock) {
+            val generation = ++placeHintGeneration
+            placeHintJob?.cancel()
+            placeHintJob = viewModelScope.launch(Dispatchers.IO) {
+                val dismissed = PlacePrecisionHintPrefs.isDismissed(appContext)
+                val suppressed = dismissed || placeResolution.hasSnoozed()
+                val hint = if (dismissed) PlaceHintState.Hidden else computePlaceHint()
+                synchronized(placeResolveLock) {
+                    if (generation == placeHintGeneration) {
+                        _placeReminderSuppressed.value = suppressed
+                        if (!placeBatchInFlight) _placeHint.value = hint
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun computePlaceHint(): PlaceHintState {
+        if (MediaStoreScanner.resolveMediaAccessLevel(appContext) == MediaAccessLevel.NONE) {
+            return PlaceHintState.Hidden
+        }
+        return try {
+            placeResolution.ensureInitialized()
+            val records = placeResolution.read() ?: return PlaceHintState.Hidden
+            decidePlaceHint(container.photoDao.getVisibleValidGpsIdentities(), records)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // 提示只是輔助資訊，讀不到就不顯示
+            PlaceHintState.Hidden
+        }
+    }
+
+    /** 「稍後」：記住使用者實際看到的這批，出現新的未完成照片才再提醒。 */
+    fun snoozePlaceHint(batch: PlaceResolveBatch) {
+        hidePlaceHint()
+        viewModelScope.launch {
+            placeResolution.snooze(batch.photos)
+            refreshPlaceHint()
+        }
+    }
+
+    fun confirmOldPlacesHandled() {
+        hidePlaceHint()
+        viewModelScope.launch {
+            placeResolution.declareOldPhotosHandled()
+            refreshPlaceHint()
+        }
+    }
+
+    /** 解除「稍後」與「不再提醒」；只恢復提示，不代表同意連網。 */
+    fun reenablePlaceReminder() {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { PlacePrecisionHintPrefs.reenable(appContext) }
+            placeResolution.clearSnoozed()
+            refreshPlaceHint()
+        }
     }
 
     fun refreshSettingsDiagnostics() {
@@ -1063,7 +1433,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
             container.photoDao.resetFailedIndex()
             _failedIndexCount.value = 0
             container.preferences.setIndexingPaused(false)
-            IndexCoordinator.enqueueQuickStart(appContext, limit = Int.MAX_VALUE, replaceExisting = true)
+            IndexCoordinator.enqueueUserRequested(appContext)
         }
     }
 
@@ -1115,7 +1485,8 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
                 inferredChips = emptyList(),
                 highlightTerms = emptyList(),
                 preliminaryCount = null,
-                errorMessage = null
+                errorMessage = null,
+                searchStage = null
             )
         }
     }
@@ -1192,7 +1563,39 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             container.photoDao.deleteById(mediaId)
             container.searchEngine.clearResultCache()
+            removeFromDisplayedResults { it.mediaId == mediaId }
             onDone()
+        }
+    }
+
+    /** 同步後移除畫面上已刪除、已不可見、同 ID 換圖或內容已改寫的照片；只以主鍵核對目前顯示的結果。 */
+    private suspend fun pruneDisplayedResults() {
+        val shown = _searchState.value
+        val photos = (shown.results + shown.retained?.results.orEmpty()).map { it.photo }
+        if (photos.isEmpty()) return
+        val current = HashSet<PhotoIdentity>()
+        photos.map { it.mediaId }.distinct().chunked(500).forEach { chunk ->
+            for (stamp in container.photoDao.getVisibleStamps(chunk)) {
+                current += PhotoIdentity(stamp.mediaId, stamp.mediaInstanceId, stamp.contentVersion)
+            }
+        }
+        // 只移除本次核對過的照片，查詢期間才發布的新結果不受影響
+        val gone = photos.mapTo(HashSet()) { it.identity() }
+        gone.removeAll(current)
+        if (gone.isEmpty()) return
+        removeFromDisplayedResults { it.identity() in gone }
+    }
+
+    private fun PhotoEntity.identity() = PhotoIdentity(mediaId, mediaInstanceId, contentVersion)
+
+    private fun removeFromDisplayedResults(shouldRemove: (PhotoEntity) -> Boolean) {
+        _searchState.update { state ->
+            state.copy(
+                results = state.results.filterNot { shouldRemove(it.photo) },
+                retained = state.retained
+                    ?.let { kept -> kept.copy(results = kept.results.filterNot { shouldRemove(it.photo) }) }
+                    ?.takeIf { it.results.isNotEmpty() }
+            )
         }
     }
 
@@ -1224,7 +1627,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
     fun triggerQuickIndexNow() {
         viewModelScope.launch {
             container.preferences.setIndexingPaused(false)
-            IndexCoordinator.enqueueQuickStart(appContext, limit = Int.MAX_VALUE, replaceExisting = true)
+            IndexCoordinator.enqueueUserRequested(appContext)
         }
     }
 
@@ -1239,8 +1642,8 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
                     container.photoDao.resetFailedIndex()
                     _failedIndexCount.value = 0
                     prewarmSearchEngine()
-                    if (!indexingPrefs.value.isIndexingPaused) {
-                        IndexCoordinator.enqueueQuickStart(appContext, limit = Int.MAX_VALUE, replaceExisting = true)
+                    if (!container.preferences.preferences.first().isIndexingPaused) {
+                        IndexCoordinator.restartWithReadyModel(appContext)
                     }
                 }
             }
@@ -1312,7 +1715,8 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
                     isAiInferencePath = false,
                     elapsedMs = 0L,
                     errorMessage = null,
-                    isSearching = false
+                    isSearching = false,
+                    searchStage = null
                 )
             }
             return
@@ -1351,7 +1755,9 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
                     isAiInferencePath = false,
                     elapsedMs = 0L,
                     errorMessage = null,
-                    isSearching = false
+                    isSearching = false,
+                    searchStage = null,
+                    retained = null
                 )
             }
             return
@@ -1370,7 +1776,9 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
                 isAiInferencePath = aiPath,
                 elapsedMs = 0L,
                 errorMessage = null,
-                isSearching = (debounceMs == 0L)
+                isSearching = (debounceMs == 0L),
+                searchStage = null,
+                retained = null
             )
         }
 
@@ -1469,6 +1877,7 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
                 stageTimerJob = localTimer
 
                 try {
+                    recordSearchDataSnapshot(seq)
                     val response = withContext(SearchTelemetryContext(spanCollector)) {
                         container.searchEngine.search(
                             filter = filter,
@@ -1498,6 +1907,13 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
                                     if (state.querySeq != seq) return@update state
                                     state.copy(isAiInferencePath = isAiPath)
                                 }
+                            },
+                            onStage = { stage ->
+                                if (currentQuerySeq != seq) return@search
+                                _searchState.update { state ->
+                                    if (state.querySeq != seq) return@update state
+                                    state.copy(searchStage = stage)
+                                }
                             }
                         )
                     }
@@ -1518,10 +1934,14 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
                             phase = SearchPhase.COMPLETED,
                             isSearching = false,
                             elapsedMs = totalElapsed,
-                            errorMessage = null
+                            errorMessage = null,
+                            searchStage = null
                         )
                     }
                     val publishEndNs = nanoTimeProvider()
+                    if (shouldShowPrecisePlaceHint(_searchState.value, permanentlyDismissed = false)) {
+                        refreshPlaceHint()
+                    }
                     val feedbackNs = firstFeedbackNs ?: publishEndNs
                     container.searchTelemetry.recordCompleted(
                         SearchTimingRecord(
@@ -1572,7 +1992,8 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
                             phase = SearchPhase.FAILED,
                             isSearching = false,
                             elapsedMs = totalElapsed,
-                            errorMessage = "搜尋時發生錯誤，請稍後重試"
+                            errorMessage = "搜尋時發生錯誤，請稍後重試",
+                            searchStage = null
                         )
                     }
                     val publishEndNs = nanoTimeProvider()

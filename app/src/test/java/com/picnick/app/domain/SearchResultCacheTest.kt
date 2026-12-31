@@ -224,9 +224,23 @@ class SearchResultCacheTest {
         val many = (1L..60L).map { id -> photo(id, ocr = "ticket batch") }
         db.photoDao().insertIgnore(many)
 
+        engine.fingerprintQueryCount.set(0L)
+        engine.l2CachedHitAllocations.set(0L)
+
         val res = engine.search(SearchFilter(query = "ticket", scope = SearchScope.TEXT))
         assertEquals(60, res.items.size)
         assertEquals(1L, engine.resultCacheStats().oversizedSkips)
         assertEquals(0, engine.resultCacheStats().currentEntries)
+        // 超限結果只執行 1 次搜尋前指紋查詢（0 次搜尋後二次全庫掃描），且 0 次 CachedSearchHit 配置
+        assertEquals(1L, engine.fingerprintQueryCount.get())
+        assertEquals(0L, engine.l2CachedHitAllocations.get())
+
+        // 權限與可見性核對不退化：隱藏 1 張後立即反映為 59 張
+        db.photoDao().setVisibilityByIds(listOf(60L), false)
+        val afterHide = engine.search(SearchFilter(query = "ticket", scope = SearchScope.TEXT))
+        assertEquals(59, afterHide.items.size)
+        assertEquals(2L, engine.resultCacheStats().oversizedSkips)
+        assertEquals(2L, engine.fingerprintQueryCount.get())
+        assertEquals(0L, engine.l2CachedHitAllocations.get())
     }
 }

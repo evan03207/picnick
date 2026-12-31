@@ -39,6 +39,8 @@ import com.picnick.app.PicnickApp
 import com.picnick.app.ai.ModelConfig
 import com.picnick.app.ai.ModelDownloadState
 import com.picnick.app.ai.MultimodalEmbedder
+import com.picnick.app.ai.smallModelSpecs
+import com.picnick.app.ai.useSpecs
 import com.picnick.app.data.local.EmbeddingCodec
 import com.picnick.app.data.local.IndexProgressStats
 import com.picnick.app.data.local.PhotoDao
@@ -50,6 +52,7 @@ import com.picnick.app.data.media.MediaStoreScanner
 import com.picnick.app.indexing.PhotoIndexWorker
 import com.picnick.app.ui.PicnickViewModel
 import com.picnick.app.ui.SearchPhase
+import com.picnick.app.ui.cancelAndJoinAll
 import com.picnick.app.ui.screens.SearchScreen
 import com.picnick.app.ui.theme.PicnickTheme
 import kotlinx.coroutines.CompletableDeferred
@@ -270,7 +273,7 @@ class SearchTelemetryCriticProbeTest {
     @After
     fun tearDown() {
         vm.clearSearch()
-        ReflectionHelpers.callInstanceMethod<Unit>(vm, "onCleared")
+        vm.cancelAndJoinAll { testDispatcher.scheduler.runCurrent() }
         runCatching { app.container.database.close() }
         ReflectionHelpers.setStaticField(PicnickDatabase::class.java, "instance", null)
         resetAndroidViewModelFactory()
@@ -561,7 +564,7 @@ class SearchTelemetryCriticProbeTest {
             assertEquals(0L, rec.debounceWaitMs)
         } finally {
             coldVm.clearSearch()
-            ReflectionHelpers.callInstanceMethod<Unit>(coldVm, "onCleared")
+            coldVm.cancelAndJoinAll { testDispatcher.scheduler.runCurrent() }
         }
     }
 
@@ -648,6 +651,7 @@ class SearchTelemetryCriticProbeTest {
         File(modelDir, "vision_model.onnx").writeBytes(byteArrayOf(1, 2, 3))
         File(modelDir, "text_model_int8.onnx").writeBytes(byteArrayOf(1, 2, 3))
         File(modelDir, "tokenizer.json").writeBytes(byteArrayOf(1, 2, 3))
+        app.container.modelManager.useSpecs(smallModelSpecs(vision = 3, text = 3, tokenizer = 3))
 
         val coordinator = app.container.foregroundSearchCoordinator
         val baseDao = app.container.photoDao

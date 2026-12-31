@@ -4,6 +4,7 @@ import android.content.Context
 import android.location.Address
 import android.location.Geocoder
 import android.os.Build
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -26,6 +27,25 @@ data class OfflinePlace(
 )
 
 /**
+ * 單一批次內剛查詢失敗的網格。只存在於該批次的記憶體，不代表已解析，也不影響下一批重試。
+ */
+class RecentPlaceFailures(private val nowMillis: () -> Long) {
+    private val failedAtMillis = ConcurrentHashMap<String, Long>()
+
+    internal fun isBackingOff(gridKey: String): Boolean =
+        failedAtMillis[gridKey]?.let { nowMillis() - it < BACKOFF_MILLIS } ?: false
+
+    internal fun record(gridKey: String) {
+        failedAtMillis[gridKey] = nowMillis()
+    }
+
+    companion object {
+        /** 較長的批次在網路恢復後，同一地點仍有機會成功。 */
+        const val BACKOFF_MILLIS = 30_000L
+    }
+}
+
+/**
  * 雙層地理編碼解析器：
  * 1. 優先透過 Android 系統內建 Geocoder（搭配 ~110m 網格記憶體快取，同場數十張只查一次，照片零上傳）
  *    取得如「台北市 中山區」「新北市 淡水區」「雲林縣 斗六市」等級的精準地點。
@@ -38,20 +58,35 @@ object OfflineGeoResolver {
     // 約 110 公尺網格快取，避免同地點批次查詢重複呼叫系統 Geocoder
     private val gridCache = ConcurrentHashMap<String, OfflinePlace>()
 
+    /**
+     * [recentFailures] 由同一批次的查詢共用：剛失敗過的網格短暫不再送出，直接視為這次沒有結果。
+     */
     suspend fun resolvePrecise(
         context: Context,
         lat: Double,
         lon: Double,
         forceRefresh: Boolean = false,
-        allowOfflineFallback: Boolean = true
+        allowOfflineFallback: Boolean = true,
+        recentFailures: RecentPlaceFailures? = null
     ): OfflinePlace? {
         val gridKey = "${(lat * 1000).roundToInt()},${(lon * 1000).roundToInt()}"
         if (!forceRefresh) {
             gridCache[gridKey]?.let { return it }
         }
 
-        val fromGeocoder = withContext(Dispatchers.IO) {
-            runCatching { querySystemGeocoder(context, lat, lon) }.getOrNull()
+        val fromGeocoder = if (recentFailures?.isBackingOff(gridKey) == true) {
+            null
+        } else {
+            withContext(Dispatchers.IO) {
+                try {
+                    querySystemGeocoder(context, lat, lon)
+                } catch (e: CancellationException) {
+                    // 取消不是查詢失敗
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+            }.also { if (it == null) recentFailures?.record(gridKey) }
         }
         if (fromGeocoder != null) {
             gridCache[gridKey] = fromGeocoder

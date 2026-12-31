@@ -19,6 +19,8 @@ import com.picnick.app.domain.ForegroundSearchCoordinator
 import com.picnick.app.domain.HybridSearchEngine
 import com.picnick.app.domain.SearchTelemetryTracker
 import com.picnick.app.domain.VisualConceptResolver
+import com.picnick.app.indexing.AppVisibility
+import com.picnick.app.indexing.IndexResumeSignal
 import com.picnick.app.ui.MediaStoreThumbFetcher
 import com.picnick.app.ui.VisibilityGuardInterceptor
 import com.picnick.app.ui.screens.TimelineGroupCache
@@ -124,9 +126,13 @@ class PicnickApp : Application(), ImageLoaderFactory {
     lateinit var container: AppContainer
         private set
 
+    /** 供自動索引判斷使用者是否已離開 App。 */
+    internal val visibility = AppVisibility { IndexResumeSignal.onAppVisible(this) }
+
     override fun onCreate() {
         super.onCreate()
         container = AppContainer(this)
+        registerActivityLifecycleCallbacks(visibility)
     }
 
     override fun newImageLoader(): ImageLoader {

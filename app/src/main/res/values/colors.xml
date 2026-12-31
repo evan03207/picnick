@@ -1,0 +1,7 @@
+<resources>
+    <!--
+        對應 Theme.kt 的 background。night 的優先順序高於系統版本，
+        因此每個版本的淺色資源都必須有同版本的 night 資源，否則深色會退回 values-night。
+    -->
+    <color name="launch_background">#FFFAFAFC</color>
+</resources>

@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -29,10 +30,12 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Screenshot
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
@@ -49,6 +52,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -58,18 +62,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil.compose.AsyncImage
-import coil.request.ImageRequest
 import com.picnick.app.ai.DefaultCategories
 import com.picnick.app.data.local.BucketCount
 import com.picnick.app.data.local.CategoryCount
 import com.picnick.app.data.local.PhotoSourceType
 import com.picnick.app.data.local.SmartAlbumEntity
 import com.picnick.app.data.local.SourceCount
+import com.picnick.app.data.media.SourceAppAlbumSummary
+import com.picnick.app.data.media.SourceAppSelection
 import com.picnick.app.domain.EventCapsule
 import com.picnick.app.domain.SearchScope
 
@@ -78,6 +80,9 @@ fun AlbumsScreen(
     eventCapsules: List<EventCapsule>,
     categories: List<CategoryCount>,
     sourceCounts: List<SourceCount> = emptyList(),
+    sourceAppSummaries: Map<PhotoSourceType, SourceAppAlbumSummary> = emptyMap(),
+    selectedSourceSubAlbumType: PhotoSourceType? = null,
+    onSelectedSourceSubAlbumTypeChange: ((PhotoSourceType?) -> Unit)? = null,
     smartAlbums: List<SmartAlbumEntity>,
     buckets: List<BucketCount>,
     cities: List<String> = emptyList(),
@@ -86,6 +91,7 @@ fun AlbumsScreen(
     onRenameEventCapsule: (EventCapsule, String) -> Unit,
     onCategoryClick: (String, String) -> Unit,
     onSourceTypeClick: (PhotoSourceType) -> Unit = {},
+    onSourceAppClick: (PhotoSourceType, SourceAppSelection) -> Unit = { type, _ -> onSourceTypeClick(type) },
     onSmartAlbumClick: (SmartAlbumEntity) -> Unit,
     onSaveSmartAlbum: (
         id: Long,
@@ -99,14 +105,65 @@ fun AlbumsScreen(
         sourceFilter: String?
     ) -> Unit,
     onDeleteSmartAlbum: (Long) -> Unit,
-    onBucketClick: (String) -> Unit
+    onBucketClick: (String) -> Unit,
+    onOpenDuplicatePhotos: (() -> Unit)? = null,
+    onOpenSimilarPhotos: (() -> Unit)? = null
 ) {
     var editingAlbum by remember { mutableStateOf<SmartAlbumEntity?>(null) }
     var showDialog by remember { mutableStateOf(false) }
     var renamingEvent by remember { mutableStateOf<EventCapsule?>(null) }
     var eventTitleInput by remember { mutableStateOf("") }
+    var showDuplicates by remember { mutableStateOf(false) }
+    var showSimilar by remember { mutableStateOf(false) }
+    var internalSourceSubAlbumType by remember { mutableStateOf<PhotoSourceType?>(null) }
+    val activeSourceSubAlbumType = if (onSelectedSourceSubAlbumTypeChange != null) {
+        selectedSourceSubAlbumType
+    } else {
+        internalSourceSubAlbumType
+    }
+    val setSourceSubAlbumType: (PhotoSourceType?) -> Unit = { next ->
+        if (onSelectedSourceSubAlbumTypeChange != null) {
+            onSelectedSourceSubAlbumTypeChange(next)
+        } else {
+            internalSourceSubAlbumType = next
+        }
+    }
+    val listState = rememberLazyListState()
+
+    if (showDuplicates) {
+        CompositionLocalProvider(LocalScanPreviewFullscreenDialog provides true) {
+            DuplicatePhotosScreen(onBack = { showDuplicates = false })
+        }
+        return
+    }
+    if (showSimilar) {
+        CompositionLocalProvider(LocalScanPreviewFullscreenDialog provides true) {
+            SimilarPhotosScreen(onBack = { showSimilar = false })
+        }
+        return
+    }
+    if (activeSourceSubAlbumType != null) {
+        val summary = sourceAppSummaries[activeSourceSubAlbumType]
+            ?: SourceAppAlbumSummary(activeSourceSubAlbumType)
+        SourceAppSubAlbumsScreen(
+            sourceType = activeSourceSubAlbumType,
+            summary = summary,
+            onSelect = { selection -> onSourceAppClick(activeSourceSubAlbumType, selection) },
+            onBack = { setSourceSubAlbumType(null) }
+        )
+        return
+    }
+
+    // 封面停穩後才提升清晰度；三個清單任何一個在捲動都算移動中
+
+    val eventRowState = rememberLazyListState()
+    val categoryRowState = rememberLazyListState()
+    val covers = rememberCoverThumbHost {
+        listState.isScrollInProgress || eventRowState.isScrollInProgress || categoryRowState.isScrollInProgress
+    }
 
     LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(vertical = 12.dp, horizontal = 0.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp)
@@ -129,12 +186,14 @@ fun AlbumsScreen(
                     )
                     Spacer(Modifier.height(8.dp))
                     LazyRow(
+                        state = eventRowState,
                         contentPadding = PaddingValues(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         items(eventCapsules, key = { it.eventKey }) { capsule ->
                             EventCapsuleCard(
                                 capsule = capsule,
+                                covers = covers,
                                 onClick = { onEventCapsuleClick(capsule) },
                                 onRename = {
                                     renamingEvent = capsule
@@ -187,9 +246,18 @@ fun AlbumsScreen(
                             title = sourceType.label,
                             subtitle = "$count 張",
                             coverUri = coverUri,
+                            covers = covers,
                             fallbackIcon = icon,
                             modifier = Modifier.weight(1f),
-                            onClick = { onSourceTypeClick(sourceType) }
+                            onClick = {
+                                if (sourceType == PhotoSourceType.SCREENSHOT ||
+                                    sourceType == PhotoSourceType.DOWNLOADED
+                                ) {
+                                    setSourceSubAlbumType(sourceType)
+                                } else {
+                                    onSourceTypeClick(sourceType)
+                                }
+                            }
                         )
                     }
                 }
@@ -214,6 +282,7 @@ fun AlbumsScreen(
                     )
                 } else {
                     LazyRow(
+                        state = categoryRowState,
                         contentPadding = PaddingValues(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
@@ -223,6 +292,7 @@ fun AlbumsScreen(
                                 title = label,
                                 subtitle = "${cat.count} 張",
                                 coverUri = cat.coverUri,
+                                covers = covers,
                                 modifier = Modifier.width(136.dp),
                                 onClick = { onCategoryClick(cat.categoryKey, label) }
                             )
@@ -299,6 +369,38 @@ fun AlbumsScreen(
             }
         }
 
+        // 2.5 重複照片檢視（只列出，不刪改）
+        item {
+            ListItem(
+                headlineContent = { Text("尋找重複照片") },
+                supportingContent = { Text("在手機上比對檔案內容，只列出結果，不會刪除照片") },
+                leadingContent = { Icon(Icons.Default.ContentCopy, contentDescription = null) },
+                modifier = Modifier.clickable {
+                    if (onOpenDuplicatePhotos != null) {
+                        onOpenDuplicatePhotos()
+                    } else {
+                        showDuplicates = true
+                    }
+                }
+            )
+        }
+
+        // 2.6 相似照片檢視（只列出，不刪改）
+        item {
+            ListItem(
+                headlineContent = { Text("尋找相似照片") },
+                supportingContent = { Text("用縮小圖找連拍、重壓縮或輕微裁切的照片，只列出結果，不會刪除照片") },
+                leadingContent = { Icon(Icons.Default.PhotoLibrary, contentDescription = null) },
+                modifier = Modifier.clickable {
+                    if (onOpenSimilarPhotos != null) {
+                        onOpenSimilarPhotos()
+                    } else {
+                        showSimilar = true
+                    }
+                }
+            )
+        }
+
         // 3. 裝置原始資料夾（改為往下排列的 2 欄網格）
         if (buckets.isNotEmpty()) {
             item {
@@ -322,6 +424,7 @@ fun AlbumsScreen(
                             title = bucket.bucketName,
                             subtitle = "${bucket.count} 張",
                             coverUri = bucket.coverUri,
+                            covers = covers,
                             modifier = Modifier.weight(1f),
                             onClick = { onBucketClick(bucket.bucketName) }
                         )
@@ -392,6 +495,7 @@ private fun SourceCategoryCard(
     title: String,
     subtitle: String,
     coverUri: String,
+    covers: CoverThumbHost,
     fallbackIcon: ImageVector,
     modifier: Modifier = Modifier,
     onClick: () -> Unit
@@ -400,26 +504,18 @@ private fun SourceCategoryCard(
         modifier = modifier.clickable(onClick = onClick),
         shape = RoundedCornerShape(14.dp)
     ) {
-        val context = LocalContext.current
         Column {
             if (coverUri.isNotBlank()) {
-                val req = remember(coverUri) {
-                    ImageRequest.Builder(context)
-                        .data(coverUri)
-                        .size(256)
-                        .crossfade(false)
-                        .build()
-                }
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .aspectRatio(1f)
                         .clip(RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp))
                 ) {
-                    AsyncImage(
-                        model = req,
+                    CoverThumbnail(
+                        uri = coverUri,
                         contentDescription = title,
-                        contentScale = ContentScale.Crop,
+                        host = covers,
                         modifier = Modifier.fillMaxSize()
                     )
                     Box(
@@ -464,10 +560,10 @@ private fun SourceCategoryCard(
 @Composable
 private fun EventCapsuleCard(
     capsule: EventCapsule,
+    covers: CoverThumbHost,
     onClick: () -> Unit,
     onRename: () -> Unit
 ) {
-    val context = LocalContext.current
     val uris = remember(capsule.coverUris, capsule.coverUri) {
         capsule.coverUris.filter { it.isNotBlank() }.ifEmpty { listOf(capsule.coverUri) }
     }
@@ -486,32 +582,11 @@ private fun EventCapsuleCard(
             ) {
                 if (uris.size >= 3) {
                     // 1 大 2 小拼貼封面
-                    val req0 = remember(uris[0]) {
-                        ImageRequest.Builder(context)
-                            .data(uris[0])
-                            .size(320)
-                            .crossfade(false)
-                            .build()
-                    }
-                    val req1 = remember(uris[1]) {
-                        ImageRequest.Builder(context)
-                            .data(uris[1])
-                            .size(200)
-                            .crossfade(false)
-                            .build()
-                    }
-                    val req2 = remember(uris[2]) {
-                        ImageRequest.Builder(context)
-                            .data(uris[2])
-                            .size(200)
-                            .crossfade(false)
-                            .build()
-                    }
                     Row(modifier = Modifier.fillMaxSize()) {
-                        AsyncImage(
-                            model = req0,
+                        CoverThumbnail(
+                            uri = uris[0],
                             contentDescription = capsule.title,
-                            contentScale = ContentScale.Crop,
+                            host = covers,
                             modifier = Modifier
                                 .weight(1.6f)
                                 .fillMaxHeight()
@@ -527,10 +602,10 @@ private fun EventCapsuleCard(
                                 .weight(1f)
                                 .fillMaxHeight()
                         ) {
-                            AsyncImage(
-                                model = req1,
+                            CoverThumbnail(
+                                uri = uris[1],
                                 contentDescription = null,
-                                contentScale = ContentScale.Crop,
+                                host = covers,
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxWidth()
@@ -541,10 +616,10 @@ private fun EventCapsuleCard(
                                     .fillMaxWidth()
                                     .background(MaterialTheme.colorScheme.surface)
                             )
-                            AsyncImage(
-                                model = req2,
+                            CoverThumbnail(
+                                uri = uris[2],
                                 contentDescription = null,
-                                contentScale = ContentScale.Crop,
+                                host = covers,
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxWidth()
@@ -553,18 +628,10 @@ private fun EventCapsuleCard(
                     }
                 } else {
                     // 少於 3 張時優雅降級為單張封面
-                    val singleUri = uris.first()
-                    val req = remember(singleUri) {
-                        ImageRequest.Builder(context)
-                            .data(singleUri)
-                            .size(320)
-                            .crossfade(false)
-                            .build()
-                    }
-                    AsyncImage(
-                        model = req,
+                    CoverThumbnail(
+                        uri = uris.first(),
                         contentDescription = capsule.title,
-                        contentScale = ContentScale.Crop,
+                        host = covers,
                         modifier = Modifier.fillMaxSize()
                     )
                 }
@@ -609,6 +676,7 @@ private fun AlbumCoverCard(
     title: String,
     subtitle: String,
     coverUri: String,
+    covers: CoverThumbHost,
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
@@ -616,19 +684,11 @@ private fun AlbumCoverCard(
         modifier = modifier.clickable(onClick = onClick),
         shape = RoundedCornerShape(14.dp)
     ) {
-        val context = LocalContext.current
-        val req = remember(coverUri) {
-            ImageRequest.Builder(context)
-                .data(coverUri)
-                .size(256)
-                .crossfade(false)
-                .build()
-        }
         Column {
-            AsyncImage(
-                model = req,
+            CoverThumbnail(
+                uri = coverUri,
                 contentDescription = title,
-                contentScale = ContentScale.Crop,
+                host = covers,
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(1f)

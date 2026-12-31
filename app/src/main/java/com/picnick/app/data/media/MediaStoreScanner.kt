@@ -39,7 +39,18 @@ enum class MediaAccessLevel {
 }
 
 sealed interface MediaSyncResult {
-    data class Success(val visibleCount: Int, val accessLevel: MediaAccessLevel) : MediaSyncResult
+    data class Success(val visibleCount: Int, val accessLevel: MediaAccessLevel) : MediaSyncResult {
+        var hasChanges: Boolean = false
+            internal set
+
+        internal constructor(
+            visibleCount: Int,
+            accessLevel: MediaAccessLevel,
+            hasChanges: Boolean
+        ) : this(visibleCount, accessLevel) {
+            this.hasChanges = hasChanges
+        }
+    }
     data object PermissionDenied : MediaSyncResult
     data object Superseded : MediaSyncResult
     data class Failed(val reason: String) : MediaSyncResult
@@ -184,7 +195,8 @@ class MediaStoreScanner(
             MediaStore.Images.Media.ORIENTATION,
             MediaStore.Images.Media.MIME_TYPE,
             MediaStore.Images.Media.RELATIVE_PATH,
-            MediaStore.Images.Media.SIZE
+            MediaStore.Images.Media.SIZE,
+            MediaStore.MediaColumns.OWNER_PACKAGE_NAME
         )
 
         val selection = "${MediaStore.Images.Media.MIME_TYPE} != ?"
@@ -235,6 +247,7 @@ class MediaStoreScanner(
                     val orientationCol = c.getColumnIndex(MediaStore.Images.Media.ORIENTATION)
                     val pathCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.RELATIVE_PATH)
                     val sizeCol = c.getColumnIndex(MediaStore.Images.Media.SIZE)
+                    val ownerCol = c.getColumnIndex(MediaStore.MediaColumns.OWNER_PACKAGE_NAME)
 
                     while (c.moveToNext()) {
                         coroutineContext.ensureActive()
@@ -250,6 +263,7 @@ class MediaStoreScanner(
                         val (width, height) = applyOrientation(rawWidth, rawHeight, orientation)
                         val relativePath = c.getString(pathCol) ?: ""
                         val fileSizeBytes = if (sizeCol >= 0) c.getLong(sizeCol).coerceAtLeast(0L) else 0L
+                        val ownerPackage = if (ownerCol >= 0) c.getString(ownerCol) else null
 
                         val timestamp = if (taken > 0L) taken else added * 1000L
                         val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
@@ -257,6 +271,13 @@ class MediaStoreScanner(
                             relativePath = relativePath,
                             bucketName = bucket,
                             displayName = name
+                        )
+                        val sourceApp = SourceAppClassifier.classify(
+                            sourceType = sourceType,
+                            relativePath = relativePath,
+                            bucketName = bucket,
+                            displayName = name,
+                            ownerPackageName = ownerPackage
                         )
                         val isScreenshot = sourceType == PhotoSourceType.SCREENSHOT
 
@@ -273,6 +294,7 @@ class MediaStoreScanner(
                                 height = height,
                                 isScreenshot = isScreenshot,
                                 sourceType = sourceType.key,
+                                sourceApp = sourceApp,
                                 fileSizeBytes = fileSizeBytes,
                                 isVisible = true
                             )
@@ -341,7 +363,9 @@ class MediaStoreScanner(
             }
 
             val changed = HashSet<Long>()
+            var syncHasChanges = false
             val applyChanges: suspend () -> Unit = {
+                var localChanged = false
                 val existingRows = photoDao.getMediaSyncRows()
                 // QA-28：在交易內讀完既有列後立即再次核對世代序號與授權，防止舊交易先刪後補
                 ensureStillCurrent()
@@ -379,21 +403,30 @@ class MediaStoreScanner(
                         if (contentChanged) {
                             photoDao.resetForReindex(photo.mediaId, photo.dateModifiedSeconds)
                             changed.add(photo.mediaId)
+                            localChanged = true
                         }
                         if (photo.displayName != prev.displayName || photo.bucketName != prev.bucketName) {
                             photoDao.updateNames(photo.mediaId, photo.displayName, photo.bucketName)
                             changed.add(photo.mediaId)
+                            localChanged = true
                         }
                         if (photo.sourceType != prev.sourceType || photo.isScreenshot != prev.isScreenshot) {
                             photoDao.updateSourceType(photo.mediaId, photo.sourceType, photo.isScreenshot)
+                            localChanged = true
+                        }
+                        if (photo.sourceApp != prev.sourceApp) {
+                            photoDao.updateSourceApp(photo.mediaId, photo.sourceApp)
+                            localChanged = true
                         }
                         if (photo.width > 0 && photo.height > 0 &&
                             (photo.width != prev.width || photo.height != prev.height)
                         ) {
                             photoDao.updateDimensions(photo.mediaId, photo.width, photo.height)
+                            localChanged = true
                         }
                         if (photo.fileSizeBytes != prev.fileSizeBytes) {
                             photoDao.updateFileSize(photo.mediaId, photo.fileSizeBytes)
+                            localChanged = true
                         }
                     }
                 }
@@ -402,17 +435,20 @@ class MediaStoreScanner(
                     toInsert.chunked(300).forEach { batch ->
                         photoDao.insertIgnore(batch)
                     }
+                    localChanged = true
                 }
                 if (toReplace.isNotEmpty()) {
                     toReplace.chunked(300).forEach { batch ->
                         photoDao.upsertReplace(batch)
                     }
+                    localChanged = true
                 }
                 if (toRevealIds.isNotEmpty()) {
                     toRevealIds.chunked(300).forEach { batch ->
                         photoDao.setVisibilityByIds(batch, true)
                     }
                     changed.addAll(toRevealIds)
+                    localChanged = true
                 }
 
                 if (missingIds.isNotEmpty()) {
@@ -427,6 +463,7 @@ class MediaStoreScanner(
                         }
                     }
                     changed.addAll(missingIds)
+                    localChanged = true
                 }
 
                 photoDao.saveSyncMetadata(
@@ -438,6 +475,7 @@ class MediaStoreScanner(
                 )
                 // 提交前最終確認：若交易期間有新請求抵達則回滾整筆交易
                 ensureStillCurrent()
+                syncHasChanges = localChanged
             }
 
             try {
@@ -447,7 +485,11 @@ class MediaStoreScanner(
                     applyChanges()
                 }
                 affectedIds = changed
-                MediaSyncResult.Success(visibleCount = scanned.size, accessLevel = currentAccess)
+                MediaSyncResult.Success(
+                    visibleCount = scanned.size,
+                    accessLevel = currentAccess,
+                    hasChanges = syncHasChanges
+                )
             } catch (_: SyncSupersededException) {
                 // QA-34：交易回滾保留收藏後，若仍是最新世代且發生真實失權／授權降級，立即隔離可見列
                 val latestGen = syncGeneration.get()

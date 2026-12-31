@@ -24,6 +24,16 @@ data class SourceCount(
     val coverUri: String
 )
 
+data class SourceAppPhotoRow(
+    val mediaId: Long,
+    val contentUri: String,
+    val displayName: String,
+    val bucketName: String,
+    val dateTakenMillis: Long,
+    val sourceType: String,
+    val sourceApp: String? = null
+)
+
 data class CityCount(
     val cityName: String,
     val count: Int,
@@ -67,6 +77,7 @@ data class MediaSyncRow(
     val dateTakenMillis: Long,
     val dateModifiedSeconds: Long,
     val sourceType: String,
+    val sourceApp: String? = null,
     val isScreenshot: Boolean,
     val width: Int,
     val height: Int,
@@ -100,7 +111,8 @@ data class VisibleIndexFingerprint(
     val favoriteCount: Int = 0,
     val categorizedCount: Int = 0,
     val ocrLengthSum: Long = 0L,
-    val cityCount: Int = 0
+    val cityCount: Int = 0,
+    val embeddingVersionSum: Long = 0L
 )
 
 data class EventCandidateRow(
@@ -151,6 +163,7 @@ data class PhotoSearchRow(
     val indexedAtMillis: Long,
     val indexErrorCount: Int,
     val sourceType: String,
+    val sourceApp: String? = null,
     val fileSizeBytes: Long,
     val manualCategoryKey: String?,
     val faceCount: Int,
@@ -185,6 +198,7 @@ data class PhotoSearchRow(
         indexedAtMillis = indexedAtMillis,
         indexErrorCount = indexErrorCount,
         sourceType = sourceType,
+        sourceApp = sourceApp,
         fileSizeBytes = fileSizeBytes,
         manualCategoryKey = manualCategoryKey,
         faceCount = faceCount,
@@ -252,7 +266,7 @@ interface PhotoDao {
         SELECT mediaId, contentUri, displayName, bucketName, dateTakenMillis, dateModifiedSeconds,
                width, height, isScreenshot, isFavorite, latitude, longitude, cityName, countryName,
                ocrText, categoryKey, categoryScore, embeddingVersion, indexedAtMillis, indexErrorCount,
-               sourceType, fileSizeBytes, manualCategoryKey, faceCount, qualityScore, blurScore,
+               sourceType, sourceApp, fileSizeBytes, manualCategoryKey, faceCount, qualityScore, blurScore,
                isVisible, contentVersion, mediaInstanceId
         FROM photos
         WHERE mediaId IN (:ids) AND isVisible = 1
@@ -270,7 +284,8 @@ interface PhotoDao {
                COALESCE(SUM(CASE WHEN isFavorite = 1 THEN 1 ELSE 0 END), 0) AS favoriteCount,
                COALESCE(SUM(CASE WHEN COALESCE(manualCategoryKey, categoryKey) IS NOT NULL THEN 1 ELSE 0 END), 0) AS categorizedCount,
                COALESCE(SUM(LENGTH(ocrText)), 0) AS ocrLengthSum,
-               COALESCE(SUM(CASE WHEN cityName IS NOT NULL AND cityName != '' THEN 1 ELSE 0 END), 0) AS cityCount
+               COALESCE(SUM(CASE WHEN cityName IS NOT NULL AND cityName != '' THEN 1 ELSE 0 END), 0) AS cityCount,
+               COALESCE(SUM(CASE WHEN embedding IS NOT NULL THEN embeddingVersion ELSE 0 END), 0) AS embeddingVersionSum
         FROM photos
         WHERE isVisible = 1
         """
@@ -283,7 +298,7 @@ interface PhotoDao {
     @Query("SELECT mediaId, dateModifiedSeconds FROM photos WHERE isVisible = 1")
     suspend fun getMediaModifiedRows(): List<MediaModifiedRow>
 
-    @Query("SELECT mediaId, displayName, bucketName, dateTakenMillis, dateModifiedSeconds, sourceType, isScreenshot, width, height, fileSizeBytes, isVisible, contentVersion, mediaInstanceId FROM photos")
+    @Query("SELECT mediaId, displayName, bucketName, dateTakenMillis, dateModifiedSeconds, sourceType, sourceApp, isScreenshot, width, height, fileSizeBytes, isVisible, contentVersion, mediaInstanceId FROM photos")
     suspend fun getMediaSyncRows(): List<MediaSyncRow>
 
     @Query("UPDATE photos SET isVisible = 0 WHERE isVisible = 1")
@@ -300,6 +315,9 @@ interface PhotoDao {
 
     @Query("UPDATE photos SET sourceType = :sourceType, isScreenshot = :isScreenshot WHERE mediaId = :mediaId")
     suspend fun updateSourceType(mediaId: Long, sourceType: String, isScreenshot: Boolean)
+
+    @Query("UPDATE photos SET sourceApp = :sourceApp WHERE mediaId = :mediaId")
+    suspend fun updateSourceApp(mediaId: Long, sourceApp: String?)
 
     @Query("UPDATE photos SET width = :width, height = :height WHERE mediaId = :mediaId")
     suspend fun updateDimensions(mediaId: Long, width: Int, height: Int)
@@ -486,7 +504,7 @@ interface PhotoDao {
         SELECT mediaId, contentUri, displayName, bucketName, dateTakenMillis, dateModifiedSeconds,
                width, height, isScreenshot, isFavorite, latitude, longitude, cityName, countryName,
                ocrText, categoryKey, categoryScore, embeddingVersion, indexedAtMillis, indexErrorCount,
-               sourceType, fileSizeBytes, manualCategoryKey, faceCount, qualityScore, blurScore, isVisible, contentVersion, mediaInstanceId
+               sourceType, sourceApp, fileSizeBytes, manualCategoryKey, faceCount, qualityScore, blurScore, isVisible, contentVersion, mediaInstanceId
         FROM photos
         WHERE isVisible = 1
           AND (:onlyScreenshots = 0 OR isScreenshot = 1)
@@ -595,6 +613,16 @@ interface PhotoDao {
         """
     )
     fun observeSourceCounts(): Flow<List<SourceCount>>
+
+    @Query(
+        """
+        SELECT mediaId, contentUri, displayName, bucketName, dateTakenMillis, sourceType, sourceApp
+        FROM photos
+        WHERE isVisible = 1 AND sourceType = :sourceType
+        ORDER BY dateTakenMillis DESC
+        """
+    )
+    fun observeVisiblePhotosBySourceType(sourceType: String): Flow<List<SourceAppPhotoRow>>
 
     @Query(
         """

@@ -9,12 +9,15 @@ import com.picnick.app.PicnickApp
 import com.picnick.app.ai.ConceptTextCache
 import com.picnick.app.ai.ModelManager
 import com.picnick.app.ai.OnnxMultimodalEmbedder
+import com.picnick.app.ai.smallModelSpecs
+import com.picnick.app.ai.useSpecs
 import com.picnick.app.data.knowledge.KnowledgePackManager
 import com.picnick.app.data.local.EmbeddingCodec
 import com.picnick.app.data.local.PhotoEntity
 import com.picnick.app.data.local.PhotoSourceType
 import com.picnick.app.data.local.PicnickDatabase
 import com.picnick.app.ui.PicnickViewModel
+import com.picnick.app.ui.cancelAndJoinAll
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -55,6 +58,8 @@ class ConceptTextCacheProbeTest {
     private lateinit var context: Context
     private lateinit var modelDir: File
     private lateinit var packDir: File
+    private var modelSpecs = ModelManager.DEFAULT_SPECS
+    private val viewModels = mutableListOf<PicnickViewModel>()
 
     @Before
     fun setUp() {
@@ -83,6 +88,7 @@ class ConceptTextCacheProbeTest {
 
     @After
     fun tearDown() {
+        viewModels.forEach { it.cancelAndJoinAll() }
         runCatching { app.container.database.close() }
         ReflectionHelpers.setStaticField(PicnickDatabase::class.java, "instance", null)
         resetAndroidViewModelFactory()
@@ -134,6 +140,8 @@ class ConceptTextCacheProbeTest {
         File(modelDir, ModelManager.VISION_MODEL_FILE).writeBytes(byteArrayOf(1, 2, 3))
         File(modelDir, ModelManager.TEXT_MODEL_FILE).writeBytes(byteArrayOf(4, 5, 6))
         File(modelDir, ModelManager.TOKENIZER_FILE).writeBytes(tokenizerPayload)
+        modelSpecs = smallModelSpecs(vision = 3, text = 3, tokenizer = tokenizerPayload.size)
+        app.container.modelManager.useSpecs(modelSpecs)
     }
 
     private fun normalizedVector(dim: Int, seed: Int): FloatArray {
@@ -159,7 +167,7 @@ class ConceptTextCacheProbeTest {
         assertTrue(promptsOn.contains("一張貓的照片, cute cat"))
         assertTrue(promptsOn.contains("一張cat的照片, cute cat"))
 
-        val modelManager = ModelManager(context)
+        val modelManager = ModelManager(context, modelSpecs)
         val inferenceCount = AtomicInteger(0)
         val embedder = OnnxMultimodalEmbedder(
             modelManager = modelManager,
@@ -264,7 +272,7 @@ class ConceptTextCacheProbeTest {
             normalizedVector(6, 88)
         }
 
-        val vm = PicnickViewModel(app)
+        val vm = PicnickViewModel(app).also { viewModels += it }
         val looper = Shadows.shadowOf(Looper.getMainLooper())
         val deadline = System.nanoTime() + 5_000_000_000L
         while (!vm.prefsReady.value && System.nanoTime() < deadline) {
@@ -305,7 +313,7 @@ class ConceptTextCacheProbeTest {
         // Fresh cold embedder with textSession == null and visionSession == null
         val coldEnsureAttempts = AtomicInteger(0)
         val coldEmbedder = OnnxMultimodalEmbedder(
-            modelManager = ModelManager(context),
+            modelManager = ModelManager(context, modelSpecs),
             whitelistProvider = { whitelistOff }
         ).apply {
             onEnsureTextLoadedAttempt = { coldEnsureAttempts.incrementAndGet() }
@@ -331,8 +339,6 @@ class ConceptTextCacheProbeTest {
         assertEquals(0, coldEnsureAttempts.get())
         assertEquals(0, collector.textInferenceCount)
         assertEquals(CacheHitLevel.DISK_CACHE, collector.resolveCacheHitLevel())
-
-        ReflectionHelpers.callInstanceMethod<Unit>(vm, "onCleared")
     }
 
     @Test
@@ -342,7 +348,7 @@ class ConceptTextCacheProbeTest {
         val manager = KnowledgePackManager(context)
         val snapshot = manager.snapshot.value
         val whitelist = VisualConceptResolver.buildWhitelist(snapshot, lexiconEnabled = true)
-        val modelManager = ModelManager(context)
+        val modelManager = ModelManager(context, modelSpecs)
         val embedder = OnnxMultimodalEmbedder(
             modelManager = modelManager,
             whitelistProvider = { whitelist }
@@ -399,7 +405,7 @@ class ConceptTextCacheProbeTest {
             release3.await()
             normalizedVector(4, 30)
         }
-        val vm = PicnickViewModel(app)
+        val vm = PicnickViewModel(app).also { viewModels += it }
         val looper = Shadows.shadowOf(Looper.getMainLooper())
         val d = System.nanoTime() + 5_000_000_000L
         while (!entered3.isCompleted && System.nanoTime() < d) {
@@ -411,8 +417,6 @@ class ConceptTextCacheProbeTest {
         release3.complete(Unit)
         kotlinx.coroutines.delay(50)
         assertFalse(app.container.modelManager.conceptTextCacheFile.exists())
-
-        ReflectionHelpers.callInstanceMethod<Unit>(vm, "onCleared")
     }
 
     @Test
@@ -438,7 +442,7 @@ class ConceptTextCacheProbeTest {
             normalizedVector(4, 99)
         }
 
-        val vm = PicnickViewModel(app)
+        val vm = PicnickViewModel(app).also { viewModels += it }
         val looper = Shadows.shadowOf(Looper.getMainLooper())
         val deadline = System.nanoTime() + 5_000_000_000L
         while (!enteredPrewarm.isCompleted && System.nanoTime() < deadline) {
@@ -471,8 +475,6 @@ class ConceptTextCacheProbeTest {
         assertFalse(app.container.modelManager.textModelFile.exists())
         assertFalse(app.container.modelManager.tokenizerFile.exists())
         assertFalse(app.container.modelManager.conceptTextCacheFile.exists())
-
-        ReflectionHelpers.callInstanceMethod<Unit>(vm, "onCleared")
     }
 
     @Test
@@ -496,7 +498,7 @@ class ConceptTextCacheProbeTest {
         assertTrue(cacheFile.exists())
 
         // ModelManager startup cleanup preserves concept_text_cache_v1.bin while removing stale files
-        val mm = ModelManager(context)
+        val mm = ModelManager(context, modelSpecs)
         assertTrue(mm.conceptTextCacheFile.exists())
         assertFalse(staleOnnx.exists())
         assertFalse(staleTmp.exists())
@@ -548,7 +550,7 @@ class ConceptTextCacheProbeTest {
         // Mismatched expectedDim after model_config.json edit
         assertTrue(cache.putAndPersistIfWhitelisted(header, "v2_lex1", "一張貓的照片, cute cat", normalizedVector(4, 2), wl, cache.currentGen()))
         writeModelConfig(version = 2, expectedEmbeddingDim = 8)
-        val mmEdited = ModelManager(context)
+        val mmEdited = ModelManager(context, modelSpecs)
         val embedder = OnnxMultimodalEmbedder(
             modelManager = mmEdited,
             whitelistProvider = { VisualConceptResolver.buildBuiltInWhitelist() }
@@ -567,7 +569,7 @@ class ConceptTextCacheProbeTest {
         stampModelFiles()
         val manager = KnowledgePackManager(context)
         val entries = VisualConceptResolver.buildWhitelist(manager.snapshot.value, lexiconEnabled = true).take(25)
-        val modelManager = ModelManager(context)
+        val modelManager = ModelManager(context, modelSpecs)
         val calls = AtomicInteger(0)
 
         lateinit var embedder: OnnxMultimodalEmbedder

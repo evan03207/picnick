@@ -13,8 +13,8 @@ android {
         applicationId = "com.picnick.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0-mvp"
+        versionCode = 10
+        versionName = "0.2.0-beta.9"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -23,6 +23,7 @@ android {
 
     buildTypes {
         release {
+
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
@@ -54,6 +55,8 @@ android {
 
     testOptions {
         unitTests.isIncludeAndroidResources = true
+        // Robolectric 在同一個測試程序載入多個 Android 版本的資源。
+        unitTests.all { it.maxHeapSize = "1536m" }
     }
 
     sourceSets {

@@ -216,8 +216,13 @@ class FreshGrantTest {
         }
     }
 
+    private fun viewModelOf(controller: org.robolectric.android.controller.ActivityController<MainActivity>): PicnickViewModel =
+        androidx.lifecycle.ViewModelProvider(controller.get())[PicnickViewModel::class.java]
+
     private fun destroyController(controller: org.robolectric.android.controller.ActivityController<MainActivity>) {
+        val vm = viewModelOf(controller)
         runCatching { controller.pause().stop().destroy() }
+        vm.cancelAndJoinAll()
         Shadows.shadowOf(Looper.getMainLooper()).idleFor(100, java.util.concurrent.TimeUnit.MILLISECONDS)
     }
 
@@ -562,7 +567,9 @@ class FreshGrantTest {
             waitForText(activity, "已授權完整相片存取")
 
             // Simulate activity recreation (e.g. rotation / process state restoration)
+            val firstVm = viewModelOf(controller)
             controller.saveInstanceState(savedState).pause().stop().destroy()
+            firstVm.cancelAndJoinAll()
             Shadows.shadowOf(Looper.getMainLooper()).idleFor(100, java.util.concurrent.TimeUnit.MILLISECONDS)
             controller = Robolectric.buildActivity(MainActivity::class.java)
                 .create(savedState)
@@ -578,7 +585,9 @@ class FreshGrantTest {
             waitForText(activity, "新手導覽 · 3 / 3")
 
             val savedStep3 = Bundle()
+            val secondVm = viewModelOf(controller)
             controller.saveInstanceState(savedStep3).pause().stop().destroy()
+            secondVm.cancelAndJoinAll()
             Shadows.shadowOf(Looper.getMainLooper()).idleFor(100, java.util.concurrent.TimeUnit.MILLISECONDS)
             controller = Robolectric.buildActivity(MainActivity::class.java)
                 .create(savedStep3)

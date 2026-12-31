@@ -1,11 +1,20 @@
 package com.picnick.app.data.local
 
+import android.content.ContentProvider
+import android.content.ContentValues
 import android.content.Context
+import android.content.pm.ProviderInfo
+import android.database.Cursor
+import android.database.MatrixCursor
+import android.net.Uri
+import android.provider.MediaStore
 import androidx.room.Room
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
+import com.picnick.app.data.media.MediaAccessLevel
+import com.picnick.app.data.media.MediaStoreScanner
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
@@ -18,6 +27,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
@@ -154,28 +164,30 @@ class RoomMigrationTest {
                 PicnickDatabase.MIGRATION_7_8,
                 PicnickDatabase.MIGRATION_8_9,
                 PicnickDatabase.MIGRATION_9_10,
-                PicnickDatabase.MIGRATION_10_11
+                PicnickDatabase.MIGRATION_10_11,
+                PicnickDatabase.MIGRATION_11_12
             )
             .allowMainThreadQueries()
             .build()
 
         try {
             val writableDb = roomDb.openHelper.writableDatabase
-            assertEquals(11, writableDb.version)
+            assertEquals(12, writableDb.version)
 
-            val expectedHash = loadSchema(11).getJSONObject("database").getString("identityHash")
+            val expectedHash = loadSchema(12).getJSONObject("database").getString("identityHash")
             writableDb.query("SELECT identity_hash FROM room_master_table WHERE id = 42").use { cursor ->
                 assertTrue(cursor.moveToFirst())
                 assertEquals(expectedHash, cursor.getString(0))
             }
 
-            assertEquals(extractPhotoIndexNames(loadSchema(11)), queryPhotoIndexNames(writableDb))
+            assertEquals(extractPhotoIndexNames(loadSchema(12)), queryPhotoIndexNames(writableDb))
 
             val photo = roomDb.photoDao().getPhoto(1L)
             assertNotNull(photo)
             assertTrue(photo!!.isVisible)
             assertEquals(1L, photo.contentVersion)
             assertEquals(1L, photo.mediaInstanceId)
+            assertNull(photo.sourceApp)
             assertEquals(0L, photo.fileSizeBytes)
             assertNull(photo.manualCategoryKey)
             assertEquals(-1, photo.faceCount)
@@ -222,22 +234,23 @@ class RoomMigrationTest {
                 PicnickDatabase.MIGRATION_7_8,
                 PicnickDatabase.MIGRATION_8_9,
                 PicnickDatabase.MIGRATION_9_10,
-                PicnickDatabase.MIGRATION_10_11
+                PicnickDatabase.MIGRATION_10_11,
+                PicnickDatabase.MIGRATION_11_12
             )
             .allowMainThreadQueries()
             .build()
 
         try {
             val writableDb = roomDb.openHelper.writableDatabase
-            assertEquals(11, writableDb.version)
+            assertEquals(12, writableDb.version)
 
-            val expectedHash = loadSchema(11).getJSONObject("database").getString("identityHash")
+            val expectedHash = loadSchema(12).getJSONObject("database").getString("identityHash")
             writableDb.query("SELECT identity_hash FROM room_master_table WHERE id = 42").use { cursor ->
                 assertTrue(cursor.moveToFirst())
                 assertEquals(expectedHash, cursor.getString(0))
             }
 
-            assertEquals(extractPhotoIndexNames(loadSchema(11)), queryPhotoIndexNames(writableDb))
+            assertEquals(extractPhotoIndexNames(loadSchema(12)), queryPhotoIndexNames(writableDb))
 
             val camera = roomDb.photoDao().getPhoto(1L)
             val line = roomDb.photoDao().getPhoto(2L)
@@ -385,23 +398,27 @@ class RoomMigrationTest {
             directHelper.close()
         }
 
-        // Seed a fresh v10 DB and let Room execute MIGRATION_10_11 + schema 11 validation + lossless DAO verification
+        // Seed a fresh v10 DB and let Room execute MIGRATION_10_11 + MIGRATION_11_12 + schema 12 validation
         val roomSeedHelper = createV10Helper(roomDbName)
         seedV10Rows(roomSeedHelper.writableDatabase)
         roomSeedHelper.close()
 
         val roomDb = Room.databaseBuilder(context, PicnickDatabase::class.java, roomDbName)
-            .addMigrations(PicnickDatabase.MIGRATION_10_11)
+            .addMigrations(
+                PicnickDatabase.MIGRATION_10_11,
+                PicnickDatabase.MIGRATION_11_12
+            )
             .allowMainThreadQueries()
             .build()
         try {
             val writableDb = roomDb.openHelper.writableDatabase
-            assertEquals(11, writableDb.version)
-            val expectedHash = loadSchema(11).getJSONObject("database").getString("identityHash")
+            assertEquals(12, writableDb.version)
+            val expectedHash = loadSchema(12).getJSONObject("database").getString("identityHash")
             writableDb.query("SELECT identity_hash FROM room_master_table WHERE id = 42").use { cursor ->
                 assertTrue(cursor.moveToFirst())
                 assertEquals(expectedHash, cursor.getString(0))
             }
+            assertEquals(extractPhotoIndexNames(loadSchema(12)), queryPhotoIndexNames(writableDb))
 
             val p1 = roomDb.photoDao().getPhoto(1L)!!
             val p5 = roomDb.photoDao().getPhoto(5L)!!
@@ -540,28 +557,172 @@ class RoomMigrationTest {
                 PicnickDatabase.MIGRATION_7_8,
                 PicnickDatabase.MIGRATION_8_9,
                 PicnickDatabase.MIGRATION_9_10,
-                PicnickDatabase.MIGRATION_10_11
+                PicnickDatabase.MIGRATION_10_11,
+                PicnickDatabase.MIGRATION_11_12
             )
             .allowMainThreadQueries()
             .build()
         try {
             val writableDb = roomDb.openHelper.writableDatabase
-            assertEquals(11, writableDb.version)
-            val expectedHash = loadSchema(11).getJSONObject("database").getString("identityHash")
+            assertEquals(12, writableDb.version)
+            val expectedHash = loadSchema(12).getJSONObject("database").getString("identityHash")
             writableDb.query("SELECT identity_hash FROM room_master_table WHERE id = 42").use { cursor ->
                 assertTrue(cursor.moveToFirst())
                 assertEquals(expectedHash, cursor.getString(0))
             }
-            assertEquals(extractPhotoIndexNames(loadSchema(11)), queryPhotoIndexNames(writableDb))
+            assertEquals(extractPhotoIndexNames(loadSchema(12)), queryPhotoIndexNames(writableDb))
 
             val p10 = roomDb.photoDao().getPhoto(10L)!!
             assertTrue(p10.isFavorite)
             assertTrue(p10.isVisible)
+            assertNull(p10.sourceApp)
             assertEquals(1L, p10.mediaInstanceId)
             assertEquals(1L, p10.contentVersion)
             assertEquals("V3Album", roomDb.smartAlbumDao().getById(1L)?.title)
             val syncMeta = roomDb.photoDao().getSyncMetadata()!!
             assertEquals(2L, syncMeta.nextInstanceId)
+        } finally {
+            roomDb.close()
+        }
+    }
+
+    private class FakeBackfillMediaProvider : ContentProvider() {
+        override fun onCreate(): Boolean = true
+        override fun query(
+            uri: Uri,
+            projection: Array<out String>?,
+            selection: String?,
+            selectionArgs: Array<out String>?,
+            sortOrder: String?
+        ): Cursor {
+            val cols = arrayOf(
+                MediaStore.Images.Media._ID,
+                MediaStore.Images.Media.DISPLAY_NAME,
+                MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
+                MediaStore.Images.Media.DATE_TAKEN,
+                MediaStore.Images.Media.DATE_ADDED,
+                MediaStore.Images.Media.DATE_MODIFIED,
+                MediaStore.Images.Media.WIDTH,
+                MediaStore.Images.Media.HEIGHT,
+                MediaStore.Images.Media.ORIENTATION,
+                MediaStore.Images.Media.MIME_TYPE,
+                MediaStore.Images.Media.RELATIVE_PATH,
+                MediaStore.Images.Media.SIZE,
+                MediaStore.MediaColumns.OWNER_PACKAGE_NAME
+            )
+            return MatrixCursor(cols).apply {
+                addRow(
+                    arrayOf<Any?>(
+                        1L,
+                        "Screenshot_20250101_120000_LINE.jpg",
+                        "Screenshots",
+                        1700000001000L,
+                        1700000001L,
+                        200L,
+                        1080,
+                        1920,
+                        0,
+                        "image/jpeg",
+                        "Pictures/Screenshots/",
+                        120000L,
+                        "com.android.systemui"
+                    )
+                )
+                addRow(
+                    arrayOf<Any?>(
+                        2L,
+                        "cat.jpg",
+                        "Download",
+                        1700000005000L,
+                        1700000005L,
+                        205L,
+                        800,
+                        600,
+                        0,
+                        "image/jpeg",
+                        "Download/",
+                        98000L,
+                        "com.android.chrome"
+                    )
+                )
+            }
+        }
+        override fun getType(uri: Uri): String = "image/jpeg"
+        override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+        override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
+        override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 0
+    }
+
+    @Test
+    fun migration11To12_preservesPhotosFavoritesOcrDefaultsSourceAppNull_andSyncBackfillsSourceApp() = runTest {
+        val dbName = "picnick_room_11to12_test.db"
+        createdDbNames += dbName
+        context.deleteDatabase(dbName)
+
+        // 先建立 v10 再以 MIGRATION_10_11 升至 v11，填入截圖與下載舊圖
+        val v10Helper = createV10Helper(dbName)
+        val rawDb = v10Helper.writableDatabase
+        rawDb.execSQL(
+            """
+            INSERT INTO photos (
+                mediaId, contentUri, displayName, bucketName, dateTakenMillis, dateModifiedSeconds,
+                width, height, isScreenshot, isFavorite, latitude, longitude, cityName, countryName,
+                ocrText, ocrSearchTokens, ocrBoxesJson, categoryKey, categoryScore, embedding,
+                embeddingVersion, indexedAtMillis, indexErrorCount, sourceType, fileSizeBytes,
+                manualCategoryKey, faceCount, qualityScore, blurScore, isVisible, contentVersion
+            ) VALUES
+            (1, 'content://media/external/images/media/1', 'Screenshot_20250101_120000_LINE.jpg', 'Screenshots', 1700000001000, 200, 1080, 1920, 1, 1, NULL, NULL, NULL, NULL, '發票明細', '發票明細', '[]', 'screenshot', 1.0, NULL, 0, 1700000100000, 0, 'screenshot', 120000, 'receipt', 0, 0.8, 0.8, 1, 1),
+            (2, 'content://media/external/images/media/2', 'cat.jpg', 'Download', 1700000005000, 205, 800, 600, 0, 1, NULL, NULL, NULL, NULL, '貓咪照片', '貓咪照片', '[]', 'pet', 0.9, NULL, 0, 1700000105000, 0, 'downloaded', 98000, NULL, 0, 0.7, 0.7, 1, 1)
+            """.trimIndent()
+        )
+        rawDb.execSQL("INSERT INTO sync_metadata (id, lastConfirmedAccessLevel) VALUES (1, 'FULL')")
+        PicnickDatabase.MIGRATION_10_11.migrate(rawDb)
+        rawDb.version = 11
+        v10Helper.close()
+
+        val roomDb = Room.databaseBuilder(context, PicnickDatabase::class.java, dbName)
+            .addMigrations(PicnickDatabase.MIGRATION_11_12)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val writableDb = roomDb.openHelper.writableDatabase
+            assertEquals(12, writableDb.version)
+            val expectedHash = loadSchema(12).getJSONObject("database").getString("identityHash")
+            writableDb.query("SELECT identity_hash FROM room_master_table WHERE id = 42").use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals(expectedHash, cursor.getString(0))
+            }
+            assertEquals(extractPhotoIndexNames(loadSchema(12)), queryPhotoIndexNames(writableDb))
+            assertTrue("index_photos_sourceApp" in queryPhotoIndexNames(writableDb))
+
+            val before1 = roomDb.photoDao().getPhoto(1L)!!
+            val before2 = roomDb.photoDao().getPhoto(2L)!!
+            assertTrue(before1.isFavorite)
+            assertEquals("發票明細", before1.ocrText)
+            assertNull(before1.sourceApp)
+            assertTrue(before2.isFavorite)
+            assertEquals("貓咪照片", before2.ocrText)
+            assertNull(before2.sourceApp)
+
+            // 舊圖同步後自動補回可靠來源 App，且保留原有收藏與 OCR
+            val info = ProviderInfo().apply { authority = MediaStore.AUTHORITY }
+            Robolectric.buildContentProvider(FakeBackfillMediaProvider::class.java).create(info)
+            val scanner = MediaStoreScanner(
+                context = context,
+                photoDao = roomDb.photoDao(),
+                database = roomDb,
+                accessLevelProvider = { MediaAccessLevel.FULL }
+            )
+            scanner.syncMediaStoreWithResult()
+
+            val after1 = roomDb.photoDao().getPhoto(1L)!!
+            val after2 = roomDb.photoDao().getPhoto(2L)!!
+            assertEquals("LINE", after1.sourceApp)
+            assertTrue(after1.isFavorite)
+            assertEquals("發票明細", after1.ocrText)
+            assertEquals("Chrome", after2.sourceApp)
+            assertTrue(after2.isFavorite)
+            assertEquals("貓咪照片", after2.ocrText)
         } finally {
             roomDb.close()
         }

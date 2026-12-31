@@ -24,11 +24,15 @@ import com.picnick.app.data.local.PhotoEntity
 import com.picnick.app.data.local.PhotoSourceType
 import com.picnick.app.data.local.PhotoVisibilityStamp
 import com.picnick.app.data.local.PicnickDatabase
+import com.picnick.app.data.local.VisibleIndexFingerprint
 import com.picnick.app.data.media.MediaAccessLevel
 import com.picnick.app.data.media.MediaStoreScanner
 import com.picnick.app.data.media.MediaSyncResult
 import com.picnick.app.ui.PicnickViewModel
 import com.picnick.app.ui.SearchPhase
+import com.picnick.app.ui.cancelAndJoinAll
+import com.picnick.app.ui.displayedHighlightTerms
+import com.picnick.app.ui.hasContentToClear
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -202,7 +206,7 @@ class SearchPlanAPlusTest {
     @After
     fun tearDown() {
         vm.clearSearch()
-        ReflectionHelpers.callInstanceMethod<Unit>(vm, "onCleared")
+        vm.cancelAndJoinAll { testDispatcher.scheduler.runCurrent() }
         runCatching { WorkManager.getInstance(app).cancelAllWork().result.get() }
         runCatching { app.container.database.close() }
         ReflectionHelpers.setStaticField(PicnickDatabase::class.java, "instance", null)
@@ -413,6 +417,214 @@ class SearchPlanAPlusTest {
         assertEquals(listOf(10L), response.items.map { it.photo.mediaId })
     }
 
+    private fun engineWith(
+        dao: PhotoDao,
+        accessLevel: () -> MediaAccessLevel = { MediaAccessLevel.FULL }
+    ) = HybridSearchEngine(
+        photoDao = dao,
+        embedder = embedder,
+        knowledgePackManager = app.container.knowledgePackManager,
+        eventLabelDao = app.container.eventLabelDao,
+        isVisualConceptLexiconEnabled = { app.container.visualConceptLexiconEnabled },
+        currentAccessLevel = accessLevel
+    )
+
+    @Test
+    fun pureSemantic_reportsVerifiedCountPerExistingBatch_excludingStaleRows() = runBlocking<Unit> {
+        // 510 matches among 2040 photos, so matches span two 500-row verification batches
+        val matchVec = floatArrayOf(1f, 0f, 0f, 0f)
+        val otherVec = floatArrayOf(0f, 1f, 0f, 0f)
+        seedPhotos(*(1L..2040L).map { photo(it, vec = if (it <= 510L) matchVec else otherVec) }.toTypedArray())
+
+        val batchSizes = mutableListOf<Int>()
+        val baseDao = app.container.photoDao
+        val dao = object : PhotoDao by baseDao {
+            override suspend fun getVisibleStamps(ids: List<Long>): List<PhotoVisibilityStamp> {
+                batchSizes += ids.size
+                // The newest three matches are edited, replaced and hidden before verification
+                return baseDao.getVisibleStamps(ids).mapNotNull { stamp ->
+                    when (stamp.mediaId) {
+                        510L -> stamp.copy(contentVersion = stamp.contentVersion + 1)
+                        509L -> stamp.copy(mediaInstanceId = stamp.mediaInstanceId + 10_000L)
+                        508L -> null
+                        else -> stamp
+                    }
+                }
+            }
+        }
+
+        val counts = mutableListOf<Int>()
+        val response = engineWith(dao).search(SearchFilter(query = "貓"), onPreliminaryCount = { counts += it })
+
+        assertEquals(listOf(497, 507), counts)
+        assertEquals("Reporting must not add verification queries", listOf(500, 10), batchSizes)
+        assertEquals((507L downTo 1L).toList(), response.items.map { it.photo.mediaId })
+    }
+
+    @Test
+    fun pureSemantic_singleBatchReportsBeforeL2Finalization_andCacheHitDoesNotReport() = runBlocking<Unit> {
+        seedPhotos(photo(1L))
+        val events = mutableListOf<String>()
+        val baseDao = app.container.photoDao
+        val dao = object : PhotoDao by baseDao {
+            override suspend fun getVisibleStamps(ids: List<Long>): List<PhotoVisibilityStamp> {
+                events += "verify"
+                return baseDao.getVisibleStamps(ids)
+            }
+            override suspend fun getVisibleIndexFingerprint(): VisibleIndexFingerprint {
+                events += "fingerprint"
+                return baseDao.getVisibleIndexFingerprint()
+            }
+        }
+        val engine = engineWith(dao)
+        val filter = SearchFilter(query = "貓")
+
+        engine.search(filter, onPreliminaryCount = { events += "count:$it" })
+        assertEquals(listOf("fingerprint", "verify", "count:1", "fingerprint"), events)
+
+        events.clear()
+        val cached = engine.search(filter, onPreliminaryCount = { events += "count:$it" })
+        assertEquals(listOf("fingerprint", "fingerprint"), events)
+        assertEquals(listOf(1L), cached.items.map { it.photo.mediaId })
+    }
+
+    @Test
+    fun existingPreliminaryCount_isOnlyReplacedByLargerVerifiedCount() = runBlocking<Unit> {
+        seedPhotos(photo(1L, ocr = "拉麵"), photo(2L, vec = floatArrayOf(0.9f, 0.1f, 0f, 0f)))
+        val counts = mutableListOf<Int>()
+        val response = engineWith(app.container.photoDao)
+            .search(SearchFilter(query = "拉麵"), onPreliminaryCount = { counts += it })
+        assertEquals(listOf(1, 2), counts)
+        assertEquals(setOf(1L, 2L), response.items.map { it.photo.mediaId }.toSet())
+    }
+
+    @Test
+    fun pureSemantic_reportsNothingWhenAllRowsStaleOrAccessLostDuringVerification() = runBlocking<Unit> {
+        seedPhotos(photo(1L), photo(2L))
+        val baseDao = app.container.photoDao
+        val counts = mutableListOf<Int>()
+
+        // Every match became stale before verification
+        val staleDao = object : PhotoDao by baseDao {
+            override suspend fun getVisibleStamps(ids: List<Long>): List<PhotoVisibilityStamp> =
+                baseDao.getVisibleStamps(ids).map { it.copy(contentVersion = it.contentVersion + 1) }
+        }
+        val stale = engineWith(staleDao).search(SearchFilter(query = "貓"), onPreliminaryCount = { counts += it })
+        assertTrue(stale.items.isEmpty())
+        assertTrue(counts.isEmpty())
+
+        // Access is lost while the batch is being verified
+        var access = MediaAccessLevel.FULL
+        val revokingDao = object : PhotoDao by baseDao {
+            override suspend fun getVisibleStamps(ids: List<Long>): List<PhotoVisibilityStamp> {
+                val stamps = baseDao.getVisibleStamps(ids)
+                access = MediaAccessLevel.NONE
+                return stamps
+            }
+        }
+        engineWith(revokingDao, accessLevel = { access })
+            .search(SearchFilter(query = "貓"), onPreliminaryCount = { counts += it })
+        assertEquals(MediaAccessLevel.NONE, access)
+        assertTrue(counts.isEmpty())
+    }
+
+    @Test
+    fun pureSemantic_viewModelShowsVerifiedCountWhileL2FinalizationIsPending() {
+        seedPhotos(photo(1L))
+        val fingerprintCalls = AtomicInteger(0)
+        val finalizeRelease = CompletableDeferred<Unit>()
+        val baseDao = app.container.photoDao
+        val dao = object : PhotoDao by baseDao {
+            override suspend fun getVisibleIndexFingerprint(): VisibleIndexFingerprint {
+                // First call builds the cache key; the second is the L2 finalization check
+                if (fingerprintCalls.incrementAndGet() == 2) finalizeRelease.await()
+                return baseDao.getVisibleIndexFingerprint()
+            }
+        }
+        ReflectionHelpers.setField(app.container, "searchEngine", engineWith(dao))
+
+        vm.submitSearch("貓")
+        awaitCondition { vm.searchState.value.preliminaryCount == 1 }
+        testDispatcher.scheduler.advanceTimeBy(400L)
+        testDispatcher.scheduler.runCurrent()
+        assertEquals(SearchPhase.PRELIMINARY_MATCHED, vm.searchState.value.phase)
+
+        finalizeRelease.complete(Unit)
+        awaitCondition { vm.searchState.value.phase == SearchPhase.COMPLETED }
+        assertEquals(listOf(1L), vm.searchState.value.results.map { it.photo.mediaId })
+    }
+
+    @Test
+    fun searchStages_followWorkActuallyPerformed_andCacheHitReportsNone() = runBlocking<Unit> {
+        seedPhotos(photo(1L, ocr = "車票"))
+        val events = mutableListOf<String>()
+        embedder.onEncodeText = {
+            events += "encode"
+            floatArrayOf(1f, 0f, 0f, 0f)
+        }
+        val baseDao = app.container.photoDao
+        val dao = object : PhotoDao by baseDao {
+            override suspend fun getVisibleStamps(ids: List<Long>): List<PhotoVisibilityStamp> {
+                events += "verify"
+                return baseDao.getVisibleStamps(ids)
+            }
+        }
+        val engine = engineWith(dao)
+        suspend fun eventsFor(filter: SearchFilter): List<String> {
+            events.clear()
+            engine.search(filter, onStage = { events += it.name })
+            return events.toList()
+        }
+
+        val semantic = SearchFilter(query = "貓")
+        assertEquals(
+            listOf(
+                "PREPARING", "MATCHING_TEXT_AND_PLACE", "UNDERSTANDING_QUERY", "encode",
+                "COMPARING_PHOTOS", "VERIFYING", "verify"
+            ),
+            eventsFor(semantic)
+        )
+        assertTrue("A cache hit skips every stage", eventsFor(semantic).isEmpty())
+
+        assertEquals(
+            listOf("PREPARING", "UNDERSTANDING_QUERY", "encode", "COMPARING_PHOTOS", "VERIFYING", "verify"),
+            eventsFor(SearchFilter(query = "貓", scope = SearchScope.CONTENT))
+        )
+        assertEquals(
+            listOf("PREPARING", "MATCHING_TEXT_AND_PLACE", "VERIFYING", "verify"),
+            eventsFor(SearchFilter(query = "車票", scope = SearchScope.TEXT))
+        )
+    }
+
+    @Test
+    fun searchStage_isPublishedForCurrentSearchOnly_withoutChangingPhaseTiming() {
+        seedPhotos(photo(1L))
+        val reached = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        embedder.onEncodeText = {
+            reached.complete(Unit)
+            release.await()
+            floatArrayOf(1f, 0f, 0f, 0f)
+        }
+
+        vm.submitSearch("貓")
+        awaitCondition { reached.isCompleted }
+        assertEquals(SearchStage.UNDERSTANDING_QUERY, vm.searchState.value.searchStage)
+        assertEquals(SearchPhase.SEARCHING_LIGHT, vm.searchState.value.phase)
+
+        // Editing the draft drops the stage, and the cancelled search cannot publish later ones
+        vm.updateQuery("貓咪")
+        assertNull(vm.searchState.value.searchStage)
+        release.complete(Unit)
+        testDispatcher.scheduler.runCurrent()
+        assertNull(vm.searchState.value.searchStage)
+        assertEquals(SearchPhase.IDLE, vm.searchState.value.phase)
+
+        vm.submitSearch("貓咪")
+        awaitCondition { vm.searchState.value.phase == SearchPhase.COMPLETED }
+        assertNull(vm.searchState.value.searchStage)
+    }
+
     @Test
     fun nonAiPaths_textScope_modelNotReady_purePlace_and_screenshotFastPath_disableAiWording() {
         seedPhotos(
@@ -546,6 +758,191 @@ class SearchPlanAPlusTest {
         assertEquals(SearchPhase.IDLE, vm.searchState.value.phase)
         assertTrue(vm.searchState.value.results.isEmpty())
         assertEquals(callsBeforeDog, embedder.encodeCalls.get())
+    }
+
+    private fun retainedIds(): List<Long>? =
+        vm.searchState.value.retained?.results?.map { it.photo.mediaId }
+
+    private fun awaitAccessSync() = awaitCondition {
+        ReflectionHelpers.getField<kotlinx.coroutines.Job?>(vm, "accessSyncJob")?.isCompleted == true
+    }
+
+    @Test
+    fun draftEdit_keepsLastCompletedResultsSeparateFromDraft_untilSubmitOrClear() {
+        seedPhotos(
+            photo(1L, ocr = "貓", vec = floatArrayOf(1f, 0f, 0f, 0f)),
+            photo(2L, ocr = "狗", vec = floatArrayOf(0f, 1f, 0f, 0f))
+        )
+        vm.submitSearch("貓")
+        awaitCondition { vm.searchState.value.phase == SearchPhase.COMPLETED }
+        val completed = vm.searchState.value
+        val callsBefore = embedder.encodeCalls.get()
+
+        vm.updateQuery("狗")
+        val retained = vm.searchState.value.retained
+        assertNotNull(retained)
+        assertEquals("貓", retained!!.filter.query)
+        assertEquals(completed.querySeq, retained.querySeq)
+        assertEquals(completed.highlightTerms, retained.highlightTerms)
+        assertEquals(listOf(1L), retainedIds())
+        // The live filter (used for saving albums and refining) never takes over the old query or the draft
+        assertEquals("", vm.searchState.value.filter.query)
+        assertTrue(vm.searchState.value.results.isEmpty())
+
+        // Further keystrokes, including emptying the field, keep the same snapshot without searching
+        vm.updateQuery("狗狗")
+        vm.updateQuery("")
+        testDispatcher.scheduler.advanceTimeBy(1_000L)
+        testDispatcher.scheduler.runCurrent()
+        assertTrue(retained === vm.searchState.value.retained)
+        assertEquals(callsBefore, embedder.encodeCalls.get())
+
+        // Submitting drops the old results at once
+        vm.submitSearch("狗")
+        assertEquals(SearchPhase.SEARCHING_LIGHT, vm.searchState.value.phase)
+        assertNull(vm.searchState.value.retained)
+        awaitCondition { vm.searchState.value.phase == SearchPhase.COMPLETED }
+        assertTrue(2L in vm.searchState.value.results.map { it.photo.mediaId })
+
+        // The explicit clear empties everything
+        vm.updateQuery("狗狗")
+        assertNotNull(vm.searchState.value.retained)
+        vm.clearSearch()
+        assertNull(vm.searchState.value.retained)
+        assertEquals("", vm.searchState.value.draftQuery)
+    }
+
+    @Test
+    fun draftEditDuringSearch_neitherRetainsNorBackfillsTheUnfinishedRequest() {
+        seedPhotos(photo(1L, ocr = "貓"))
+        vm.submitSearch("貓")
+        awaitCondition { vm.searchState.value.phase == SearchPhase.COMPLETED }
+
+        val reached = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        embedder.onEncodeText = {
+            reached.complete(Unit)
+            release.await()
+            floatArrayOf(1f, 0f, 0f, 0f)
+        }
+        vm.submitSearch("風景")
+        awaitCondition { reached.isCompleted }
+        vm.updateQuery("風")
+        assertNull(vm.searchState.value.retained)
+
+        release.complete(Unit)
+        testDispatcher.scheduler.runCurrent()
+        Thread.sleep(50)
+        testDispatcher.scheduler.runCurrent()
+        assertEquals(SearchPhase.IDLE, vm.searchState.value.phase)
+        assertTrue(vm.searchState.value.results.isEmpty())
+        assertNull(vm.searchState.value.retained)
+    }
+
+    @Test
+    fun retainedResults_dropDeletedPhotos_andDisappearWhenAccessIsRevoked() {
+        provider.rows = listOf(FakeMediaRow(1L), FakeMediaRow(2L), FakeMediaRow(3L))
+        vm.onAccessLevelObserved(MediaAccessLevel.FULL)
+        awaitAccessSync()
+        seedPhotos(photo(1L, ocr = "發票"), photo(2L, ocr = "發票"), photo(3L, ocr = "發票"))
+        vm.submitSearch("發票")
+        awaitCondition { vm.searchState.value.phase == SearchPhase.COMPLETED }
+
+        // Deleting from the completed grid also keeps the photo out of a later snapshot
+        var deletedCallbacks = 0
+        vm.removeDeletedPhotoFromIndex(3L) { deletedCallbacks++ }
+        awaitCondition { deletedCallbacks == 1 }
+        assertEquals(setOf(1L, 2L), vm.searchState.value.results.map { it.photo.mediaId }.toSet())
+        vm.updateQuery("發票 餐廳")
+        assertEquals(setOf(1L, 2L), retainedIds()?.toSet())
+
+        // Photo 2 is deleted by another app and picked up by the next sync
+        provider.rows = listOf(FakeMediaRow(1L))
+        vm.onAccessLevelObserved(MediaAccessLevel.FULL, quickStartLimit = Int.MAX_VALUE)
+        awaitCondition { retainedIds() == listOf(1L) }
+
+        // Revocation hides the rest before the sync has a chance to run
+        Shadows.shadowOf(app).denyPermissions(Manifest.permission.READ_MEDIA_IMAGES)
+        vm.onAccessLevelObserved(MediaAccessLevel.NONE)
+        assertNull(vm.searchState.value.retained)
+        awaitAccessSync()
+        assertNull(vm.searchState.value.retained)
+        assertTrue(vm.searchState.value.results.isEmpty())
+    }
+
+    @Test
+    fun rewrittenContentWithSameInstance_dropsOldHitFromResultsAndRetained() {
+        provider.rows = listOf(FakeMediaRow(1L), FakeMediaRow(2L))
+        vm.onAccessLevelObserved(MediaAccessLevel.FULL)
+        awaitAccessSync()
+        seedPhotos(photo(1L, ocr = "發票"), photo(2L, ocr = "發票"))
+        vm.submitSearch("發票")
+        awaitCondition { vm.searchState.value.phase == SearchPhase.COMPLETED }
+        assertEquals(setOf(1L, 2L), vm.searchState.value.results.map { it.photo.mediaId }.toSet())
+
+        provider.rows = listOf(FakeMediaRow(1L, dateModifiedSeconds = 201L), FakeMediaRow(2L))
+        vm.onAccessLevelObserved(MediaAccessLevel.FULL, quickStartLimit = Int.MAX_VALUE)
+        awaitCondition { vm.searchState.value.results.map { it.photo.mediaId } == listOf(2L) }
+        val rewritten = runBlocking { app.container.photoDao.getPhoto(1L) }!!
+        assertEquals("Same instance, only the content changed", 1L, rewritten.mediaInstanceId)
+        assertEquals(2L, rewritten.contentVersion)
+        awaitAccessSync()
+
+        vm.updateQuery("發票 餐廳")
+        assertEquals(listOf(2L), retainedIds())
+        provider.rows = listOf(
+            FakeMediaRow(1L, dateModifiedSeconds = 201L),
+            FakeMediaRow(2L, dateModifiedSeconds = 202L)
+        )
+        vm.onAccessLevelObserved(MediaAccessLevel.FULL, quickStartLimit = Int.MAX_VALUE)
+        awaitCondition { vm.searchState.value.retained == null }
+    }
+
+    @Test
+    fun emptiedDraft_canStillBeClearedWithBack_andKeepsSubmittedHighlights() {
+        seedPhotos(photo(1L, ocr = "發票"))
+        assertFalse(vm.searchState.value.hasContentToClear())
+        vm.submitSearch("發票")
+        awaitCondition { vm.searchState.value.phase == SearchPhase.COMPLETED }
+        val submittedTerms = vm.searchState.value.highlightTerms
+        assertTrue(submittedTerms.isNotEmpty())
+        assertEquals(submittedTerms, vm.searchState.value.displayedHighlightTerms())
+
+        vm.updateQuery("發")
+        vm.updateQuery("")
+        assertTrue(vm.searchState.value.hasContentToClear())
+        assertEquals(submittedTerms, vm.searchState.value.displayedHighlightTerms())
+
+        vm.clearSearch()
+        assertFalse(vm.searchState.value.hasContentToClear())
+        assertTrue(vm.searchState.value.displayedHighlightTerms().isEmpty())
+    }
+
+    @Test
+    fun retainedResults_disappearImmediatelyOnPartialReselection() {
+        val scanner = MediaStoreScanner(
+            context = app,
+            photoDao = app.container.photoDao,
+            database = app.container.database,
+            accessLevelProvider = { MediaAccessLevel.PARTIAL }
+        )
+        ReflectionHelpers.setField(app.container, "mediaStoreScanner", scanner)
+        provider.rows = listOf(FakeMediaRow(1L), FakeMediaRow(2L))
+        vm.onAccessLevelObserved(MediaAccessLevel.PARTIAL, forceResync = true)
+        awaitAccessSync()
+        seedPhotos(photo(1L, ocr = "發票"), photo(2L, ocr = "發票"))
+        vm.submitSearch("發票")
+        awaitCondition { vm.searchState.value.phase == SearchPhase.COMPLETED }
+        vm.updateQuery("發票 餐廳")
+        assertEquals(setOf(1L, 2L), retainedIds()?.toSet())
+
+        provider.rows = listOf(FakeMediaRow(1L))
+        vm.onAccessLevelObserved(MediaAccessLevel.PARTIAL, forceResync = true)
+        assertNull(vm.searchState.value.retained)
+        awaitAccessSync()
+        assertNull(vm.searchState.value.retained)
+        assertEquals(SearchPhase.IDLE, vm.searchState.value.phase)
+        assertEquals("發票 餐廳", vm.searchState.value.draftQuery)
     }
 
     @Test

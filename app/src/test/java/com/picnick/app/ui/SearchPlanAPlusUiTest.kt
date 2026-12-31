@@ -11,13 +11,17 @@ import android.graphics.Bitmap
 import android.graphics.drawable.BitmapDrawable
 import android.net.Uri
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.MediaStore
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.platform.LocalDensity
@@ -27,6 +31,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.Density
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ApplicationProvider
@@ -43,10 +48,14 @@ import com.picnick.app.PicnickApp
 import com.picnick.app.ai.ModelConfig
 import com.picnick.app.ai.ModelDownloadState
 import com.picnick.app.ai.MultimodalEmbedder
+import com.picnick.app.data.local.BucketCount
+import com.picnick.app.data.local.CityCount
 import com.picnick.app.data.local.EmbeddingCodec
 import com.picnick.app.data.local.IndexProgressStats
 import com.picnick.app.data.local.PhotoEntity
+import com.picnick.app.data.local.PhotoSourceType
 import com.picnick.app.data.local.PicnickDatabase
+import com.picnick.app.data.local.SourceCount
 import com.picnick.app.domain.HybridSearchEngine
 import com.picnick.app.domain.SearchFilter
 import com.picnick.app.domain.SearchResultItem
@@ -71,6 +80,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.util.ReflectionHelpers
 import java.io.File
 import java.lang.reflect.Modifier
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -280,11 +290,25 @@ class SearchPlanAPlusUiTest {
     private fun hasText(activity: Activity, needle: String): Boolean =
         allNodes(activity).any { node -> nodeStrings(node).any { it.contains(needle) } }
 
+    private fun nudgeComposeLayout(activity: Activity) {
+        val now = SystemClock.uptimeMillis()
+        val down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, 2f, 2f, 0)
+        val cancel = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 2f, 2f, 0)
+        try {
+            activity.window.decorView.dispatchTouchEvent(down)
+            activity.window.decorView.dispatchTouchEvent(cancel)
+        } finally {
+            down.recycle()
+            cancel.recycle()
+        }
+    }
+
     private fun waitForText(activity: Activity, needle: String) {
         val deadline = System.nanoTime() + 5_000_000_000L
         while (System.nanoTime() < deadline) {
             pumpMain(5)
             if (hasText(activity, needle)) return
+            nudgeComposeLayout(activity)
         }
         val roots = findComposeRoots(activity)
         val vmReady = runCatching {
@@ -339,7 +363,13 @@ class SearchPlanAPlusUiTest {
         stateHolder: MutableState<SearchUiState>,
         fontScale: Float = 1.0f,
         onCancel: () -> Unit = {},
-        onRetry: () -> Unit = {}
+        onRetry: () -> Unit = {},
+        onSelectCity: (String?) -> Unit = {},
+        onSubmitSearch: (String) -> Unit = {},
+        indexed: MutableState<IndexedSources> = mutableStateOf(IndexedSources()),
+        onSelectSourceType: (PhotoSourceType?) -> Unit = {},
+        onSelectBucket: (String?) -> Unit = {},
+        onApplied: () -> Unit = {}
     ): ActivityController<ComponentActivity> {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         controller.get().setContent {
@@ -350,21 +380,24 @@ class SearchPlanAPlusUiTest {
                         recentSearches = emptyList(),
                         smartAlbums = emptyList(),
                         cities = listOf("台北", "台南"),
-                        venues = emptyList(),
-                        buckets = emptyList(),
+                        cityCounts = indexed.value.cityCounts,
+                        sourceCounts = indexed.value.sourceCounts,
+                        venues = indexed.value.venues,
+                        buckets = indexed.value.buckets,
                         modelState = ModelDownloadState.Ready,
                         indexStats = IndexProgressStats(20, 20, 20),
                         onQueryChange = {},
-                        onSubmitSearch = {},
+                        onSubmitSearch = onSubmitSearch,
                         onClearSearch = {},
                         onDismissInference = {},
                         onSelectScope = {},
                         onToggleScreenshots = {},
+                        onSelectSourceType = onSelectSourceType,
                         onToggleWithText = {},
                         onSelectTimeRange = {},
                         onSelectCustomDateRange = { _, _ -> },
-                        onSelectCity = {},
-                        onSelectBucket = {},
+                        onSelectCity = onSelectCity,
+                        onSelectBucket = onSelectBucket,
                         onOpenSmartAlbum = {},
                         onSaveCurrentAsSmartAlbum = {},
                         onClearRecent = {},
@@ -373,6 +406,8 @@ class SearchPlanAPlusUiTest {
                         onCancelSearch = onCancel,
                         onRetrySearch = onRetry
                     )
+                    // Runs after a new state is composed, but before its LaunchedEffect bodies
+                    SideEffect { onApplied() }
                 }
             }
         }
@@ -388,24 +423,54 @@ class SearchPlanAPlusUiTest {
         )
         var cancelClicks = 0
         var retryClicks = 0
+        var selectedCity: String? = null
         val controller = mountSearchScreen(
             stateHolder = stateHolder,
             fontScale = 1.6f,
             onCancel = { cancelClicks++ },
-            onRetry = { retryClicks++ }
+            onRetry = { retryClicks++ },
+            onSelectCity = { selectedCity = it }
         )
         val activity = controller.get()
         try {
-            // 1. DEBOUNCING & SEARCHING_LIGHT: zero progress/hint/count/smart-album/refine flash
+            // 1. DEBOUNCING & SEARCHING_LIGHT: zero hint/count/smart-album/refine flash; spinner shows immediately on SEARCHING_LIGHT only
             for (quietPhase in listOf(SearchPhase.DEBOUNCING, SearchPhase.SEARCHING_LIGHT)) {
                 stateHolder.value = SearchUiState(filter = activeFilter, phase = quietPhase, isAiInferencePath = true)
                 pumpMain(8)
                 val texts = collectTexts(activity)
                 assertFalse(texts.any { it.contains("找到") })
                 assertFalse(texts.any { it.contains("存為智慧相簿") })
-                assertFalse(texts.any { it.contains("縮小：") })
+                assertFalse(texts.any { it.contains("縮小：") || it.contains("縮小目前結果") })
                 assertFalse(texts.any { it.contains("正在比對") || it.contains("正在尋找") })
+                if (quietPhase == SearchPhase.DEBOUNCING) {
+                    assertFalse(hasText(activity, "搜尋中"))
+                } else {
+                    assertTrue(hasText(activity, "搜尋中"))
+                }
             }
+
+            // 1b. Reliable preliminary count in SEARCHING_LIGHT shows immediately (no early 0, clears cleanly)
+            stateHolder.value = SearchUiState(
+                filter = activeFilter,
+                phase = SearchPhase.SEARCHING_LIGHT,
+                preliminaryCount = 0,
+                isAiInferencePath = true
+            )
+            pumpMain(8)
+            assertFalse(hasText(activity, "找到"))
+            assertTrue(hasText(activity, "搜尋中"))
+
+            stateHolder.value = SearchUiState(
+                filter = activeFilter,
+                phase = SearchPhase.SEARCHING_LIGHT,
+                preliminaryCount = 3,
+                isAiInferencePath = true
+            )
+            waitForText(activity, "已找到 3 張相關照片，仍在搜尋…")
+            assertTrue(hasText(activity, "搜尋中"))
+            val politeNodesLightPrelim = allNodes(activity).filter { it.config.getOrNull(SemanticsProperties.LiveRegion) == LiveRegionMode.Polite }
+            assertEquals(1, politeNodesLightPrelim.size)
+            assertTrue(nodeStrings(politeNodesLightPrelim.first()).any { it.contains("已找到 3 張相關照片，仍在搜尋…") })
 
             // 2. SEARCHING_HINT (AI vs Non-AI) + Polite liveRegion ONLY on milestone node
             stateHolder.value = SearchUiState(filter = activeFilter, phase = SearchPhase.SEARCHING_HINT, isAiInferencePath = true)
@@ -449,37 +514,528 @@ class SearchPlanAPlusUiTest {
             val politeNodesSlow = allNodes(activity).filter { it.config.getOrNull(SemanticsProperties.LiveRegion) == LiveRegionMode.Polite }
             assertEquals(1, politeNodesSlow.size)
 
-            // 5. CANCELLED distinct from empty COMPLETED
+            // 5. CANCELLED distinct from empty COMPLETED; spinner and preliminary text do not linger
             stateHolder.value = SearchUiState(filter = activeFilter, phase = SearchPhase.CANCELLED)
             waitForText(activity, "已取消搜尋")
             assertFalse(hasText(activity, "沒有符合條件的照片"))
+            assertFalse(hasText(activity, "搜尋中"))
+            assertFalse(hasText(activity, "仍在搜尋"))
             clickNodeWithText(activity, "重新搜尋")
             assertEquals(1, retryClicks)
 
-            // 6. FAILED + Retry button
+            // 6. FAILED + Retry button; spinner does not linger
             stateHolder.value = SearchUiState(
                 filter = activeFilter,
                 phase = SearchPhase.FAILED,
                 errorMessage = "搜尋時發生錯誤，請稍後重試"
             )
             waitForText(activity, "搜尋時發生錯誤，請稍後重試")
+            assertFalse(hasText(activity, "搜尋中"))
             clickNodeWithText(activity, "重試")
             assertEquals(2, retryClicks)
 
-            // 7. COMPLETED empty
+            // 7. COMPLETED empty; spinner does not linger
             stateHolder.value = SearchUiState(filter = activeFilter, phase = SearchPhase.COMPLETED, results = emptyList())
             waitForText(activity, "找到 0 張照片")
             waitForText(activity, "沒有符合條件的照片")
+            assertFalse(hasText(activity, "搜尋中"))
 
-            // 8. COMPLETED with 16 results -> header, save smart album, refine chips, polite completion header
+            // 8. COMPLETED with 16 results -> header, save smart album, collapsed refine drawer -> expand & apply refine suggestion, polite completion header
             val items = (1L..16L).map { id -> sampleItem(id, city = if (id % 2L == 0L) "台北" else "台南") }
             stateHolder.value = SearchUiState(filter = activeFilter, phase = SearchPhase.COMPLETED, results = items)
             waitForText(activity, "找到 16 張照片")
             waitForText(activity, "存為智慧相簿")
-            waitForText(activity, "縮小：")
+            waitForText(activity, "篩選 ▾")
+            assertFalse(hasText(activity, "縮小目前結果"))
             val politeNodesDone = allNodes(activity).filter { it.config.getOrNull(SemanticsProperties.LiveRegion) == LiveRegionMode.Polite }
             assertEquals(1, politeNodesDone.size)
             assertTrue(nodeStrings(politeNodesDone.first()).any { it.contains("找到 16 張照片") })
+
+            clickNodeWithText(activity, "篩選 ▾")
+            waitForText(activity, "收起篩選 ▴")
+            waitForText(activity, "縮小目前結果")
+            waitForText(activity, "台北 8")
+            clickNodeWithText(activity, "台北 8")
+            assertEquals("台北", selectedCity)
+            waitForText(activity, "篩選 ▾")
+        } finally {
+            controller.pause().stop().destroy()
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    private fun typeDraft(activity: Activity, text: String) {
+        val setText = allNodes(activity).firstNotNullOf {
+            it.config.getOrNull(SemanticsActions.SetText)?.action
+        }
+        assertTrue(setText.invoke(AnnotatedString(text)))
+    }
+
+    @Test
+    fun typing_updatesSuggestionsForLatestDraftOnly_andNeverSubmits() {
+        val submitted = mutableListOf<String>()
+        var selectedCity: String? = null
+        val controller = mountSearchScreen(
+            stateHolder = mutableStateOf(SearchUiState()),
+            onSelectCity = { selectedCity = it },
+            onSubmitSearch = { submitted += it }
+        )
+        val activity = controller.get()
+        try {
+            typeDraft(activity, "台北")
+            waitForText(activity, "地點：台北")
+
+            // A draft without suggestions clears the previous ones and they do not flash back
+            for (end in 1.."cosplay".length) {
+                typeDraft(activity, "cosplay".take(end))
+                pumpMain(2)
+                assertFalse(hasText(activity, "地點：台北"))
+            }
+            pumpMain(20)
+            assertFalse(hasText(activity, "推薦標籤"))
+
+            // Rapid edits settle on the latest draft, and the tag applies to that draft
+            typeDraft(activity, "台北")
+            typeDraft(activity, "台南")
+            waitForText(activity, "地點：台南")
+            assertFalse(hasText(activity, "地點：台北"))
+            clickNodeWithText(activity, "地點：台南")
+            assertEquals("台南", selectedCity)
+
+            assertTrue(submitted.isEmpty())
+        } finally {
+            controller.pause().stop().destroy()
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    /** 索引期間會持續變動的來源資料。 */
+    private data class IndexedSources(
+        val sourceCounts: List<SourceCount> = emptyList(),
+        val buckets: List<BucketCount> = emptyList(),
+        val cityCounts: List<CityCount> = emptyList(),
+        val venues: List<String> = emptyList()
+    )
+
+    /** 背景偵測讀到這份清單時停住，讓「偵測進行中」的畫面可被穩定檢查；主執行緒讀取不受影響。 */
+    private class DetectionGate {
+        private val reached = CountDownLatch(1)
+        private val released = CountDownLatch(1)
+        val isReached: Boolean get() = reached.count == 0L
+
+        fun <T> hold(items: List<T>): List<T> = object : List<T> by items {
+            override fun iterator(): Iterator<T> {
+                if (Looper.myLooper() != Looper.getMainLooper()) {
+                    reached.countDown()
+                    released.await(10, TimeUnit.SECONDS)
+                }
+                return items.iterator()
+            }
+        }
+
+        fun release() = released.countDown()
+    }
+
+    private fun awaitDetection(gate: DetectionGate) {
+        val deadline = System.nanoTime() + 5_000_000_000L
+        while (!gate.isReached && System.nanoTime() < deadline) pumpMain(1)
+        assertTrue("Detection did not start", gate.isReached)
+        pumpMain(3)
+    }
+
+    private fun screenshots(count: Int) = listOf(SourceCount("screenshot", count, ""))
+
+    @Test
+    fun indexingCountUpdates_keepTheSuggestionInPlaceAndTappable() {
+        val indexed = mutableStateOf(IndexedSources(sourceCounts = screenshots(12)))
+        val submitted = mutableListOf<String>()
+        var selected: PhotoSourceType? = null
+        val gates = List(4) { DetectionGate() }
+        val controller = mountSearchScreen(
+            stateHolder = mutableStateOf(SearchUiState()),
+            onSubmitSearch = { submitted += it },
+            indexed = indexed,
+            onSelectSourceType = { selected = it }
+        )
+        val activity = controller.get()
+        try {
+            typeDraft(activity, "截圖")
+            waitForText(activity, "直接找螢幕截圖 (12)")
+
+            gates.forEachIndexed { i, gate ->
+                indexed.value = IndexedSources(sourceCounts = gate.hold(screenshots(13 + i)))
+                awaitDetection(gate)
+                assertTrue("Suggestion vanished during update $i", hasText(activity, "直接找螢幕截圖"))
+                if (i < gates.lastIndex) {
+                    gate.release()
+                    waitForText(activity, "直接找螢幕截圖 (${13 + i})")
+                }
+            }
+            assertTrue(submitted.isEmpty())
+
+            // The last update is still being detected; the condition itself is unchanged and usable
+            clickNodeWithText(activity, "直接找螢幕截圖")
+            assertEquals(PhotoSourceType.SCREENSHOT, selected)
+            assertTrue(submitted.isEmpty())
+        } finally {
+            gates.forEach { it.release() }
+            controller.pause().stop().destroy()
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    /** 偵測進行中發生 [change]：舊建議立即撤下，之後才算完的舊結果也不再出現。 */
+    private fun assertSuggestionWithdrawnBy(change: (Activity, MutableState<SearchUiState>) -> Unit) {
+        val indexed = mutableStateOf(IndexedSources(sourceCounts = screenshots(12)))
+        val stateHolder = mutableStateOf(SearchUiState())
+        val gate = DetectionGate()
+        val controller = mountSearchScreen(stateHolder = stateHolder, indexed = indexed)
+        val activity = controller.get()
+        try {
+            typeDraft(activity, "截圖")
+            waitForText(activity, "直接找螢幕截圖 (12)")
+            indexed.value = IndexedSources(sourceCounts = gate.hold(screenshots(13)))
+            awaitDetection(gate)
+
+            change(activity, stateHolder)
+            pumpMain(3)
+            assertFalse(hasText(activity, "直接找螢幕截圖"))
+
+            gate.release()
+            repeat(10) {
+                pumpMain(2)
+                assertFalse("Late result was shown", hasText(activity, "直接找螢幕截圖"))
+            }
+        } finally {
+            gate.release()
+            controller.pause().stop().destroy()
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    @Test
+    fun switchingQueryDuringDetection_neverShowsTheOldSuggestion() =
+        assertSuggestionWithdrawnBy { activity, _ -> typeDraft(activity, "cosplay") }
+
+    @Test
+    fun clearingQueryDuringDetection_neverShowsTheOldSuggestion() =
+        assertSuggestionWithdrawnBy { activity, _ -> typeDraft(activity, "") }
+
+    @Test
+    fun applyingTheFilterDuringDetection_neverShowsTheOldSuggestion() =
+        assertSuggestionWithdrawnBy { _, state ->
+            state.value = SearchUiState(filter = SearchFilter(sourceType = PhotoSourceType.SCREENSHOT))
+        }
+
+    @Test
+    fun revokedSources_withdrawTheSuggestionBeforeDetectionFinishes() {
+        val indexed = mutableStateOf(
+            IndexedSources(sourceCounts = screenshots(12), buckets = listOf(BucketCount("LINE", 3, "")))
+        )
+        val bucketSelections = mutableListOf<String?>()
+        val gate = DetectionGate()
+        val controller = mountSearchScreen(
+            stateHolder = mutableStateOf(SearchUiState()),
+            indexed = indexed,
+            onSelectBucket = { bucketSelections += it }
+        )
+        val activity = controller.get()
+        try {
+            typeDraft(activity, "截圖 LINE")
+            waitForText(activity, "資料夾：LINE (3)")
+            assertTrue(hasText(activity, "直接找螢幕截圖 (12)"))
+
+            // Access revoked: every indexed source becomes empty at once
+            indexed.value = IndexedSources(sourceCounts = gate.hold(emptyList()))
+            awaitDetection(gate)
+            assertFalse(hasText(activity, "資料夾：LINE"))
+            assertFalse(hasText(activity, "直接找螢幕截圖 (12)"))
+
+            gate.release()
+            // The keyword itself is still recognised, but without any library data
+            waitForText(activity, "直接找螢幕截圖")
+            pumpMain(10)
+            assertFalse(hasText(activity, "(12)"))
+            assertFalse(hasText(activity, "資料夾：LINE"))
+            assertTrue(bucketSelections.isEmpty())
+        } finally {
+            gate.release()
+            controller.pause().stop().destroy()
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    @Test
+    fun indexingMultiTermUpdates_keepSourceCityBucketVenueAndTimeSuggestionsStableWithoutAutoSearch() {
+        val indexed = mutableStateOf(
+            IndexedSources(
+                sourceCounts = listOf(SourceCount(PhotoSourceType.CAMERA.key, 10, "")),
+                cityCounts = listOf(CityCount("台北", 5)),
+                buckets = listOf(BucketCount("LINE", 3, "")),
+                venues = listOf("測試場館")
+            )
+        )
+        val submitted = mutableListOf<String>()
+        var selectedCity: String? = null
+        val gates = List(4) { DetectionGate() }
+        val controller = mountSearchScreen(
+            stateHolder = mutableStateOf(SearchUiState()),
+            onSelectCity = { selectedCity = it },
+            onSubmitSearch = { submitted += it },
+            indexed = indexed
+        )
+        val activity = controller.get()
+        try {
+            typeDraft(activity, "相機 台北 LINE 含文字 2025")
+            waitForText(activity, "直接找相機實拍 (10)")
+            waitForText(activity, "地點：台北 (5)")
+            waitForText(activity, "資料夾：LINE (3)")
+            waitForText(activity, "篩選：含文字")
+            waitForText(activity, "時間：2025年")
+
+            // Multiple consecutive indexing updates: none of the 5 suggestion types flicker or vanish
+            gates.forEachIndexed { i, gate ->
+                val step = i + 1
+                indexed.value = IndexedSources(
+                    sourceCounts = gate.hold(listOf(SourceCount(PhotoSourceType.CAMERA.key, 10 + step, ""))),
+                    cityCounts = listOf(CityCount("台北", 5 + step)),
+                    buckets = listOf(BucketCount("LINE", 3 + step, "")),
+                    venues = listOf("測試場館")
+                )
+                awaitDetection(gate)
+                assertTrue("Source vanished at step $i", hasText(activity, "直接找相機實拍"))
+                assertTrue("City vanished at step $i", hasText(activity, "地點：台北"))
+                assertTrue("Bucket vanished at step $i", hasText(activity, "資料夾：LINE"))
+                assertTrue("WithText vanished at step $i", hasText(activity, "篩選：含文字"))
+                assertTrue("Year vanished at step $i", hasText(activity, "時間：2025年"))
+                if (i < gates.lastIndex) {
+                    gate.release()
+                    waitForText(activity, "直接找相機實拍 (${10 + step})")
+                    waitForText(activity, "地點：台北 (${5 + step})")
+                    waitForText(activity, "資料夾：LINE (${3 + step})")
+                }
+            }
+            assertTrue("Suggestions must never auto-submit", submitted.isEmpty())
+
+            // Tapping city chip while background re-detection is still running applies current term cleanly
+            clickNodeWithText(activity, "地點：台北")
+            assertEquals("台北", selectedCity)
+            assertTrue(submitted.isEmpty())
+        } finally {
+            gates.forEach { it.release() }
+            controller.pause().stop().destroy()
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    @Test
+    fun multiTermSuggestions_withdrawInvalidatedSourcesImmediately_andRespectFilterOrDraftChanges() {
+        val indexed = mutableStateOf(
+            IndexedSources(
+                sourceCounts = listOf(SourceCount(PhotoSourceType.DOWNLOADED.key, 6, "")),
+                cityCounts = listOf(CityCount("台北", 4)),
+                buckets = listOf(BucketCount("LINE", 2, "")),
+                venues = listOf("測試場館")
+            )
+        )
+        val stateHolder = mutableStateOf(SearchUiState())
+        val submitted = mutableListOf<String>()
+        val gateCityGone = DetectionGate()
+        val gateVenueGone = DetectionGate()
+        val gateFilterChanged = DetectionGate()
+        val controller = mountSearchScreen(
+            stateHolder = stateHolder,
+            onSubmitSearch = { submitted += it },
+            indexed = indexed
+        )
+        val activity = controller.get()
+        try {
+            typeDraft(activity, "下載 台北 LINE 今年")
+            waitForText(activity, "直接找下載／存圖 (6)")
+            waitForText(activity, "地點：台北 (4)")
+            waitForText(activity, "資料夾：LINE (2)")
+            waitForText(activity, "時間：今年")
+
+            // Only city source disappears while other sources keep updating -> city withdrawn immediately, others stay
+            indexed.value = indexed.value.copy(
+                sourceCounts = gateCityGone.hold(listOf(SourceCount(PhotoSourceType.DOWNLOADED.key, 7, ""))),
+                cityCounts = emptyList()
+            )
+            awaitDetection(gateCityGone)
+            assertFalse("City with vanished count must withdraw immediately", hasText(activity, "地點：台北 (4)"))
+            assertTrue("Valid download source must remain", hasText(activity, "直接找下載／存圖"))
+            assertTrue("Valid bucket must remain", hasText(activity, "資料夾：LINE (2)"))
+            assertTrue("TimePreset must remain", hasText(activity, "時間：今年"))
+            gateCityGone.release()
+            waitForText(activity, "直接找下載／存圖 (7)")
+
+            // Venue suggestion withdraws immediately when venue disappears from knowledge pack
+            typeDraft(activity, "測試場館")
+            waitForText(activity, "地點：測試場館")
+            indexed.value = indexed.value.copy(
+                sourceCounts = gateVenueGone.hold(listOf(SourceCount(PhotoSourceType.DOWNLOADED.key, 8, ""))),
+                venues = emptyList()
+            )
+            awaitDetection(gateVenueGone)
+            assertFalse("Removed venue must withdraw immediately", hasText(activity, "地點：測試場館"))
+            gateVenueGone.release()
+            pumpMain(5)
+            assertFalse(hasText(activity, "地點：測試場館"))
+
+            // Changing filter during detection withdraws old suggestions immediately
+            typeDraft(activity, "LINE 含文字")
+            waitForText(activity, "資料夾：LINE (2)")
+            waitForText(activity, "篩選：含文字")
+            indexed.value = indexed.value.copy(
+                buckets = gateFilterChanged.hold(listOf(BucketCount("LINE", 3, "")))
+            )
+            awaitDetection(gateFilterChanged)
+            stateHolder.value = SearchUiState(filter = SearchFilter(bucketName = "LINE", onlyWithText = true))
+            pumpMain(3)
+            assertFalse(hasText(activity, "資料夾：LINE"))
+            assertFalse(hasText(activity, "篩選：含文字"))
+            gateFilterChanged.release()
+            pumpMain(8)
+            assertFalse(hasText(activity, "資料夾：LINE"))
+            assertFalse(hasText(activity, "篩選：含文字"))
+
+            assertTrue(submitted.isEmpty())
+        } finally {
+            gateCityGone.release()
+            gateVenueGone.release()
+            gateFilterChanged.release()
+            controller.pause().stop().destroy()
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    private fun searchField(activity: Activity): SemanticsNode =
+        allNodes(activity).first { it.config.getOrNull(SemanticsActions.SetText) != null }
+
+    private fun fieldText(activity: Activity): String? =
+        searchField(activity).config.getOrNull(SemanticsProperties.EditableText)?.text
+
+    @Test
+    fun earlierDraftEcho_doesNotOverwriteNewerTyping_butExternalQueriesStillApply() {
+        val stateHolder = mutableStateOf(SearchUiState())
+        var afterApply: (() -> Unit)? = null
+        val controller = mountSearchScreen(
+            stateHolder = stateHolder,
+            onApplied = { afterApply?.also { afterApply = null }?.invoke() }
+        )
+        val activity = controller.get()
+        try {
+            typeDraft(activity, "c")
+            pumpMain(5)
+            assertEquals("c", fieldText(activity))
+
+            // The next key arrives after the echo of "c" is composed, just before its effect runs
+            val setText = searchField(activity).config.getOrNull(SemanticsActions.SetText)!!.action!!
+            var typed = false
+            afterApply = { typed = setText.invoke(AnnotatedString("co")) }
+            stateHolder.value = SearchUiState(draftQuery = "c")
+            pumpMain(10)
+            assertTrue(typed)
+            assertEquals("co", fieldText(activity))
+
+            stateHolder.value = SearchUiState(draftQuery = "co")
+            pumpMain(5)
+            assertEquals("co", fieldText(activity))
+
+            // Recent searches, albums and clearing replace the field from outside
+            stateHolder.value = SearchUiState(draftQuery = "貓")
+            pumpMain(10)
+            assertEquals("貓", fieldText(activity))
+            stateHolder.value = SearchUiState()
+            pumpMain(10)
+            assertEquals("", fieldText(activity))
+        } finally {
+            controller.pause().stop().destroy()
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    @Test
+    fun draftEcho_doesNotInterruptChineseComposition() {
+        val stateHolder = mutableStateOf(SearchUiState())
+        val controller = mountSearchScreen(stateHolder = stateHolder)
+        val activity = controller.get()
+        try {
+            searchField(activity).config.let { config ->
+                val focus = config.getOrNull(SemanticsActions.RequestFocus) ?: config.getOrNull(SemanticsActions.OnClick)
+                focus!!.action!!.invoke()
+            }
+            pumpMain(15)
+            val view = findComposeRoots(activity).first() as View
+            view.requestFocus()
+            pumpMain(5)
+            val ic = view.onCreateInputConnection(EditorInfo())!!
+
+            ic.setComposingText("ㄇ", 1)
+            pumpMain(5)
+            ic.setComposingText("ㄇㄠ", 1)
+            pumpMain(5)
+            stateHolder.value = SearchUiState(draftQuery = "ㄇ")
+            pumpMain(10)
+            assertEquals("ㄇㄠ", fieldText(activity))
+
+            // The composing span is still live, so the chosen character replaces it
+            ic.commitText("貓", 1)
+            pumpMain(5)
+            assertEquals("貓", fieldText(activity))
+            stateHolder.value = SearchUiState(draftQuery = "貓")
+            pumpMain(10)
+            assertEquals("貓", fieldText(activity))
+        } finally {
+            controller.pause().stop().destroy()
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    @Test
+    fun editingDraft_keepsGridScrollAndLabelsSubmittedSearch_withoutSaveAction() {
+        val completed = SearchUiState(
+            filter = SearchFilter(query = "貓"),
+            phase = SearchPhase.COMPLETED,
+            results = (1L..90L).map { sampleItem(it) },
+            querySeq = 7L
+        )
+        val stateHolder = mutableStateOf(completed)
+        val controller = mountSearchScreen(stateHolder = stateHolder)
+        val activity = controller.get()
+        try {
+            waitForText(activity, "找到 90 張照片")
+            waitForText(activity, "存為智慧相簿")
+            val scrollToIndex = allNodes(activity).firstNotNullOf {
+                it.config.getOrNull(SemanticsActions.ScrollToIndex)?.action
+            }
+            assertTrue(scrollToIndex.invoke(60))
+            waitForText(activity, "IMG_61.jpg")
+            assertFalse("IMG_1.jpg" in collectTexts(activity))
+
+            // Each keystroke is a new querySeq; the grid stays where it was
+            listOf("貓咪", "貓咪照", "").forEachIndexed { i, draft ->
+                stateHolder.value = SearchUiState(
+                    draftQuery = draft,
+                    querySeq = 8L + i,
+                    retained = completed.toResultSnapshot()
+                )
+                waitForText(activity, "仍顯示「貓」的 90 張結果，按搜尋才更新")
+                val texts = collectTexts(activity)
+                assertTrue("Scroll position lost for draft '$draft'", "IMG_61.jpg" in texts)
+                assertFalse("IMG_1.jpg" in texts)
+                assertFalse(texts.any { it.contains("存為智慧相簿") })
+                assertFalse(texts.any { it.contains("找到 90 張照片") })
+            }
+
+            // A new completed search starts from the top
+            stateHolder.value = completed.copy(querySeq = 11L)
+            waitForText(activity, "IMG_1.jpg")
+
+            // Clearing leaves nothing behind
+            stateHolder.value = SearchUiState(querySeq = 12L)
+            waitForText(activity, "快速組合篩選")
+            assertFalse(collectTexts(activity).any { it.startsWith("IMG_") || it.contains("仍顯示") })
         } finally {
             controller.pause().stop().destroy()
             Shadows.shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
@@ -489,12 +1045,14 @@ class SearchPlanAPlusUiTest {
     @Test
     fun zeroThumbnailRequestsBeforeCompleted_and_decodesOnCompleted() {
         val thumbRequestCount = AtomicInteger(0)
+        val firstThumbRequested = CountDownLatch(1)
         val countingLoader = ImageLoader.Builder(app)
             .components {
                 add(Interceptor { chain ->
                     val dataStr = chain.request.data.toString()
                     if (dataStr.startsWith("content://media/")) {
                         thumbRequestCount.incrementAndGet()
+                        firstThumbRequested.countDown()
                         val bmp = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
                         SuccessResult(
                             drawable = BitmapDrawable(app.resources, bmp),
@@ -525,6 +1083,7 @@ class SearchPlanAPlusUiTest {
             )
             for (st in preCompleteStates) {
                 stateHolder.value = st
+                nudgeComposeLayout(activity)
                 pumpMain(10)
                 assertEquals("Expected 0 thumbnail requests during ${st.phase}", 0, thumbRequestCount.get())
             }
@@ -536,8 +1095,19 @@ class SearchPlanAPlusUiTest {
                 results = listOf(sampleItem(1L), sampleItem(2L), sampleItem(3L))
             )
             waitForText(activity, "找到 3 張照片")
-            pumpMain(20)
-            assertTrue("Expected thumbnail requests after COMPLETED", thumbRequestCount.get() > 0)
+            waitForText(activity, "IMG_1.jpg")
+            val deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (firstThumbRequested.count > 0 && System.nanoTime() < deadlineNs) {
+                nudgeComposeLayout(activity)
+                pumpMain(2)
+                firstThumbRequested.await(10, TimeUnit.MILLISECONDS)
+            }
+            assertTrue(
+                "Expected thumbnail requests after COMPLETED " +
+                    "(thumbRequestCount=${thumbRequestCount.get()}, latch=${firstThumbRequested.count}, " +
+                    "visibleTexts=${collectTexts(activity)})",
+                firstThumbRequested.count == 0L && thumbRequestCount.get() > 0
+            )
         } finally {
             controller.pause().stop().destroy()
             Shadows.shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
@@ -586,9 +1156,9 @@ class SearchPlanAPlusUiTest {
 
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         val activity = controller.get()
+        val vm = ViewModelProvider(activity)[PicnickViewModel::class.java]
         try {
             waitForText(activity, "搜尋內容、文字或活動")
-            val vm = ViewModelProvider(activity)[PicnickViewModel::class.java]
 
             // 1. Slow search -> >= 3000ms -> click "取消" button in MainActivity -> CANCELLED
             val reachedSlow = CompletableDeferred<Unit>()
@@ -628,6 +1198,7 @@ class SearchPlanAPlusUiTest {
             assertEquals(SearchPhase.COMPLETED, vm.searchState.value.phase)
         } finally {
             controller.pause().stop().destroy()
+            vm.cancelAndJoinAll()
             Shadows.shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
         }
     }

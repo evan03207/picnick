@@ -35,7 +35,8 @@
     { "id": "ice_cream", "zhAliases": ["冰淇淋", "霜淇淋"], "enCanonical": "ice cream", "promptMode": "en", "ambiguous": false },
     { "id": "coffee", "zhAliases": ["咖啡", "拿鐵"], "enCanonical": "a cup of coffee", "promptMode": "en", "ambiguous": false },
     { "id": "ramen", "zhAliases": ["拉麵"], "enCanonical": "a bowl of ramen", "promptMode": "en", "ambiguous": false },
-    { "id": "sushi", "zhAliases": ["壽司", "生魚片"], "enCanonical": "sushi", "promptMode": "en", "ambiguous": false },
+    { "id": "sushi", "zhAliases": ["壽司"], "enCanonical": "sushi", "promptMode": "en", "ambiguous": false },
+    { "id": "sashimi", "zhAliases": ["生魚片"], "enCanonical": "sashimi", "promptMode": "en", "ambiguous": false },
     { "id": "steak", "zhAliases": ["牛排"], "enCanonical": "a steak", "promptMode": "en", "ambiguous": false },
     { "id": "hotpot", "zhAliases": ["火鍋", "麻辣鍋"], "enCanonical": "hot pot", "promptMode": "en", "ambiguous": false },
     { "id": "apple", "zhAliases": ["蘋果"], "enCanonical": "an apple", "promptMode": "en", "ambiguous": false },
@@ -80,6 +81,8 @@
     { "id": "concert", "zhAliases": ["演唱會", "音樂祭"], "enCanonical": "a concert stage crowd", "promptMode": "en", "ambiguous": false },
     { "id": "basketball", "zhAliases": ["籃球"], "enCanonical": "basketball", "promptMode": "en", "ambiguous": false },
     { "id": "soccer", "zhAliases": ["足球"], "enCanonical": "soccer", "promptMode": "en", "ambiguous": false },
-    { "id": "baseball", "zhAliases": ["棒球"], "enCanonical": "baseball", "promptMode": "en", "ambiguous": false }
+    { "id": "baseball", "zhAliases": ["棒球"], "enCanonical": "baseball", "promptMode": "en", "ambiguous": false },
+
+    { "id": "barbecue", "zhAliases": ["烤肉", "燒烤"], "enCanonical": "barbecue grilled meat", "promptMode": "en", "ambiguous": false }
   ]
 }

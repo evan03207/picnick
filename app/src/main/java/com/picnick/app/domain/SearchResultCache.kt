@@ -34,6 +34,7 @@ data class SearchResultCacheKey(
     val scope: SearchScope,
     val onlyScreenshots: Boolean,
     val sourceTypeKey: String?,
+    val sourceApp: String? = null,
     val onlyWithText: Boolean,
     val cityName: String?,
     val bucketName: String?,
@@ -123,6 +124,10 @@ class SearchResultCache(
                 currentBytes -= prev.estimatedBytes
             }
         }
+    }
+
+    fun recordOversizedSkip() {
+        oversizedSkipCount.incrementAndGet()
     }
 
     fun recordRebuildFallback(key: SearchResultCacheKey) {

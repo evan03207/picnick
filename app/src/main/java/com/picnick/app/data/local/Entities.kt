@@ -25,6 +25,7 @@ enum class PhotoSourceType(val key: String, val label: String) {
         Index(value = ["embeddingVersion"]),
         Index(value = ["cityName"]),
         Index(value = ["sourceType"]),
+        Index(value = ["sourceApp"]),
         Index(value = ["isFavorite"]),
         Index(value = ["manualCategoryKey"]),
         Index(value = ["isVisible"])
@@ -60,6 +61,8 @@ data class PhotoEntity(
     val indexedAtMillis: Long = 0L,
     val indexErrorCount: Int = 0,
     val sourceType: String = PhotoSourceType.CAMERA.key,
+    /** F-078：可靠的本機來源 App（螢幕截圖／下載存圖虛擬相簿使用；無法可靠辨識時為 null） */
+    val sourceApp: String? = null,
     val fileSizeBytes: Long = 0L,
     val manualCategoryKey: String? = null,
     /** -1 = 尚未分析；0 = 無人臉；1 = 單人；>= 2 = 合照 */
@@ -88,6 +91,7 @@ data class PhotoEntity(
             fileSizeBytes == other.fileSizeBytes &&
             isScreenshot == other.isScreenshot &&
             sourceType == other.sourceType &&
+            sourceApp == other.sourceApp &&
             isFavorite == other.isFavorite &&
             indexedAtMillis == other.indexedAtMillis &&
             embeddingVersion == other.embeddingVersion &&

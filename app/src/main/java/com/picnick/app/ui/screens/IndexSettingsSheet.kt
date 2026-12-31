@@ -6,16 +6,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -23,7 +24,14 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -33,6 +41,12 @@ import com.picnick.app.data.knowledge.KnowledgeSyncState
 import com.picnick.app.data.local.IndexProgressStats
 import com.picnick.app.data.settings.IndexingPreferences
 import com.picnick.app.ui.PlaceResolveState
+
+internal object IndexSettingsSheetLayout {
+    const val SKIP_PARTIALLY_EXPANDED: Boolean = true
+    val BOTTOM_CONTENT_PADDING = 32.dp
+    val MIN_REPLAY_BUTTON_HEIGHT = 48.dp
+}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -65,18 +79,52 @@ fun IndexSettingsSheet(
     onSelectSearchDebounceMs: (Long) -> Unit = {},
     onClearConceptTextCache: () -> Unit = {},
     onToggleSearchResultCache: (Boolean) -> Unit = {},
-    onClearSearchResultCache: () -> Unit = {}
+    onClearSearchResultCache: () -> Unit = {},
+    placeReminderSuppressed: Boolean = false,
+    onReenablePlaceReminder: () -> Unit = {}
 ) {
     val progress = if (stats.totalCount > 0) {
         stats.indexedCount.toFloat() / stats.totalCount.toFloat()
     } else 0f
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = IndexSettingsSheetLayout.SKIP_PARTIALLY_EXPANDED
+    )
+    val scrollState = rememberScrollState()
+    var showReResolveConfirmDialog by remember { mutableStateOf(false) }
 
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    LaunchedEffect(hasMediaAccess) {
+        if (!hasMediaAccess) {
+            showReResolveConfirmDialog = false
+        }
+    }
+
+    // 批次結束或撤權即關閉詢問窗，避免確認時誤停下一批；安全性自動取消由 ViewModel 直接執行，不經此窗
+    val canConfirmCancelResolve = placeResolveState is PlaceResolveState.Running && hasMediaAccess
+    var showCancelResolveDialog by remember { mutableStateOf(false) }
+    LaunchedEffect(canConfirmCancelResolve) {
+        if (!canConfirmCancelResolve) {
+            showCancelResolveDialog = false
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        modifier = Modifier.statusBarsPadding(),
+        sheetState = sheetState
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 12.dp),
+                .weight(1f, fill = false)
+                .navigationBarsPadding()
+                .imePadding()
+                .verticalScroll(scrollState)
+                .padding(
+                    start = 20.dp,
+                    end = 20.dp,
+                    top = 12.dp,
+                    bottom = IndexSettingsSheetLayout.BOTTOM_CONTENT_PADDING
+                ),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Text("離線索引與模型設定", style = MaterialTheme.typography.titleLarge)
@@ -93,7 +141,10 @@ fun IndexSettingsSheet(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Button(onClick = onTogglePause, enabled = hasMediaAccess) {
                         Text(if (prefs.isIndexingPaused) "恢復索引" else "暫停索引")
                     }
@@ -107,7 +158,10 @@ fun IndexSettingsSheet(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         if (onRequestMediaPermission != null) {
                             OutlinedButton(onClick = onRequestMediaPermission) {
                                 Text("授權相片存取")
@@ -143,7 +197,7 @@ fun IndexSettingsSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                     Text("背景僅在充電＋閒置時索引", style = MaterialTheme.typography.bodyLarge)
                     Text(
                         "減少日常耗電與發熱（建議開啟）",
@@ -176,7 +230,10 @@ fun IndexSettingsSheet(
                 }
                 is ModelDownloadState.Ready -> {
                     Text("模型已就緒，目前 100% 離線運作。", style = MaterialTheme.typography.bodySmall)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         OutlinedButton(onClick = onClearConceptTextCache) { Text("清除常用詞向量快取") }
                         OutlinedButton(onClick = onDeleteModels) { Text("移除本機模型快取") }
                     }
@@ -212,7 +269,7 @@ fun IndexSettingsSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                     Text("中文語意概念詞表強化", style = MaterialTheme.typography.bodyLarge)
                     Text(
                         "離線將單一明確中文名詞對齊語意向量，可隨時關閉回退（詞表 v${knowledgeSnapshot.visualConceptsVersion}）",
@@ -230,10 +287,10 @@ fun IndexSettingsSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                     Text("每週 Wi-Fi 自動檢查更新", style = MaterialTheme.typography.bodyLarge)
                     Text(
-                        "有新版本才下載靜態知識包，無變動零流量",
+                        "於 Wi-Fi 下發送輕量版本檢查請求（非完全零流量）；有新版本時才下載靜態知識包，可隨時關閉",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -291,24 +348,54 @@ fun IndexSettingsSheet(
                         style = MaterialTheme.typography.bodySmall
                     )
                     PlaceResolveState.Idle -> Text(
-                        text = "可將既有 GPS 照片批次升級為精準縣市·鄉鎮區（免重跑 OCR 與向量）",
+                        text = "背景索引僅用本機城市表離線比對；手動執行會將含 GPS 照片的經緯度交由系統地理編碼服務（可能連網）升級為精準縣市·鄉鎮區",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 OutlinedButton(onClick = onCheckKnowledgeUpdateNow) {
                     Text("檢查知識包更新")
                 }
                 if (placeResolveState is PlaceResolveState.Running) {
-                    OutlinedButton(onClick = onCancelReResolvePlaces) {
+                    OutlinedButton(
+                        onClick = {
+                            if (hasMediaAccess) {
+                                showCancelResolveDialog = true
+                            } else {
+                                onCancelReResolvePlaces()
+                            }
+                        }
+                    ) {
                         Text("取消解析")
                     }
                 } else {
-                    OutlinedButton(onClick = onReResolvePlaces, enabled = hasMediaAccess) {
+                    OutlinedButton(
+                        onClick = {
+                            if (hasMediaAccess) {
+                                showReResolveConfirmDialog = true
+                            }
+                        },
+                        enabled = hasMediaAccess
+                    ) {
                         Text("精準重解析地點")
+                    }
+                }
+            }
+            if (placeReminderSuppressed) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "地點提醒目前已延後或關閉。重新開啟只會恢復提示，不代表同意連網，解析前仍會逐次詢問。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedButton(onClick = onReenablePlaceReminder) {
+                        Text("重新開啟地點提醒")
                     }
                 }
             }
@@ -327,7 +414,7 @@ fun IndexSettingsSheet(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                         Text("搜尋結果記憶體快取（L2）", style = MaterialTheme.typography.bodyLarge)
                         Text(
                             "程序內有界快取（不寫入磁碟），重複查詢可快速複核後直接呈現",
@@ -349,12 +436,67 @@ fun IndexSettingsSheet(
 
             OutlinedButton(
                 onClick = onReplayOnboarding,
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = IndexSettingsSheetLayout.MIN_REPLAY_BUTTON_HEIGHT)
             ) {
                 Text("重看新手使用導覽")
             }
-
-            Spacer(Modifier.height(20.dp))
         }
+    }
+
+    if (showCancelResolveDialog && canConfirmCancelResolve) {
+        AlertDialog(
+            onDismissRequest = { showCancelResolveDialog = false },
+            title = { Text("要停止精準解析地點嗎？") },
+            text = { Text("已完成的地點更新會保留，尚未處理的照片維持原本地點。") },
+            confirmButton = {
+                Button(onClick = { showCancelResolveDialog = false }) {
+                    Text("繼續解析")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        // 先關窗再取消，連點也只會取消一次
+                        if (showCancelResolveDialog) {
+                            showCancelResolveDialog = false
+                            onCancelReResolvePlaces()
+                        }
+                    }
+                ) {
+                    Text("停止解析")
+                }
+            }
+        )
+    }
+
+    if (showReResolveConfirmDialog && hasMediaAccess) {
+        AlertDialog(
+            onDismissRequest = { showReResolveConfirmDialog = false },
+            title = { Text("確認精準重解析地點") },
+            text = {
+                Text(
+                    "此操作會將含 GPS 座標照片的經緯度交由系統地理編碼服務查詢精準縣市與鄉鎮區，系統服務可能會連線網路。Picnick 不會上傳照片檔案，此授權僅限本次批次使用，不會保存同意，下次點擊將再次詢問。"
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showReResolveConfirmDialog = false
+                        if (hasMediaAccess) {
+                            onReResolvePlaces()
+                        }
+                    }
+                ) {
+                    Text("僅此次允許")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showReResolveConfirmDialog = false }) {
+                    Text("取消")
+                }
+            }
+        )
     }
 }

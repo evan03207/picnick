@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 private val Context.dataStore by preferencesDataStore(name = "picnick_settings")
@@ -34,6 +35,7 @@ class AppPreferences(private val context: Context) {
         val ONBOARDING_IN_PROGRESS = booleanPreferencesKey("onboarding_in_progress")
         val SEARCH_DEBOUNCE_MS = longPreferencesKey("search_debounce_ms")
         val ENABLE_SEARCH_RESULT_CACHE = booleanPreferencesKey("enable_search_result_cache")
+        val DEFERRED_INDEXING = intPreferencesKey("deferred_indexing")
     }
 
     val preferences: Flow<IndexingPreferences> = context.dataStore.data.map { prefs ->
@@ -51,7 +53,36 @@ class AppPreferences(private val context: Context) {
     }
 
     suspend fun setIndexingPaused(paused: Boolean) {
-        context.dataStore.edit { it[Keys.INDEXING_PAUSED] = paused }
+        context.dataStore.edit {
+            it[Keys.INDEXING_PAUSED] = paused
+            // 手動暫停優先：解鎖後不可自動接續先前讓出的索引
+            if (paused) it.remove(Keys.DEFERRED_INDEXING)
+        }
+    }
+
+    /**
+     * 記下因鎖屏而讓出、待解鎖或接電後接續的自動索引。
+     * [limit] 為即時索引剩餘的張數上限，或 [DEFERRED_BACKGROUND]；後者不會蓋掉前者。
+     * 使用者已暫停時不記錄並回傳 false。
+     */
+    suspend fun deferIndexing(limit: Int): Boolean {
+        var accepted = false
+        context.dataStore.edit {
+            accepted = it[Keys.INDEXING_PAUSED] != true
+            if (accepted) it[Keys.DEFERRED_INDEXING] = maxOf(limit, it[Keys.DEFERRED_INDEXING] ?: limit)
+        }
+        return accepted
+    }
+
+    /** 取出並清除待接續的索引，同一筆只會被取得一次；沒有時為 null。 */
+    suspend fun takeDeferredIndexing(): Int? {
+        if (context.dataStore.data.first()[Keys.DEFERRED_INDEXING] == null) return null
+        var taken: Int? = null
+        context.dataStore.edit {
+            taken = it[Keys.DEFERRED_INDEXING]
+            it.remove(Keys.DEFERRED_INDEXING)
+        }
+        return taken
     }
 
     suspend fun setBackgroundChargingIdleOnly(enabled: Boolean) {
@@ -89,5 +120,8 @@ class AppPreferences(private val context: Context) {
     companion object {
         const val CURRENT_ONBOARDING_VERSION = 1
         const val DEFAULT_SEARCH_DEBOUNCE_MS = 380L
+
+        /** 讓出的是一般背景索引，沒有張數上限。 */
+        const val DEFERRED_BACKGROUND = 0
     }
 }

@@ -5,6 +5,7 @@ import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import ai.onnxruntime.TensorInfo
+import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.os.SystemClock
 import android.util.Half
@@ -126,6 +127,9 @@ class OnnxMultimodalEmbedder @JvmOverloads constructor(
     private var tokenizer: SentencePieceTokenizer? = null
 
     @Volatile
+    private var loadedTokenizerStamp: String? = null
+
+    @Volatile
     private var categoryPrototypes: Map<String, FloatArray> = emptyMap()
 
     @Volatile
@@ -214,7 +218,10 @@ class OnnxMultimodalEmbedder @JvmOverloads constructor(
     }
 
     override suspend fun ensureTextLoaded(): Boolean = withContext(Dispatchers.IO) {
-        if (textSession != null && tokenizer != null) return@withContext true
+        val currentTokenizerStamp = buildTokenizerStamp(ensureConfigRefreshed())
+        if (textSession != null && tokenizer != null && loadedTokenizerStamp == currentTokenizerStamp) {
+            return@withContext true
+        }
         onEnsureTextLoadedAttempt?.invoke()
         ensureTextLoadedOverride?.let { return@withContext it.invoke() }
         if (!modelManager.isTextReady()) return@withContext false
@@ -224,21 +231,37 @@ class OnnxMultimodalEmbedder @JvmOverloads constructor(
         textLoadMutex.withLock {
             val loadStart = nanoTimeProvider()
             collector?.addModelLockWaitNs(loadStart - lockWaitStart)
-            if (textSession != null && tokenizer != null) return@withContext true
+            config = modelManager.loadModelConfig()
+            configRefreshed.set(true)
+            val desiredTokenizerStamp = buildTokenizerStamp(config)
+            val needTokenizerReload = tokenizer == null || loadedTokenizerStamp != desiredTokenizerStamp
+            if (textSession != null && !needTokenizerReload) return@withContext true
             collector?.markColdModel()
             collector?.incrementModelReloadCount()
             try {
-                config = modelManager.loadModelConfig()
-                configRefreshed.set(true)
                 if (config.convertTraditionalToSimplified && t2sConverter == null) {
                     t2sConverter = TradToSimpConverter(modelManager.tradToSimpFile)
                 }
-                if (tokenizer == null) {
-                    tokenizer = SentencePieceTokenizer.load(
+                if (needTokenizerReload) {
+                    val isSameProcessReplacement = loadedTokenizerStamp != null &&
+                        loadedTokenizerStamp != desiredTokenizerStamp
+                    if (isSameProcessReplacement) {
+                        runCatching { modelManager.tokenizerCacheFile.delete() }
+                    }
+                    val reloadedTokenizer = SentencePieceTokenizer.load(
                         file = modelManager.tokenizerFile,
                         doLowerCase = true,
                         cacheFile = modelManager.tokenizerCacheFile
                     )
+                    textRunMutex.withLock {
+                        tokenizer = reloadedTokenizer
+                        loadedTokenizerStamp = desiredTokenizerStamp
+                    }
+                    if (isSameProcessReplacement) {
+                        synchronized(textCacheLock) {
+                            textEmbeddingCache.clear()
+                        }
+                    }
                 }
                 if (textSession == null) {
                     OrtSession.SessionOptions().use { options ->
@@ -250,7 +273,9 @@ class OnnxMultimodalEmbedder @JvmOverloads constructor(
                 lastError = null
                 true
             } catch (t: Throwable) {
-                textSession = null
+                if (textSession == null) {
+                    textSession = null
+                }
                 lastError = "載入文字模型失敗：${t.message ?: t.javaClass.simpleName}"
                 false
             } finally {
@@ -270,6 +295,7 @@ class OnnxMultimodalEmbedder @JvmOverloads constructor(
                 runCatching { textSession?.close() }
                 textSession = null
                 tokenizer = null
+                loadedTokenizerStamp = null
                 t2sConverter = null
                 synchronized(textCacheLock) {
                     textEmbeddingCache.clear()
@@ -439,7 +465,7 @@ class OnnxMultimodalEmbedder @JvmOverloads constructor(
         val collector = coroutineContext[SearchTelemetryContext]?.collector
         val cfg = ensureConfigRefreshed()
         val header = buildCacheHeader(cfg)
-        val memCacheKey = "${cfg.version}:$cacheNamespace:$normalizedKey"
+        val memCacheKey = "${cfg.version}:${header.tokenizerStamp}:${header.promptVersion}:$cacheNamespace:$normalizedKey"
 
         // 1. 記憶體 96 筆 LRU
         val memLookupStart = nanoTimeProvider()
@@ -494,7 +520,8 @@ class OnnxMultimodalEmbedder @JvmOverloads constructor(
             }
 
             val encoded = computeTextEmbeddingViaOnnx(query)
-            if (encoded != null && conceptTextCache.currentGen() == genAtStart) {
+            val currentHeader = buildCacheHeader(ensureConfigRefreshed())
+            if (encoded != null && conceptTextCache.currentGen() == genAtStart && currentHeader == header) {
                 synchronized(textCacheLock) {
                     textEmbeddingCache[memCacheKey] = encoded
                 }
@@ -548,11 +575,11 @@ class OnnxMultimodalEmbedder @JvmOverloads constructor(
                     collector?.addModelLockWaitNs(nanoTimeProvider() - runLockWaitStart)
                     val session = textSession
                     val tok = tokenizer
-                    if (session == null || tok == null) {
+                    val cfg = config
+                    if (session == null || tok == null || loadedTokenizerStamp != buildTokenizerStamp(cfg)) {
                         missingModel = true
                         return@withLock null
                     }
-                    val cfg = config
                     val tokStart = nanoTimeProvider()
                     val preparedText = if (cfg.convertTraditionalToSimplified) {
                         (t2sConverter ?: TradToSimpConverter(modelManager.tradToSimpFile).also { t2sConverter = it })
@@ -797,7 +824,10 @@ class OnnxMultimodalEmbedder @JvmOverloads constructor(
 
     /**
      * 當視覺模型輸入型別為 `FLOAT16` 時，於 [visionRunMutex] 鎖定下填入 IEEE 754 half-precision [ShortBuffer]。
+     * ONNX Runtime Java 的 `FLOAT16` 張量直接接收裝載 binary16 位元的 [ShortBuffer]，
+     * 但 JDK `ShortBuffer.put(int, short)` 未標記 `@HalfFloat`，因此僅於此函式抑制 Lint 誤報。
      */
+    @SuppressLint("HalfFloat")
     private fun fillReusableChwHalfBuffer(bitmap: Bitmap, cfg: ModelConfig): ShortBuffer {
         val size = cfg.imageSize
         val planeSize = size * size
@@ -845,6 +875,11 @@ class OnnxMultimodalEmbedder @JvmOverloads constructor(
         return scaled
     }
 
+    /**
+     * ONNX Runtime Java 回傳 `FLOAT16` 輸出張量為未標記 `@HalfFloat` 的 `ShortArray`（內含 IEEE 754 binary16 位元），
+     * 須原樣交由 [Half.toFloat] 還原為 `Float`，因此僅於此函式抑制 Lint 誤報。
+     */
+    @SuppressLint("HalfFloat")
     private fun extractFloatArray(value: Any?): FloatArray? = when (value) {
         is FloatArray -> value
         is ShortArray -> FloatArray(value.size) { Half.toFloat(value[it]) }

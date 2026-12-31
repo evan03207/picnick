@@ -44,6 +44,7 @@ import com.picnick.app.data.media.MediaStoreScanner
 import com.picnick.app.data.media.MediaSyncResult
 import com.picnick.app.ui.PicnickViewModel
 import com.picnick.app.ui.SearchPhase
+import com.picnick.app.ui.cancelAndJoinAll
 import com.picnick.app.ui.screens.SearchScreen
 import com.picnick.app.ui.theme.PicnickTheme
 import kotlinx.coroutines.CompletableDeferred
@@ -218,7 +219,7 @@ class SearchPlanAPlusCriticProbeTest {
     @After
     fun tearDown() {
         vm.clearSearch()
-        ReflectionHelpers.callInstanceMethod<Unit>(vm, "onCleared")
+        vm.cancelAndJoinAll { testDispatcher.scheduler.runCurrent() }
         runCatching { WorkManager.getInstance(app).cancelAllWork().result.get() }
         runCatching { app.container.database.close() }
         ReflectionHelpers.setStaticField(PicnickDatabase::class.java, "instance", null)
@@ -885,7 +886,7 @@ class SearchPlanAPlusCriticProbeTest {
             )
         } finally {
             localVm.clearSearch()
-            ReflectionHelpers.callInstanceMethod<Unit>(localVm, "onCleared")
+            localVm.cancelAndJoinAll()
             controller.pause().stop().destroy()
             Shadows.shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
             Dispatchers.setMain(testDispatcher)

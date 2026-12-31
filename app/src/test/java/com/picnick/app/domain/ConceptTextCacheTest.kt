@@ -9,12 +9,16 @@ import com.picnick.app.PicnickApp
 import com.picnick.app.ai.ConceptTextCache
 import com.picnick.app.ai.ModelManager
 import com.picnick.app.ai.OnnxMultimodalEmbedder
+import com.picnick.app.ai.smallModelSpecs
+import com.picnick.app.ai.useSpecs
 import com.picnick.app.data.knowledge.KnowledgePackManager
 import com.picnick.app.data.knowledge.VisualConceptEntry
 import com.picnick.app.data.local.EmbeddingCodec
 import com.picnick.app.data.local.PhotoEntity
 import com.picnick.app.data.local.PhotoSourceType
 import com.picnick.app.data.local.PicnickDatabase
+import com.picnick.app.ui.PicnickViewModel
+import com.picnick.app.ui.cancelAndJoinAll
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -59,6 +63,8 @@ class ConceptTextCacheTest {
     private lateinit var context: Context
     private lateinit var modelDir: File
     private lateinit var packDir: File
+    private var modelSpecs = ModelManager.DEFAULT_SPECS
+    private val viewModels = mutableListOf<PicnickViewModel>()
 
     @Before
     fun setUp() {
@@ -87,6 +93,7 @@ class ConceptTextCacheTest {
 
     @After
     fun tearDown() {
+        viewModels.forEach { it.cancelAndJoinAll() }
         runCatching { app.container.database.close() }
         ReflectionHelpers.setStaticField(PicnickDatabase::class.java, "instance", null)
         resetAndroidViewModelFactory()
@@ -138,6 +145,8 @@ class ConceptTextCacheTest {
         File(modelDir, ModelManager.VISION_MODEL_FILE).writeBytes(byteArrayOf(1, 2, 3))
         File(modelDir, ModelManager.TEXT_MODEL_FILE).writeBytes(byteArrayOf(4, 5, 6))
         File(modelDir, ModelManager.TOKENIZER_FILE).writeBytes(tokenizerPayload)
+        modelSpecs = smallModelSpecs(vision = 3, text = 3, tokenizer = tokenizerPayload.size)
+        app.container.modelManager.useSpecs(modelSpecs)
     }
 
     private fun normalizedVector(dim: Int, seed: Int): FloatArray {
@@ -287,7 +296,7 @@ class ConceptTextCacheTest {
         val manager = KnowledgePackManager(context)
         val snapshot = manager.snapshot.value
         val whitelist = VisualConceptResolver.buildWhitelist(snapshot, lexiconEnabled = true)
-        val modelManager = ModelManager(context)
+        val modelManager = ModelManager(context, modelSpecs)
         val inferenceCount = AtomicInteger(0)
 
         val embedder = OnnxMultimodalEmbedder(
@@ -365,7 +374,7 @@ class ConceptTextCacheTest {
         val manager = KnowledgePackManager(context)
         val snapshot = manager.snapshot.value
         val whitelist = VisualConceptResolver.buildWhitelist(snapshot, lexiconEnabled = true)
-        val modelManager1 = ModelManager(context)
+        val modelManager1 = ModelManager(context, modelSpecs)
         val expectedCatVec = normalizedVector(8, 42)
 
         val warmEmbedder = OnnxMultimodalEmbedder(
@@ -388,7 +397,7 @@ class ConceptTextCacheTest {
         // Simulate cold restart with fresh ModelManager + OnnxMultimodalEmbedder (without calling ensureTextLoaded)
         val ensureAttempts = AtomicInteger(0)
         val inferenceCalls = AtomicInteger(0)
-        val modelManager2 = ModelManager(context)
+        val modelManager2 = ModelManager(context, modelSpecs)
         val coldEmbedder = OnnxMultimodalEmbedder(
             modelManager = modelManager2,
             whitelistProvider = { whitelist }
@@ -468,7 +477,7 @@ class ConceptTextCacheTest {
         stampModelFiles()
         val manager = KnowledgePackManager(context)
         val whitelist = VisualConceptResolver.buildWhitelist(manager.snapshot.value, lexiconEnabled = true)
-        val modelManager = ModelManager(context)
+        val modelManager = ModelManager(context, modelSpecs)
 
         val inferenceCalls = AtomicInteger(0)
         val entered = CompletableDeferred<Unit>()
@@ -589,7 +598,7 @@ class ConceptTextCacheTest {
         stampModelFiles("tok_v1".toByteArray())
 
         val manager = KnowledgePackManager(context)
-        val modelManager = ModelManager(context)
+        val modelManager = ModelManager(context, modelSpecs)
         val whitelist = VisualConceptResolver.buildWhitelist(manager.snapshot.value, lexiconEnabled = true)
         val cache = ConceptTextCache(modelManager.conceptTextCacheFile)
         val tok = modelManager.tokenizerFile
@@ -836,7 +845,7 @@ class ConceptTextCacheTest {
         stampModelFiles()
 
         val manager = KnowledgePackManager(context)
-        val modelManager = ModelManager(context)
+        val modelManager = ModelManager(context, modelSpecs)
         val entries = VisualConceptResolver.buildWhitelist(manager.snapshot.value, lexiconEnabled = true).take(15)
         val inferenceCalls = AtomicInteger(0)
         val pauseFlag = AtomicBoolean(false)
@@ -906,7 +915,7 @@ class ConceptTextCacheTest {
         }
 
         // Start ViewModel: deferred prewarm triggers once preferences emit on Main looper
-        val vm = com.picnick.app.ui.PicnickViewModel(app)
+        val vm = PicnickViewModel(app).also { viewModels += it }
         val looper = Shadows.shadowOf(Looper.getMainLooper())
         val enterDeadline = System.nanoTime() + 5_000_000_000L
         while (!enteredPrewarm.isCompleted && System.nanoTime() < enterDeadline) {
@@ -939,9 +948,9 @@ class ConceptTextCacheTest {
             calls.incrementAndGet()
             normalizedVector(4, 34)
         }
-        val vm2 = com.picnick.app.ui.PicnickViewModel(app).apply {
+        val vm2 = PicnickViewModel(app).apply {
             prewarmResourceConstrainedProvider = { true }
-        }
+        }.also { viewModels += it }
         val waitConstrainedDeadline = System.nanoTime() + 300_000_000L
         while (System.nanoTime() < waitConstrainedDeadline) {
             looper.idleFor(20, TimeUnit.MILLISECONDS)
@@ -949,8 +958,117 @@ class ConceptTextCacheTest {
         }
         assertTrue(vm2.prefsReady.value)
         assertEquals(callsBeforeConstrained, calls.get())
+    }
 
-        ReflectionHelpers.callInstanceMethod<Unit>(vm, "onCleared")
-        ReflectionHelpers.callInstanceMethod<Unit>(vm2, "onCleared")
+    @Test
+    fun qa41_sameProcessTokenizerReplacementInvalidatesRamAndDiskCacheWithoutRestart(): Unit = runBlocking {
+        writeModelConfig(version = 2, expectedEmbeddingDim = 4)
+        stampModelFiles(tokenizerPayload = "tok_v1_payload".toByteArray())
+
+        val mm = ModelManager(context, modelSpecs)
+        val inferenceCalls = AtomicInteger(0)
+        val v1 = normalizedVector(4, 101)
+        val v2 = normalizedVector(4, 202)
+        val embedder = OnnxMultimodalEmbedder(
+            modelManager = mm,
+            whitelistProvider = {
+                listOf(
+                    WhitelistPromptEntry(
+                        lexiconNamespace = "builtin",
+                        rawPrompt = "拉麵",
+                        finalPromptNormalized = "拉麵"
+                    )
+                )
+            }
+        ).apply {
+            ensureTextLoadedOverride = { true }
+            textInferenceOverride = {
+                val n = inferenceCalls.incrementAndGet()
+                if (n == 1) v1 else v2
+            }
+        }
+
+        // First call: cold inference -> warms RAM & disk cache
+        val first = embedder.encodeText("拉麵", "builtin")
+        assertNotNull(first)
+        assertArrayEquals(v1, first!!, 1e-5f)
+        assertEquals(1, inferenceCalls.get())
+
+        // Second call before replacement: hits RAM cache (0 extra inference)
+        val ramHit = embedder.encodeText("拉麵", "builtin")
+        assertArrayEquals(v1, ramHit!!, 1e-5f)
+        assertEquals(1, inferenceCalls.get())
+
+        // Same-process tokenizer.json replacement (NO unloadTextModel / NO clearTextCache / NO restart)
+        val tokFile = mm.tokenizerFile
+        val oldMtime = tokFile.lastModified()
+        tokFile.writeBytes("tok_v2_replaced_payload_longer".toByteArray())
+        tokFile.setLastModified(oldMtime + 5_000L)
+
+        // Third call: must NOT return stale v1 from RAM cache; must recompute and return v2
+        val afterReplace = embedder.encodeText("拉麵", "builtin")
+        assertNotNull(afterReplace)
+        assertArrayEquals(v2, afterReplace!!, 1e-5f)
+        assertEquals(2, inferenceCalls.get())
+
+        // Fourth call under new tokenizer: hits RAM cache with v2 (no 3rd inference)
+        val ramHitNew = embedder.encodeText("拉麵", "builtin")
+        assertArrayEquals(v2, ramHitNew!!, 1e-5f)
+        assertEquals(2, inferenceCalls.get())
+    }
+
+    @Test
+    fun qa41_inFlightInferenceDoesNotWriteStaleVectorWhenTokenizerReplacedMidFlight(): Unit = runBlocking {
+        writeModelConfig(version = 2, expectedEmbeddingDim = 4)
+        stampModelFiles(tokenizerPayload = "tok_v1_payload".toByteArray())
+
+        val mm = ModelManager(context, modelSpecs)
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val inferenceCalls = AtomicInteger(0)
+        val v1 = normalizedVector(4, 303)
+        val v2 = normalizedVector(4, 404)
+        val embedder = OnnxMultimodalEmbedder(
+            modelManager = mm,
+            whitelistProvider = {
+                listOf(
+                    WhitelistPromptEntry(
+                        lexiconNamespace = "builtin",
+                        rawPrompt = "拉麵",
+                        finalPromptNormalized = "拉麵"
+                    )
+                )
+            }
+        ).apply {
+            ensureTextLoadedOverride = { true }
+            textInferenceOverride = {
+                val n = inferenceCalls.incrementAndGet()
+                if (n == 1) {
+                    entered.complete(Unit)
+                    release.await()
+                    v1
+                } else {
+                    v2
+                }
+            }
+        }
+
+        val job1 = async(Dispatchers.Default) { embedder.encodeText("拉麵", "builtin") }
+        withTimeout(3_000L) { entered.await() }
+
+        // Replace tokenizer while inference #1 is still in flight
+        val tokFile = mm.tokenizerFile
+        val oldMtime = tokFile.lastModified()
+        tokFile.writeBytes("tok_v2_midflight_payload_changed".toByteArray())
+        tokFile.setLastModified(oldMtime + 7_000L)
+
+        release.complete(Unit)
+        assertArrayEquals(v1, job1.await()!!, 1e-5f)
+
+        // Next call must recompute v2 rather than reading stale v1 from RAM or disk
+        val fresh = embedder.encodeText("拉麵", "builtin")
+        assertNotNull(fresh)
+        assertArrayEquals(v2, fresh!!, 1e-5f)
+        assertEquals(2, inferenceCalls.get())
     }
 }

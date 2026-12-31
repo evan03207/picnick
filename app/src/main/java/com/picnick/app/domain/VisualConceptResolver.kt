@@ -155,11 +155,15 @@ object VisualConceptResolver {
         }
 
         // 5. 僅精準匹配非歧義的視覺概念別名（複合詞如「火車站」「台北跨年」不會被部分改寫）
-        val matched = snapshot.visualConcepts.firstOrNull { entry ->
+        val candidates = snapshot.visualConcepts.filter { entry ->
             !entry.ambiguous &&
                 entry.enCanonical.isNotBlank() &&
                 entry.zhAliases.any { alias -> alias.equals(trimmed, ignoreCase = true) }
-        } ?: return ResolvedSemanticPrompt(prompt = fallbackPrompt, cacheNamespace = ns)
+        }
+        // 多個概念共用別名時，以它作為主要名稱的優先；舊詞表包仍把「生魚片」列為壽司的次要別名
+        val matched = candidates.firstOrNull { it.zhAliases.first().equals(trimmed, ignoreCase = true) }
+            ?: candidates.firstOrNull()
+            ?: return ResolvedSemanticPrompt(prompt = fallbackPrompt, cacheNamespace = ns)
 
         val rewritten = when (matched.promptMode.lowercase()) {
             "en" -> "a photo of ${matched.enCanonical}"
@@ -192,7 +196,9 @@ object VisualConceptResolver {
             }
         ) return true
         if (snapshot.holidays.any { h ->
-                h.name.equals(query, ignoreCase = true) || h.aliases.any { it.equals(query, ignoreCase = true) }
+                h.name.equals(query, ignoreCase = true) || h.aliases.any {
+                    it.equals(query, ignoreCase = true) && !OfflineQueryParser.isFoodHolidayAlias(it)
+                }
             }
         ) return true
         return false
