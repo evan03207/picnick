@@ -109,7 +109,9 @@ class PhotoIndexWorker(
 
             var wroteEmbeddings = false
 
-            val modelReady = container.embedder.ensureLoaded()
+            // 只剩清晰度與人臉待補時用不到圖文模型，不為此載入
+            val needsModel = pendingOcr > 0 || pendingEmbed > 0
+            val modelReady = needsModel && container.embedder.ensureLoaded()
             if (modelReady &&
                 (pendingOcr + pendingEmbed) >= 80 &&
                 !container.foregroundSearchCoordinator.isForegroundSearchActive.value &&
@@ -124,7 +126,8 @@ class PhotoIndexWorker(
             val totalPending = pendingOcr
             var processed = 0
             // 階段 A：針對尚未做過 OCR/EXIF 的照片執行完整索引（預設連續索引全部）
-            while (processed < maxCount && !isStopped && !gate.hasYielded) {
+            // 沒載入模型時略過：計數後才加入的照片留給下次執行，以免缺少向量
+            while (needsModel && processed < maxCount && !isStopped && !gate.hasYielded) {
                 if (container.preferences.preferences.first().isIndexingPaused) break
 
                 val batchLimit = minOf(BATCH_SIZE, maxCount - processed)
@@ -514,6 +517,16 @@ object IndexCoordinator {
         }
         val limit = preferences.takeDeferredIndexing() ?: return
         if (limit == AppPreferences.DEFERRED_BACKGROUND) {
+            val quickUnfinished = WorkManager.getInstance(context)
+                .getWorkInfosForUniqueWorkFlow(QUICK_WORK_NAME)
+                .first()
+                .any { !it.state.isFinished }
+            if (quickUnfinished) {
+                // 即時索引已取代背景工作，此時再排入會同時處理相同照片；它結束或讓出時會自行排入。
+                // 保留紀錄，萬一它沒能正常結束，下次開啟 App 仍可接續
+                preferences.deferIndexing(limit)
+                return
+            }
             enqueueBackgroundRemaining(
                 context,
                 requireChargingIdle = prefs.backgroundOnlyWhenChargingAndIdle

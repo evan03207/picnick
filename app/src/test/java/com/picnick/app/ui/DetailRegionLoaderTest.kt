@@ -27,13 +27,17 @@ import com.picnick.app.ui.screens.OrientationMap
 import com.picnick.app.ui.screens.PixelRect
 import com.picnick.app.ui.screens.RegionSource
 import com.picnick.app.ui.screens.ZoomState
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -139,6 +143,44 @@ class DetailRegionLoaderTest {
         release.countDown()
         job.cancelAndJoin()
         assertTrue(source.decoded.single().isRecycled)
+    }
+
+    /** 平移後解碼新區塊時撤權：未交付的新區塊須立即回收；畫面仍可能在繪製的舊區塊不得由載入器回收 */
+    @Test
+    fun rejectedDecodeRecyclesOnlyTheUndeliveredBitmap() = offMain {
+        var stamp = good
+        var revokeOnDecode = false
+        val source = FakeSource(onDecode = { if (revokeOnDecode) stamp = good.copy(isVisible = false) })
+        val loader = DetailRegionLoader(ctx, identity, { stamp }) { _, _ -> source }
+        val shown = (loader.at(6f) as DetailResult.Ready).patch
+        assertFalse(shown.bitmap.isRecycled)
+
+        revokeOnDecode = true
+        assertEquals(DetailResult.Rejected, loader.at(6f, Offset(900f, 0f), shown))
+        assertEquals(2, source.decoded.size)
+        assertTrue(source.decoded.last().isRecycled)
+        assertFalse(shown.bitmap.isRecycled)
+        loader.close()
+    }
+
+    /** 解碼已完成、交付前重驗尚未返回時切張或再次平移：結果同樣不得殘留 */
+    @Test
+    fun cancelledDuringFinalCheckRecyclesBitmap() = offMain {
+        val finalCheck = CompletableDeferred<Unit>()
+        val source = FakeSource()
+        val loader = DetailRegionLoader(ctx, identity, {
+            if (source.decoded.isNotEmpty()) {
+                finalCheck.complete(Unit)
+                awaitCancellation()
+            }
+            good
+        }) { _, _ -> source }
+        val job = async(Dispatchers.Default) { loader.at(4f) }
+        withTimeout(5_000) { finalCheck.await() }
+        assertFalse(source.decoded.single().isRecycled)
+        job.cancelAndJoin()
+        assertTrue(source.decoded.single().isRecycled)
+        loader.close()
     }
 
     @Test

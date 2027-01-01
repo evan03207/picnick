@@ -376,6 +376,27 @@ class PhotoIndexLockedTest {
         assertTrue(works.unfinished(QUICK).isEmpty())
     }
 
+    /** 例如背景索引因發熱讓出後，使用者按下立即索引，接著手機降溫。 */
+    @Test
+    fun deferredBackgroundWorkDoesNotRunAlongsideUnfinishedQuickIndexing_andIsNotLost() {
+        runBlocking {
+            preferences.setBackgroundChargingIdleOnly(false)
+            preferences.deferIndexing(AppPreferences.DEFERRED_BACKGROUND)
+        }
+        IndexCoordinator.enqueueUserRequested(app)
+        val quick = works.unfinished(QUICK).single().id
+
+        resume()
+        assertTrue("Both would process the same photos", works.unfinished(BACKGROUND).isEmpty())
+        assertEquals(quick, works.unfinished(QUICK).single().id)
+
+        // 即時索引未正常結束時，仍能接續原本的背景索引
+        works.cancelAll()
+        resume()
+        assertEquals(1, works.unfinished(BACKGROUND).size)
+        assertTrue(works.unfinished(QUICK).isEmpty())
+    }
+
     @Test
     fun onlyExplicitRequestsAreMarkedAsUserRequested() {
         IndexCoordinator.enqueueQuickStart(app)
@@ -673,6 +694,36 @@ class PhotoIndexLockedTest {
         runIndex(quick = true) { away }
         assertEquals(2 * IndexLoadGate.PORTION_PHOTO_BUDGET, indexedTimes().size)
         assertEquals(1, embedder.textUnloads.get())
+    }
+
+    @Test
+    fun fillingOnlyQualityAndFaces_doesNotLoadTheModel_butNewPhotosStillDo() {
+        ReflectionHelpers.setField(app.container, "embedder", embedder)
+        val dao = app.container.photoDao
+        provider.ids = listOf(1L, 2L)
+        runIndex(quick = false) { inUse }
+        assertEquals(1, embedder.loads.get())
+        val finished = indexedTimes()
+        assertEquals(2, finished.size)
+
+        // 與舊版升級後相同：文字與向量都已完成，只缺清晰度與人臉
+        runBlocking {
+            dao.upsertReplace(provider.ids.map { dao.getPhoto(it)!!.copy(faceCount = -1, blurScore = -1f) })
+            assertEquals(2, dao.countPhotosNeedingQualityOrFace())
+        }
+        Thread.sleep(5)
+        runIndex(quick = false) { inUse }
+        assertEquals("The model is not used for quality and faces", 1, embedder.loads.get())
+        runBlocking {
+            assertEquals(0, dao.countPhotosNeedingQualityOrFace())
+            provider.ids.forEach { assertTrue(dao.getPhoto(it)!!.embedding != null) }
+        }
+        assertEquals("Finished photos are not indexed again", finished, indexedTimes())
+
+        provider.ids = listOf(1L, 2L, 3L)
+        runIndex(quick = false) { inUse }
+        assertEquals(2, embedder.loads.get())
+        assertTrue(runBlocking { dao.getPhoto(3L)!!.embedding != null })
     }
 
     @Test

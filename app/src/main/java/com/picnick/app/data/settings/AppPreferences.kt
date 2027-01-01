@@ -16,7 +16,8 @@ data class IndexingPreferences(
     val isIndexingPaused: Boolean = false,
     val backgroundOnlyWhenChargingAndIdle: Boolean = true,
     val quickStartCompleted: Boolean = false,
-    val autoUpdateKnowledgePacks: Boolean = true,
+    /** F-066：預設離線，使用者明確開啟後才會自動連網檢查。 */
+    val autoUpdateKnowledgePacks: Boolean = false,
     val onboardingCompletedVersion: Int = 0,
     val enableVisualConceptLexicon: Boolean = true,
     val onboardingInProgress: Boolean = false,
@@ -43,7 +44,7 @@ class AppPreferences(private val context: Context) {
             isIndexingPaused = prefs[Keys.INDEXING_PAUSED] ?: false,
             backgroundOnlyWhenChargingAndIdle = prefs[Keys.BG_CHARGING_IDLE] ?: true,
             quickStartCompleted = prefs[Keys.QUICK_START_DONE] ?: false,
-            autoUpdateKnowledgePacks = prefs[Keys.AUTO_UPDATE_KNOWLEDGE] ?: true,
+            autoUpdateKnowledgePacks = prefs[Keys.AUTO_UPDATE_KNOWLEDGE] ?: false,
             onboardingCompletedVersion = prefs[Keys.ONBOARDING_COMPLETED_VERSION] ?: 0,
             enableVisualConceptLexicon = prefs[Keys.ENABLE_VISUAL_CONCEPT_LEXICON] ?: true,
             onboardingInProgress = prefs[Keys.ONBOARDING_IN_PROGRESS] ?: false,

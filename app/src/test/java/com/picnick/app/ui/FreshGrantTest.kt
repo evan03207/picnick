@@ -71,9 +71,13 @@ class FreshGrantTest {
         companion object {
             val quickStartCalls = AtomicInteger(0)
             val lastQuickStartLimit = AtomicInteger(0)
+
+            /** 設為 true 時只記錄排程、不執行背景索引，避免它的同步與畫面的同步互相取代。 */
+            @Volatile var recordOnly = false
             fun reset() {
                 quickStartCalls.set(0)
                 lastQuickStartLimit.set(0)
+                recordOnly = false
             }
         }
 
@@ -81,6 +85,7 @@ class FreshGrantTest {
         fun enqueueQuickStart(context: Context, limit: Int, replaceExisting: Boolean) {
             quickStartCalls.incrementAndGet()
             lastQuickStartLimit.set(limit)
+            if (recordOnly) return
             Shadow.directlyOn(realObject, IndexCoordinator::class.java)
                 .enqueueQuickStart(context, limit, replaceExisting)
         }
@@ -793,6 +798,62 @@ class FreshGrantTest {
             )
             val syncedIds = runBlocking { app.container.photoDao.getAllMediaIds() }
             assertEquals(listOf(101L), syncedIds)
+        } finally {
+            destroyController(controller)
+        }
+    }
+
+    /** F-064：部分授權由 A 改選 B，層級始終是 PARTIAL；回前景後 A 須消失，B 須出現並排入索引 */
+    @Test
+    fun partialReselectionOnResume_hidesOldPhotosAndQueuesNewOnesForIndexing() {
+        ShadowIndexCoordinator.recordOnly = true
+        val dao = app.container.photoDao
+        val oldIds = setOf(201L, 202L)
+        val newIds = setOf(203L, 204L)
+        EmptyMediaProvider.rows = oldIds.toList()
+        runBlocking {
+            app.container.preferences.setOnboardingCompletedVersion(AppPreferences.CURRENT_ONBOARDING_VERSION)
+        }
+        Shadows.shadowOf(app).grantPermissions(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        try {
+            val vm = viewModelOf(controller)
+            fun waitForSync() = waitUntil("access sync finished") {
+                ReflectionHelpers.getField<kotlinx.coroutines.Job?>(vm, "accessSyncJob")?.isActive != true
+            }
+            fun returnToForeground() {
+                controller.pause().resume()
+                waitForSync()
+            }
+            fun timelineIds() = vm.timelinePhotos.value.map { it.mediaId }.toSet()
+
+            waitForText(controller.get(), "搜尋")
+            waitUntil("first selection shown") { timelineIds() == oldIds }
+            waitUntil("first selection queued") { ShadowIndexCoordinator.quickStartCalls.get() >= 1 }
+            pumpMain()
+            waitForSync()
+            // 第一批已索引完成
+            runBlocking {
+                dao.upsertReplace(oldIds.map { id -> dao.getPhoto(id)!!.copy(indexedAtMillis = 500L) })
+            }
+            val queued = ShadowIndexCoordinator.quickStartCalls.get()
+
+            returnToForeground()
+            assertEquals(oldIds, runBlocking { dao.getAllMediaIds() }.toSet())
+            assertEquals("沒有新照片時不重排索引", queued, ShadowIndexCoordinator.quickStartCalls.get())
+
+            EmptyMediaProvider.rows = newIds.toList()
+            returnToForeground()
+
+            assertEquals(newIds, runBlocking { dao.getAllMediaIds() }.toSet())
+            waitUntil("timeline shows only the new selection") { timelineIds() == newIds }
+            for (id in oldIds) {
+                assertEquals("photo $id", null, runBlocking { vm.observePhoto(id).first() })
+                // 只隱藏、不刪除，重新選回時保留原有索引
+                assertEquals("photo $id", false, runBlocking { dao.getPhotoVisibilityStamp(id) }?.isVisible)
+            }
+            assertEquals("改選的新照片須排入索引", queued + 1, ShadowIndexCoordinator.quickStartCalls.get())
         } finally {
             destroyController(controller)
         }

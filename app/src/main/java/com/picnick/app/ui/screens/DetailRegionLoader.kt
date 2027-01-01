@@ -284,22 +284,32 @@ internal class DetailRegionLoader(
             decodeWhole(imageWidth, imageHeight, current)
         }
         // 解碼期間可能已撤權或換圖，交付前必須重驗
-        if (!isCurrent()) return DetailResult.Rejected
+        var accepted = false
+        try {
+            accepted = isCurrent()
+        } finally {
+            // 重驗不符，或重驗途中因平移／切張而取消：未交付的原檔像素立即釋放，不等垃圾回收。
+            // 整張解碼的點陣圖來自 Coil 或仍在畫面上，不由此處回收
+            if (!accepted && patch != null && !patch.isWhole) patch.bitmap.recycle()
+        }
+        if (!accepted) return DetailResult.Rejected
         return if (patch != null) DetailResult.Ready(patch) else DetailResult.Failed
     }
 
-    private suspend fun decodeRegion(src: RegionSource, plan: RegionPlan): DetailPatch? =
-        withContext(Dispatchers.IO) {
-            val bitmap = guarded { src.decode(src.orientation.toRaw(plan.region), plan.sampleSize) }
-                ?: return@withContext null
-            try {
+    private suspend fun decodeRegion(src: RegionSource, plan: RegionPlan): DetailPatch? {
+        var bitmap: Bitmap? = null
+        try {
+            withContext(Dispatchers.IO) {
+                bitmap = guarded { src.decode(src.orientation.toRaw(plan.region), plan.sampleSize) }
                 ensureActive()
-            } catch (e: CancellationException) {
-                bitmap.recycle()
-                throw e
             }
-            DetailPatch(bitmap, plan.region, plan.sampleSize, src.orientation)
+        } catch (e: CancellationException) {
+            // 在外層回收，連同解碼已完成、但切回呼叫端前才取消的情況
+            bitmap?.recycle()
+            throw e
         }
+        return bitmap?.let { DetailPatch(it, plan.region, plan.sampleSize, src.orientation) }
+    }
 
     /** HEIF 等格式改走 Coil 有上限整張解碼：方向與底圖一致，且仍受 VisibilityGuardInterceptor 把關 */
     private suspend fun decodeWhole(imageWidth: Int, imageHeight: Int, current: DetailPatch?): DetailPatch? {

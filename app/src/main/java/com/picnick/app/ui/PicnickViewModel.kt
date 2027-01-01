@@ -560,9 +560,14 @@ class PicnickViewModel(application: Application) : AndroidViewModel(application)
                 // 先接續鎖屏時讓出的索引，它的剩餘張數可能多於以下的即時索引
                 IndexCoordinator.resumeDeferred(appContext, container.preferences)
                 val effectiveLimit = if (levelChanged || needsWiderEnqueue) quickStartLimit else 30
-                if (effectiveLimit > lastQuickStartLimitEnqueued || (levelChanged && lastQuickStartLimitEnqueued == 0)) {
+                // F-064：部分授權改選另一批時層級與上限都不變，新照片仍須排入索引，否則只看得到、搜尋不到；
+                // 沒有待索引照片時不重排，已在執行的工作由 KEEP 保留
+                if (effectiveLimit > lastQuickStartLimitEnqueued ||
+                    (levelChanged && lastQuickStartLimitEnqueued == 0) ||
+                    (level == MediaAccessLevel.PARTIAL && forceResync && container.photoDao.countUnindexed() > 0)
+                ) {
                     lastQuickStartLimitEnqueued = maxOf(lastQuickStartLimitEnqueued, effectiveLimit)
-                    IndexCoordinator.enqueueQuickStart(appContext, limit = effectiveLimit)
+                    IndexCoordinator.enqueueQuickStart(appContext, limit = lastQuickStartLimitEnqueued)
                 }
             }
         }

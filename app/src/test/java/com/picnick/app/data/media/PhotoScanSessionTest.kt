@@ -297,6 +297,25 @@ class PhotoScanSessionTest {
         assertEquals(listOf(listOf(3L, 4L)), duplicates().savedIds())
     }
 
+    /** F-064：部分授權整批改選時層級不變，舊群組仍須全部剔除；新照片在重新比對後成組 */
+    @Test
+    fun partialReselectionDropsEveryOldGroup_andRescanFindsTheNewOnes() {
+        album.level = MediaAccessLevel.PARTIAL
+        addSameFiles(2)
+        duplicates().apply { startNow(); runNow() }
+        assertEquals(listOf(listOf(1L, 2L)), duplicates().savedIds())
+
+        val pixels = TestScenes.render(TestScenes.scene(54))
+        for (id in 1L..2L) album.photos.remove(id)
+        for (id in 3L..4L) album.add(id, pixels, content = "new selection")
+
+        val reopened = duplicates()
+        assertEquals(emptyList<List<Long>>(), reopened.savedIds())
+        reopened.startNow()
+        reopened.runNow()
+        assertEquals(listOf(listOf(3L, 4L)), reopened.savedIds())
+    }
+
     @Test
     fun recordsContainNoNamesOrAlbums() {
         addSameFiles(2)

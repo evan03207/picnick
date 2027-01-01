@@ -322,6 +322,9 @@ interface PhotoDao {
     @Query("UPDATE photos SET width = :width, height = :height WHERE mediaId = :mediaId")
     suspend fun updateDimensions(mediaId: Long, width: Int, height: Int)
 
+    @Query("UPDATE photos SET dateTakenMillis = :dateTakenMillis WHERE mediaId = :mediaId")
+    suspend fun updateDateTaken(mediaId: Long, dateTakenMillis: Long)
+
     @Query("UPDATE photos SET fileSizeBytes = :fileSizeBytes WHERE mediaId = :mediaId")
     suspend fun updateFileSize(mediaId: Long, fileSizeBytes: Long)
 

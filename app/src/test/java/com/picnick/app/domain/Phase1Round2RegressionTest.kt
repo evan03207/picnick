@@ -35,6 +35,7 @@ import com.picnick.app.data.local.MediaSyncRow
 import com.picnick.app.data.local.PhotoDao
 import com.picnick.app.data.local.PhotoEntity
 import com.picnick.app.data.local.PicnickDatabase
+import com.picnick.app.data.local.SyncMetadataEntity
 import com.picnick.app.data.media.MediaAccessLevel
 import com.picnick.app.data.media.MediaStoreScanner
 import com.picnick.app.data.media.MediaSyncResult
@@ -658,6 +659,87 @@ class Phase1Round2RegressionTest {
         assertTrue(hits("v2word").isEmpty())
         assertEquals(3L, dao.getPhoto(2L)!!.contentVersion)
         assertTrue(dao.getPhoto(2L)!!.isFavorite)
+    }
+
+    /** 同一修改秒、相同大小與尺寸，只有拍攝時間不同的替換。 */
+    @Test
+    fun c1SameSecondSameSizeReplacement_dropsOldDerivedDataOnce_andKeepsUserMarks() = runBlocking {
+        seedB()
+        syncRows(MediaAccessLevel.PARTIAL, row(1L), row(2L))
+        assertEquals(listOf(2L), hits("probeB"))
+
+        val replacement = row(2L, taken = 1_700_000_007_000L)
+        syncRows(MediaAccessLevel.PARTIAL, row(1L), replacement)
+        val replaced = dao.getPhoto(2L)!!
+        assertEquals("", replaced.ocrText)
+        assertNull(replaced.embedding)
+        assertNull(replaced.cityName)
+        assertEquals(0L, replaced.indexedAtMillis)
+        assertEquals(2L, replaced.contentVersion)
+        assertEquals(1_700_000_007_000L, replaced.dateTakenMillis)
+        assertTrue(hits("probeB").isEmpty())
+        assertTrue(replaced.isFavorite)
+        assertEquals("food", replaced.manualCategoryKey)
+        assertEquals("Other photos are untouched", 1L, dao.getPhoto(1L)!!.contentVersion)
+
+        // 舊身分的縮圖請求不可再取得圖片
+        val staleThumb = MediaStoreThumbFetcher(
+            context = baseContext,
+            uri = Uri.parse(replaced.contentUri),
+            mediaId = 2L,
+            targetPx = 256,
+            cacheDir = File(baseContext.cacheDir, "thumb_256_cache"),
+            isMediaVisible = { dao.isPhotoVisible(it) },
+            expectedMediaInstanceId = replaced.mediaInstanceId,
+            expectedContentVersion = 1L,
+            getMediaStamp = { dao.getPhotoVisibilityStamp(it) }
+        )
+        assertNull(staleThumb.fetch())
+
+        // 沒有再次替換就不再重設
+        syncRows(MediaAccessLevel.PARTIAL, row(1L), replacement)
+        assertEquals(2L, dao.getPhoto(2L)!!.contentVersion)
+    }
+
+    @Test
+    fun c1TakenTimePrecisionOrTimeZoneShift_isNotAReplacement() = runBlocking {
+        seedB()
+        for (taken in listOf(1_700_000_002_345L, 1_700_000_002_000L + 3_600_000L)) {
+            syncRows(MediaAccessLevel.FULL, row(1L), row(2L, taken = taken))
+            assertEquals("$taken", 1L, dao.getPhoto(2L)!!.contentVersion)
+            assertEquals(listOf(2L), hits("probeB"))
+        }
+    }
+
+    @Test
+    fun c1FailureWhileApplyingReplacement_rollsBackCompletely_andRetrySucceeds() = runBlocking {
+        seedB()
+        syncRows(MediaAccessLevel.FULL, row(1L), row(2L))
+        val underlying = dao
+        val failing = object : PhotoDao by underlying {
+            override suspend fun saveSyncMetadata(meta: SyncMetadataEntity) {
+                throw IllegalStateException("disk full")
+            }
+        }
+        provider.rows = listOf(row(1L), row(2L, taken = 1_700_000_007_000L))
+        val failure = runCatching {
+            MediaStoreScanner(testContext, failing, db, { accessLevel }).syncMediaStoreWithResult()
+        }.exceptionOrNull()
+        assertEquals("disk full", failure?.message)
+
+        val kept = dao.getPhoto(2L)!!
+        assertEquals("probeB", kept.ocrText)
+        assertNotNull(kept.embedding)
+        assertEquals(1L, kept.contentVersion)
+        assertEquals(1_700_000_002_000L, kept.dateTakenMillis)
+        assertTrue(kept.isFavorite)
+
+        assertTrue(scanner.syncMediaStoreWithResult() is MediaSyncResult.Success)
+        val replaced = dao.getPhoto(2L)!!
+        assertEquals("", replaced.ocrText)
+        assertEquals(2L, replaced.contentVersion)
+        assertTrue(replaced.isFavorite)
+        assertEquals(0, provider.deleteCalls.get())
     }
 
     @Test

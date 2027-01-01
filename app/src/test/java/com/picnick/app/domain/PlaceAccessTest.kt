@@ -553,6 +553,72 @@ class PlaceAccessTest {
         assertEquals(2, requestCount())
     }
 
+    /** 強制同步、重開 App 再同步：都只會更新提示，不得送出座標。 */
+    private fun syncAndRestartWithoutConsent() {
+        vm.onAccessLevelObserved(MediaAccessLevel.FULL, forceResync = true)
+        awaitAccessSync()
+        restartViewModel()
+        // 新程序沒有地點的記憶體快取，若有多餘查詢一定會送出
+        OfflineGeoResolver.clearCache()
+        vm.onAccessLevelObserved(MediaAccessLevel.FULL)
+        awaitAccessSync()
+        refreshedHint()
+        Thread.sleep(200)
+        testDispatcher.scheduler.runCurrent()
+    }
+
+    /** F-066：同意只對當次批次有效，完成後新增的照片須重新同意才送出 */
+    @Test
+    fun consentEndsWithTheBatch_newPhotosAreNotSentBySyncOrRestart() {
+        startAsFreshInstall()
+        seed(1L, 2L)
+        vm.resolvePlaceBatch(batchOf(refreshedHint()))
+        awaitBatchDone()
+        assertEquals(2, requestCount())
+
+        seed(1L, 2L, 3L)
+        syncAndRestartWithoutConsent()
+        assertEquals("Consent must not carry over", 2, requestCount())
+        assertEquals(setOf(3L), idsOf(refreshedHint()))
+
+        vm.resolvePlaceBatch(batchOf(vm.placeHint.value))
+        awaitBatchDone()
+        assertEquals("Only the new photo is sent", listOf(25.0 + 3 * 0.1), RecordingGeocoderShadow.latitudes.drop(2))
+    }
+
+    /** F-066：取消後不得自行接續；再次同意時只送尚未完成的照片 */
+    @Test
+    fun cancelledBatch_isNotResumedBySyncOrRestart_andNewConsentSendsOnlyTheRest() {
+        startAsFreshInstall()
+        seed(1L, 2L, 3L)
+        RecordingGeocoderShadow.hold = true
+        vm.resolvePlaceBatch(batchOf(refreshedHint()))
+        awaitCondition { requestCount() == 1 }
+        val finishedLatitude = RecordingGeocoderShadow.latitudes.single()
+        RecordingGeocoderShadow.answer(RecordingGeocoderShadow.listeners.single())
+        awaitCondition { requestCount() == 2 }
+        vm.cancelReResolvePlaces()
+        RecordingGeocoderShadow.hold = false
+
+        syncAndRestartWithoutConsent()
+        assertEquals("A cancelled batch must stay cancelled", 2, requestCount())
+
+        vm.resolvePlaceBatch(batchOf(refreshedHint()))
+        awaitBatchDone()
+        assertEquals(
+            listOf(1, 2, 3).map { 25.0 + it * 0.1 }.toSet() - finishedLatitude,
+            RecordingGeocoderShadow.latitudes.drop(2).toSet()
+        )
+        assertEquals(4, requestCount())
+    }
+
+    /** F-066：背景索引使用的預設查詢只比對內建城市表 */
+    @Test
+    fun defaultResolve_usesTheBuiltInTableOnly() {
+        assertEquals("台北", OfflineGeoResolver.resolve(25.0330, 121.5654)?.cityName)
+        assertEquals(0, requestCount())
+    }
+
     @Test
     fun revokedPermission_hidesHintAndStopsConsentedBatch() {
         startAsFreshInstall()

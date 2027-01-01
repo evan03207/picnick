@@ -110,6 +110,67 @@ class PhotoDetailQualityUiTest {
         }
     }
 
+    /** 放大後停在小數像素：對齊造成的位移不得讓舊位置先載入一次。一次完整載入恰好核對身分兩次 */
+    @Test
+    fun settlingOffThePixelGridLoadsTheOriginalOnlyOnce() {
+        val ctx = ApplicationProvider.getApplicationContext<Application>()
+        // 此長寬比在 2.5x 時，垂直原點必為小數，停穩後一定需要對齊
+        val width = 3001
+        val height = 3997
+        val file = File(ctx.cacheDir, "settle.jpg")
+        Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { b ->
+            file.outputStream().use { b.compress(Bitmap.CompressFormat.JPEG, 80, it) }
+            b.recycle()
+        }
+        val uri = Uri.parse("content://media/external/images/media/9")
+        val opens = AtomicInteger()
+        Shadows.shadowOf(ctx.contentResolver).registerInputStreamSupplier(uri) { opens.incrementAndGet(); file.inputStream() }
+        val images = ImageLoader.Builder(ctx)
+            .memoryCache { MemoryCache.Builder(ctx).maxSizeBytes(64 * 1024 * 1024).build() }.build()
+        Coil.setImageLoader(images)
+        val flow = MutableStateFlow<PhotoEntity?>(
+            PhotoEntity(
+                mediaId = 9, contentUri = uri.toString(), displayName = "s.jpg", bucketName = "Camera",
+                dateTakenMillis = 1, dateModifiedSeconds = 1, width = width, height = height,
+                isScreenshot = false, mediaInstanceId = 1, contentVersion = 1
+            )
+        )
+        val stampCalls = AtomicInteger()
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        controller.get().setContent {
+            PhotoDetailScreen(
+                photoIds = listOf(9), initialPhotoId = 9, loadPhoto = { flow }, onBack = {},
+                onToggleFavorite = {}, onDeletedConfirmed = {},
+                loadStamp = { stampCalls.incrementAndGet(); PhotoVisibilityStamp(9, true, 1, 1) }
+            )
+        }
+        try {
+            nudge(controller.get())
+            val key = MemoryCache.Key(MediaStoreThumbFetcher.detailMemoryKey(9, 1, 1))
+            pumpUntil { images.memoryCache!![key] != null }
+            val opensAtFit = opens.get()
+
+            doubleTap(controller.get())
+            pumpUntil { stampCalls.get() >= 2 }
+            pumpUntil(600) { false }
+
+            assertTrue("停穩後仍須讀取原檔", opens.get() > opensAtFit)
+            assertEquals("開檔前與交付前各一次，不得有被放棄的載入", 2, stampCalls.get())
+
+            // 還原後再放大到相同位置：只略過對齊自己的通知，使用者的操作仍須重新載入
+            doubleTap(controller.get())
+            pumpUntil(600) { false }
+            assertEquals("還原不得讀取原檔", 2, stampCalls.get())
+            doubleTap(controller.get())
+            pumpUntil { stampCalls.get() >= 4 }
+            pumpUntil(600) { false }
+            assertEquals("再次放大須完整載入一次", 4, stampCalls.get())
+        } finally {
+            controller.pause().stop().destroy()
+            repeat(20) { loop.idleFor(16, TimeUnit.MILLISECONDS) }
+        }
+    }
+
     /** Robolectric 在 setContent 後要有一次輸入才會完成首次排版；以立即取消的觸控喚醒 */
     private fun nudge(activity: ComponentActivity) {
         loop.idleFor(300, TimeUnit.MILLISECONDS)

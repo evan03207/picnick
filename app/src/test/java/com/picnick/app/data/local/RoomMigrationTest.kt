@@ -1,5 +1,6 @@
 package com.picnick.app.data.local
 
+import android.app.Application
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
@@ -19,6 +20,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -30,6 +32,7 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.util.ReflectionHelpers
 import java.io.File
 import java.io.FileNotFoundException
 
@@ -726,6 +729,156 @@ class RoomMigrationTest {
         } finally {
             roomDb.close()
         }
+    }
+
+    /** 走正式的 getInstance 與 picnick.db，確認實際註冊的遷移不遺失舊資料，關閉再開啟後仍在。 */
+    @Test
+    @Config(application = Application::class)
+    fun productionDatabase_upgradesPopulatedV6_andKeepsUserDataAfterReopening() = runTest {
+        val vector = EmbeddingCodec.encode(floatArrayOf(0f, 1f, 0f, 0f))
+        val boxes = """[{"t":"收據","x":0.1}]"""
+        seedProductionDatabase(createV6Helper(PRODUCTION_DB)) { db ->
+            seedV6Rows(db)
+            db.execSQL(
+                """
+                UPDATE photos SET latitude = 10.77, longitude = 106.7, ocrText = '收據 120',
+                    ocrSearchTokens = '收據 收 據 120', ocrBoxesJson = ?, embedding = ?
+                WHERE mediaId = 1
+                """.trimIndent(),
+                arrayOf<Any?>(boxes, vector)
+            )
+            db.execSQL("UPDATE photos SET indexErrorCount = 2 WHERE mediaId = 3")
+        }
+
+        verifyProductionDatabaseTwice { db ->
+            val dao = db.photoDao()
+            assertEquals(setOf(1L, 2L, 3L, 4L), dao.getAllMediaIds().toSet())
+
+            val indexed = dao.getPhoto(1L)!!
+            assertEquals("content://media/1", indexed.contentUri)
+            assertEquals(1700000001000L, indexed.dateTakenMillis)
+            assertTrue(indexed.isFavorite)
+            assertEquals(10.77, indexed.latitude!!, 0.000001)
+            assertEquals(106.7, indexed.longitude!!, 0.000001)
+            assertEquals("胡志明市", indexed.cityName)
+            assertEquals("越南", indexed.countryName)
+            assertEquals("收據 120", indexed.ocrText)
+            assertEquals("收據 收 據 120", indexed.ocrSearchTokens)
+            assertEquals(boxes, indexed.ocrBoxesJson)
+            assertEquals("travel", indexed.categoryKey)
+            assertEquals(0.85f, indexed.categoryScore, 0.0001f)
+            assertEquals(1700000100000L, indexed.indexedAtMillis)
+            assertEquals(2, indexed.embeddingVersion)
+            assertArrayEquals(vector, indexed.embedding)
+            assertEquals(listOf(1L), dao.getEmbeddingsByVersion(2).map { it.mediaId })
+
+            // 未收藏與未索引的照片也維持原狀，不會被誤標
+            assertFalse(dao.getPhoto(2L)!!.isFavorite)
+            val unindexed = dao.getPhoto(3L)!!
+            assertEquals(0L, unindexed.indexedAtMillis)
+            assertEquals(2, unindexed.indexErrorCount)
+            assertNull(unindexed.embedding)
+
+            assertEquals(
+                setOf(
+                    SmartAlbumEntity(
+                        id = 10L, title = "舊版截圖相簿", queryText = "發票", onlyScreenshots = true,
+                        onlyWithText = true, scopeName = "TEXT", createdAtMillis = 1700000000000L,
+                        sourceFilter = "screenshot"
+                    ),
+                    SmartAlbumEntity(
+                        id = 11L, title = "旅遊相簿", queryText = "海邊", cityFilter = "峴港",
+                        createdAtMillis = 1700000005000L
+                    )
+                ),
+                db.smartAlbumDao().observeAll().first().toSet()
+            )
+            assertEquals(
+                listOf(RecentSearchEntity("胡志明市", 1700000000000L)),
+                db.recentSearchDao().observeRecent().first()
+            )
+            assertEquals(
+                listOf(EventLabelEntity("ev_1", "越南行", 1700000000000L, 1700086400000L, 1700000000000L)),
+                db.eventLabelDao().getAll()
+            )
+        }
+    }
+
+    /** v8 之後才有的手動分類、隱藏照片與「不再提示」紀錄，同樣以正式路徑升級後讀回。 */
+    @Test
+    @Config(application = Application::class)
+    fun productionDatabase_upgradesPopulatedV10_andKeepsManualChoicesAfterReopening() = runTest {
+        seedProductionDatabase(createV10Helper(PRODUCTION_DB)) { db ->
+            seedV10Rows(db)
+            db.execSQL("INSERT INTO clutter_dismissals (mediaId, reasonKey, dismissedAtMillis) VALUES (5, 'blurry', 1700000200000)")
+            db.execSQL("INSERT INTO recent_searches (query, updatedAtMillis) VALUES ('拉麵', 1700000300000)")
+        }
+
+        verifyProductionDatabaseTwice { db ->
+            val dao = db.photoDao()
+            val photo = dao.getPhoto(1L)!!
+            assertTrue(photo.isFavorite)
+            assertEquals("food", photo.manualCategoryKey)
+            assertEquals(25.03, photo.latitude!!, 0.000001)
+            assertEquals(121.56, photo.longitude!!, 0.000001)
+            assertEquals("發票明細", photo.ocrText)
+            assertEquals(1700000100000L, photo.indexedAtMillis)
+            assertEquals(120000L, photo.fileSizeBytes)
+            assertEquals(1, photo.faceCount)
+            assertEquals(0.85f, photo.qualityScore, 0.0001f)
+            assertEquals(0.8f, photo.blurScore, 0.0001f)
+            assertArrayEquals(EmbeddingCodec.encode(floatArrayOf(1f, 0f, 0f, 0f)), photo.embedding)
+            assertEquals("travel", dao.getPhoto(5L)!!.manualCategoryKey)
+
+            assertNull("Hidden photos must not reappear", dao.getPhoto(12L))
+            val hidden = dao.getPhotoAnyVisibility(12L)!!
+            assertTrue(hidden.isFavorite)
+            assertEquals("隱藏截圖", hidden.ocrText)
+
+            assertEquals(listOf(5L), db.clutterDismissalDao().getAllDismissedIds())
+            assertEquals(
+                listOf(RecentSearchEntity("拉麵", 1700000300000L)),
+                db.recentSearchDao().observeRecent().first()
+            )
+            assertEquals(
+                SmartAlbumEntity(
+                    id = 20L, title = "美食相簿", queryText = "拉麵", cityFilter = "台北市",
+                    bucketFilter = "Camera", createdAtMillis = 1700000000000L, sourceFilter = "camera",
+                    onlyFavorites = true, categoryFilter = "food"
+                ),
+                db.smartAlbumDao().getById(20L)
+            )
+            assertEquals("content://media/5", db.eventLabelDao().getByKey("ev_keep")!!.coverUri)
+        }
+    }
+
+    private fun seedProductionDatabase(helper: SupportSQLiteOpenHelper, seed: (SupportSQLiteDatabase) -> Unit) {
+        createdDbNames += PRODUCTION_DB
+        try {
+            seed(helper.writableDatabase)
+        } finally {
+            helper.close()
+        }
+    }
+
+    /** 第一次開啟執行遷移；第二次重新開檔，確認資料確實寫入而非只存在於同一連線。 */
+    private suspend fun verifyProductionDatabaseTwice(verify: suspend (PicnickDatabase) -> Unit) {
+        repeat(2) {
+            ReflectionHelpers.setStaticField(PicnickDatabase::class.java, "instance", null)
+            val db = PicnickDatabase.getInstance(context)
+            try {
+                assertEquals(12, db.openHelper.writableDatabase.version)
+                verify(db)
+            } finally {
+                db.close()
+                ReflectionHelpers.setStaticField(PicnickDatabase::class.java, "instance", null)
+            }
+        }
+    }
+
+    private companion object {
+        /** 與 PicnickDatabase.getInstance 使用的檔名相同；測試環境內的暫存檔，不是裝置資料。 */
+        const val PRODUCTION_DB = "picnick.db"
     }
 
     private fun createV6Helper(dbName: String): SupportSQLiteOpenHelper {

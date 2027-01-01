@@ -130,6 +130,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -889,8 +890,15 @@ private fun ZoomablePhotoPage(
             lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 val loader = DetailRegionLoader(context.applicationContext, identity, loadStamp)
                 try {
-                    snapshotFlow { zoom.transform to zoom.viewport }.collectLatest { (t, viewport) ->
-                        val (s, o) = t
+                    // 對齊像素自己造成的那次狀態通知，只略過一次。以物件身分比對：使用者的任何移動都會產生
+                    // 新物件，即使回到相同數值也照常取消並重載；視窗尺寸不同時也不略過
+                    var alignmentEcho: Pair<ZoomTransform, IntSize>? = null
+                    snapshotFlow { zoom.transform to zoom.viewport }.filter { (t, viewport) ->
+                        val echo = alignmentEcho
+                        alignmentEcho = null
+                        echo == null || echo.first !== t || echo.second != viewport
+                    }.collectLatest { (t, viewport) ->
+                        val s = t.scale
                         if (s <= ZoomState.ZOOMED_THRESHOLD) {
                             detailPatch = null
                             return@collectLatest
@@ -902,9 +910,13 @@ private fun ZoomablePhotoPage(
                             (sizeKnown && !DetailRegionMath.needsDetail(viewport, w, h, s))
                         ) return@collectLatest
                         delay(DETAIL_SETTLE_MS)
-                        // 有位移時狀態改變會重新進入本區塊，對齊後才解碼
+                        // 對齊後直接以新位置載入，不等狀態通知繞一圈回來，也不讓該通知取消這次載入
+                        val before = zoom.transform
                         zoom.alignToPixels()
-                        when (val result = loader.load(viewport, s, o, w, h, detailPatch)) {
+                        val settled = zoom.transform
+                        // 等待期間使用者已移動時不登記，讓其通知照常取消這次載入
+                        if (before === t && settled !== t) alignmentEcho = settled to viewport
+                        when (val result = loader.load(viewport, settled.scale, settled.offset, w, h, detailPatch)) {
                             is DetailResult.Ready -> {
                                 detailPatch = result.patch
                                 detailFailed = false

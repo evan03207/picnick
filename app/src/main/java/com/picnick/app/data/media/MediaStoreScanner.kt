@@ -399,9 +399,14 @@ class MediaStoreScanner(
                         val contentChanged = photo.dateModifiedSeconds != prev.dateModifiedSeconds ||
                             (prev.fileSizeBytes > 0L && photo.fileSizeBytes > 0L && photo.fileSizeBytes != prev.fileSizeBytes) ||
                             (prev.width > 0 && photo.width > 0 && photo.width != prev.width) ||
-                            (prev.height > 0 && photo.height > 0 && photo.height != prev.height)
+                            (prev.height > 0 && photo.height > 0 && photo.height != prev.height) ||
+                            isTakenSecondReplaced(prev.dateTakenMillis, photo.dateTakenMillis)
                         if (contentChanged) {
                             photoDao.resetForReindex(photo.mediaId, photo.dateModifiedSeconds)
+                            // 拍攝時間也屬於新內容；不更新的話，之後每次同步都會再判定為已替換
+                            if (photo.dateTakenMillis > 0L && photo.dateTakenMillis != prev.dateTakenMillis) {
+                                photoDao.updateDateTaken(photo.mediaId, photo.dateTakenMillis)
+                            }
                             changed.add(photo.mediaId)
                             localChanged = true
                         }
@@ -601,6 +606,16 @@ class MediaStoreScanner(
         }
         return returnResult
     }
+
+    /**
+     * 同一修改秒內換成大小與尺寸都相同的圖片時，只剩拍攝時間能看出差異。
+     * 只差毫秒可能是系統重新掃描後精度不同，差距較大可能是時區重新推算，都不足以證明內容已換，
+     * 不可因此讓整個圖庫重新索引。
+     */
+    private fun isTakenSecondReplaced(previousMillis: Long, incomingMillis: Long): Boolean =
+        previousMillis > 0L && incomingMillis > 0L &&
+            previousMillis / 1000L != incomingMillis / 1000L &&
+            abs(incomingMillis - previousMillis) <= 60_000L
 
     private fun isMediaIdReused(
         prev: com.picnick.app.data.local.MediaSyncRow,
